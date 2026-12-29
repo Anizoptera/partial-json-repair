@@ -971,7 +971,7 @@ impl UndamagedParts {
             return None;
         }
         self.scalar(json, to, options, out, Scalar::Number, |digits| {
-            let digits = core::str::from_utf8(digits).ok()?;
+            let digits = partial_json_repair_kernels::utf8_text(digits)?;
             let number = crate::number::exactness(digits, options.exact_numbers);
             Some(Some(spelled(&number)))
         })

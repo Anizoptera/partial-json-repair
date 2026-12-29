@@ -108,6 +108,15 @@ fn search<const LAST: bool>(input: &[u8]) -> usize {
     })
 }
 
+/// Parses the text as a JavaScript host holds it. Every call pays for the units too.
+#[cfg(feature = "jobs")]
+fn utf16(input: &[u8]) -> usize {
+    let text = std::str::from_utf8(input).expect("text");
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let input = partial_json_repair::AzaJsonUtf16::new(black_box(&units));
+    usize::from(AzaJsonParser::default().parse(&input).is_ok())
+}
+
 /// Writes a document read once, whichever `input` came first.
 #[cfg(feature = "jobs")]
 fn write(input: &[u8]) -> usize {
@@ -155,6 +164,8 @@ fn main() {
         "ours-texts" => (search::<false> as fn(&[u8]) -> usize, "search"),
         #[cfg(feature = "jobs")]
         "ours-last" => (search::<true> as fn(&[u8]) -> usize, "search"),
+        #[cfg(feature = "jobs")]
+        "ours-utf16" => bind!(utf16),
         // Wide vectors can lower the clock of the core for what runs next.
         #[cfg(feature = "jobs")]
         "ours-last-parse" => (

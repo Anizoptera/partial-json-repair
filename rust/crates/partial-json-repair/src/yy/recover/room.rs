@@ -208,7 +208,8 @@ impl Recovery<'_, '_> {
         match kind_of(self.vals[at].tag) {
             Kind::Str => value + utf16_units(self.bytes_of(at)),
             Kind::Number => {
-                let digits = core::str::from_utf8(self.bytes_of(at)).unwrap_or_default();
+                let digits =
+                    partial_json_repair_kernels::utf8_text(self.bytes_of(at)).unwrap_or_default();
                 match crate::number::exactness(digits, self.options.exact_numbers) {
                     AzaJsonNumber::Exact(_) => value + digits.len(),
                     AzaJsonNumber::Double(_) => value,

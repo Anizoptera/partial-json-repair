@@ -951,10 +951,7 @@ fn texts<'a>(
             if let Some(source) = given {
                 return source.slice(range);
             }
-            match alloc::string::String::from_utf8(text[range].to_vec()) {
-                Ok(text) => AzaJsonString::Text(text.into()),
-                Err(lone) => AzaJsonString::Wtf8(lone.into_bytes().into()),
-            }
+            AzaJsonString::from_wtf8(text[range].to_vec().into())
         }));
     }
     Ok(AzaJsonSuccess {

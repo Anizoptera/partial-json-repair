@@ -119,10 +119,7 @@ impl<'a> WholeText<'a> {
             return AzaJsonString::Text(text.into());
         }
         let bytes = &self.text.bytes[range];
-        match core::str::from_utf8(bytes) {
-            Ok(text) => AzaJsonString::Text(text.into()),
-            Err(_) => AzaJsonString::Wtf8(bytes.into()),
-        }
+        AzaJsonString::from_wtf8(bytes.into())
     }
 
     fn position(self, at: usize) -> crate::AzaJsonPosition {
@@ -207,7 +204,7 @@ impl Decoded {
                 }
             }
         }
-        let utf8 = core::str::from_utf8(&bytes).is_ok();
+        let utf8 = partial_json_repair_kernels::utf8_text(&bytes).is_some();
         Self {
             spelling: Spelling::Held(bytes, utf8),
             malformed,
@@ -2527,10 +2524,7 @@ impl StreamValues {
                         let all = 0..source.len();
                         let text = crate::yy::recover::spelled(&doc, source, all, None);
                         let text = text.unwrap_or_else(|| source.to_vec());
-                        of.texts.push(match alloc::string::String::from_utf8(text) {
-                            Ok(text) => crate::AzaJsonString::Text(text.into()),
-                            Err(lone) => crate::AzaJsonString::Wtf8(lone.into_bytes().into()),
-                        });
+                        of.texts.push(crate::AzaJsonString::from_wtf8(text.into()));
                     }
                     let value = AzaJsonDocument::yy(doc, crate::stored::Reads::of(options));
                     let matched = crate::AzaJsonMatch {
@@ -2626,6 +2620,10 @@ impl Arrival {
 }
 
 /// How many bytes at the end start a character the next ones may complete.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "three bytes at most, and only the error tells cut from wrong"
+)]
 pub(crate) fn split_character(bytes: &[u8]) -> usize {
     let tail = &bytes[bytes.len().saturating_sub(3)..];
     let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else {
@@ -3011,9 +3009,8 @@ impl AzaJsonParser {
             root.kept.as_deref(),
         );
         Ok(AzaJsonSuccess {
-            value: match text.map(alloc::string::String::from_utf8) {
-                Some(Ok(text)) => AzaJsonString::Text(text.into()),
-                Some(Err(lone)) => AzaJsonString::Wtf8(lone.into_bytes().into()),
+            value: match text {
+                Some(text) => AzaJsonString::from_wtf8(text.into()),
                 None => whole.slice(root.extent.clone()),
             },
             completion: Some(root.completion),

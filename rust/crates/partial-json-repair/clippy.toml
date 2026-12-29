@@ -1,0 +1,5 @@
+# The standard library reads text a byte at a time, and a call to it slips in unseen beside a faster one.
+disallowed-methods = [
+  { path = "core::str::from_utf8", reason = "slow beyond ASCII: `partial_json_repair_kernels::utf8_text`, or `utf8_checked` for the place of the error" },
+  { path = "alloc::string::String::from_utf8", reason = "slow beyond ASCII: `partial_json_repair_kernels::utf8_string`" },
+]

@@ -109,9 +109,9 @@ impl<'a> AzaJsonString<'a> {
                 Ok(text) => Self::Text(Cow::Borrowed(text)),
                 Err(_) => Self::Wtf8(Cow::Borrowed(slice)),
             },
-            Cow::Owned(vec) => match String::from_utf8(vec) {
+            Cow::Owned(vec) => match partial_json_repair_kernels::utf8_string(vec) {
                 Ok(text) => Self::Text(Cow::Owned(text)),
-                Err(error) => Self::Wtf8(Cow::Owned(error.into_bytes())),
+                Err(vec) => Self::Wtf8(Cow::Owned(vec)),
             },
         }
     }

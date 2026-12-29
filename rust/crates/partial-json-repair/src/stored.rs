@@ -116,9 +116,9 @@ impl<'a> SourceScalar<'a> {
                     }
                 }
             }
-            b"true" | b"false" | b"null" => (core::str::from_utf8(token).ok()?, BARE),
+            b"true" | b"false" | b"null" => (partial_json_repair_kernels::utf8_text(token)?, BARE),
             [b'-' | b'0'..=b'9', ..] if crate::number::rfc_number(token)?.len == token.len() => (
-                core::str::from_utf8(token).ok()?,
+                partial_json_repair_kernels::utf8_text(token)?,
                 if options.exact_numbers { DIGITS } else { BARE },
             ),
             _ => return None,

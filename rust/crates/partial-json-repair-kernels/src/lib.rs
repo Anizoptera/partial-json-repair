@@ -134,6 +134,22 @@ pub fn utf8_checked(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
     }
 }
 
+/// `bytes` as text, checked by [`utf8_text`]. `Err`: they are not UTF-8, and come back.
+///
+/// # Errors
+/// As `String::from_utf8`.
+#[inline]
+#[allow(unsafe_code, reason = "the text was checked just before")]
+pub fn utf8_string(
+    bytes: alloc::vec::Vec<u8>,
+) -> Result<alloc::string::String, alloc::vec::Vec<u8>> {
+    if utf8_text(&bytes).is_none() {
+        return Err(bytes);
+    }
+    // SAFETY: all of them were just found to be UTF-8.
+    Ok(unsafe { alloc::string::String::from_utf8_unchecked(bytes) })
+}
+
 #[cold]
 #[inline(never)]
 fn utf8_error(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {

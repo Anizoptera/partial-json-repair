@@ -1597,7 +1597,7 @@ impl Recovery<'_, '_> {
     }
 
     fn number_at(&self, at: usize) -> AzaJsonNumber<'static> {
-        let digits = core::str::from_utf8(self.bytes_of(at)).unwrap_or_default();
+        let digits = partial_json_repair_kernels::utf8_text(self.bytes_of(at)).unwrap_or_default();
         crate::number::exactness(digits, self.options.exact_numbers).into_owned()
     }
 

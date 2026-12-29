@@ -149,7 +149,7 @@ fn percent_decode(text: &str) -> Option<String> {
             at += 1;
         }
     }
-    String::from_utf8(out).ok()
+    partial_json_repair_kernels::utf8_string(out).ok()
 }
 
 /// Appends one JSON Pointer reference token: `key` as text (an unpaired surrogate read as `MALFORMED_BYTE` per byte),

@@ -117,7 +117,9 @@ impl Storage {
     /// Appends `text`, whose chunks [`Self::takes_as_it_came`] took.
     pub(super) fn settle(&mut self, text: &[u8]) {
         match self {
-            Self::Text(held) => held.push_str(core::str::from_utf8(text).unwrap_or_default()),
+            Self::Text(held) => {
+                held.push_str(partial_json_repair_kernels::utf8_text(text).unwrap_or_default())
+            }
             Self::Bytes(held) | Self::Wtf8(held, _) => held.extend_from_slice(text),
         }
     }

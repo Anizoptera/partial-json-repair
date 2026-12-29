@@ -191,7 +191,8 @@ mod tests {
         for shape in shapes {
             let mut fixed = shape.to_vec();
             partial_json_repair_kernels::overwrite_malformed(&mut fixed);
-            let text = core::str::from_utf8(&fixed).expect("every malformed byte replaced");
+            let text = partial_json_repair_kernels::utf8_text(&fixed)
+                .expect("every malformed byte replaced");
             let expected = AzaJsonParser::default()
                 .parse(text)
                 .expect("recovers")

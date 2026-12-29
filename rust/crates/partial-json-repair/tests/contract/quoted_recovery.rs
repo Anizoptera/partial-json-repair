@@ -1,4 +1,8 @@
 //! Escapes must not erase prior string damage or commit an undecided quote as content.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests judge by the standard library"
+)]
 
 use partial_json_repair::{
     AzaJsonDiagnosticsMode, AzaJsonFragment, AzaJsonParseFailure, AzaJsonParser,

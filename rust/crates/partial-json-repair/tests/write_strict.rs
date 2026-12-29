@@ -2,6 +2,10 @@
 //! never does (`rust/AGENTS.md`, the strict-output rule). Each lenient input is recovered, written by every
 //! writer and by `repair`, and the output must parse under serde_json's strict grammar.
 #![cfg(feature = "std")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests judge by the standard library"
+)]
 
 use partial_json_repair::AzaJsonParser;
 

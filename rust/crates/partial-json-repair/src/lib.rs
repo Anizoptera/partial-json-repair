@@ -13,6 +13,13 @@
     allow(dead_code, unused_mut)
 )]
 #![no_std]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests judge by the standard library"
+    )
+)]
 // NOT A BAN ON UNSAFE (maintainer ruling): a design, fix or probe that needs unsafe gets it; this
 // attribute only keeps it out of ordinary code. Organisation: unsafe code lives in one audited place (the kernels crate, or ONE
 // dedicated module that opts in with `#[allow(unsafe_code)]` and proves each use in a `// SAFETY:`

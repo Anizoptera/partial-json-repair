@@ -1594,10 +1594,7 @@ impl Recovery<'_, '_> {
 
     fn string(&self, at: usize) -> crate::AzaJsonString<'static> {
         let bytes = self.bytes_of(at);
-        match core::str::from_utf8(bytes) {
-            Ok(text) => crate::AzaJsonString::Text(String::from(text).into()),
-            Err(_) => crate::AzaJsonString::Wtf8(bytes.to_vec().into()),
-        }
+        crate::AzaJsonString::from_wtf8(bytes.to_vec().into())
     }
 
     /// The text of the string at `at`, or the digits of the number there.
@@ -3263,7 +3260,7 @@ impl Recovery<'_, '_> {
             self.write_number(end);
             return plain;
         }
-        let raw = core::str::from_utf8(&self.json[at..end]).ok()?;
+        let raw = partial_json_repair_kernels::utf8_text(&self.json[at..end])?;
         if end == self.json.len() && crate::number::unfinished(raw) {
             return None;
         }
@@ -3388,7 +3385,8 @@ impl Recovery<'_, '_> {
         if cleaned.is_some() {
             self.note_cleaned(from, end);
         }
-        let lone = !self.source.utf8 && core::str::from_utf8(&self.text[from..end]).is_err();
+        let lone = !self.source.utf8
+            && partial_json_repair_kernels::utf8_text(&self.text[from..end]).is_none();
         Val {
             tag: ((end - from) as u64) << 8
                 | Kind::Str as u64
@@ -3547,7 +3545,7 @@ impl Recovery<'_, '_> {
         let any = self.open == NONE && self.switches.allows(Repair::UnquotedRootString);
         if cut && !any && !spaced {
             // The end may have cut a number or literal: undecided, it holds no value yet.
-            if core::str::from_utf8(word).is_ok_and(crate::number::unfinished) {
+            if partial_json_repair_kernels::utf8_text(word).is_some_and(crate::number::unfinished) {
                 return Read::Cut { string: false };
             }
             match crate::scalars::cut_literal(word, true) {
@@ -3791,7 +3789,8 @@ impl Recovery<'_, '_> {
             && word
                 .iter()
                 .all(|c| matches!(c, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'))
-            && core::str::from_utf8(word).is_ok_and(|word| !crate::number::unfinished(word));
+            && partial_json_repair_kernels::utf8_text(word)
+                .is_some_and(|word| !crate::number::unfinished(word));
         let text = || (word_len > 0 && !number).then(|| String::from_utf8_lossy(word).into_owned());
         if self.key_pending() {
             return AzaJsonCut {

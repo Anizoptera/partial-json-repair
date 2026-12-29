@@ -1921,7 +1921,7 @@ fn views_only_read_the_new_part_of_a_compound_string() {
 
 fn identifier(source: &[u8]) -> Option<alloc::string::String> {
     let mut name = alloc::string::String::with_capacity(source.len());
-    append_identifier(core::str::from_utf8(source).ok()?, &mut name)?;
+    append_identifier(partial_json_repair_kernels::utf8_text(source)?, &mut name)?;
     Some(name)
 }
 

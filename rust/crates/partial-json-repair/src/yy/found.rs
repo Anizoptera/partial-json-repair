@@ -184,8 +184,8 @@ impl<'a> Found<'a> {
                 .input
                 .get(start..start + name.len())
                 .filter(|&source| source == name && !name.is_empty());
-            match same.map(core::str::from_utf8) {
-                Some(Ok(source)) => AzaJsonString::Text(Cow::Borrowed(source)),
+            match same.and_then(partial_json_repair_kernels::utf8_text) {
+                Some(source) => AzaJsonString::Text(Cow::Borrowed(source)),
                 _ => doc.owned_string(key),
             }
         })

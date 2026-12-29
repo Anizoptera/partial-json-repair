@@ -56,10 +56,12 @@ impl AzaJsonOwnedManyOperation {
         }
         self.input = Some(match input {
             // Bytes that are text are text to every pull, so they are checked once here.
-            AzaJsonOwnedInput::Bytes(bytes) => match alloc::string::String::from_utf8(bytes) {
-                Ok(text) => AzaJsonOwnedInput::Text(text),
-                Err(error) => AzaJsonOwnedInput::Bytes(error.into_bytes()),
-            },
+            AzaJsonOwnedInput::Bytes(bytes) => {
+                match partial_json_repair_kernels::utf8_string(bytes) {
+                    Ok(text) => AzaJsonOwnedInput::Text(text),
+                    Err(bytes) => AzaJsonOwnedInput::Bytes(bytes),
+                }
+            }
             input => input,
         });
         Ok(())

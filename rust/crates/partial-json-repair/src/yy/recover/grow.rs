@@ -1542,10 +1542,7 @@ impl Growing {
     /// Where the text ends in `doc`, which grew here. Few callers ask, so nothing is kept for it.
     pub(crate) fn cut(&self, doc: &Doc, held: &[u8]) -> AzaJsonCut {
         use AzaJsonCutKind::{Between, Missing, String as Text};
-        let string = |bytes: &[u8]| match core::str::from_utf8(bytes) {
-            Ok(text) => crate::AzaJsonString::from(String::from(text)),
-            Err(_) => crate::AzaJsonString::Wtf8(bytes.to_vec().into()),
-        };
+        let string = |bytes: &[u8]| crate::AzaJsonString::from_wtf8(bytes.to_vec().into());
         let step = |open: usize, value: usize| match doc.kind(open) {
             Kind::Object => Step::Key(string(doc.bytes(value - 1))),
             _ => Step::Index((doc.vals[open].tag >> 8) as usize - 1),

@@ -83,9 +83,9 @@ enum Converted {
 
 impl Converted {
     fn new(bytes: Vec<u8>) -> Self {
-        match String::from_utf8(bytes) {
+        match partial_json_repair_kernels::utf8_string(bytes) {
             Ok(text) => Self::Text(text),
-            Err(error) => Self::Wtf8(error.into_bytes()),
+            Err(bytes) => Self::Wtf8(bytes),
         }
     }
 }
@@ -147,6 +147,7 @@ impl AzaJsonUtf16 {
 
     /// The code units it was made of, for a stream that takes them as they come.
     #[cfg(feature = "select")]
+    #[expect(clippy::disallowed_methods, reason = "one character at a time")]
     pub(crate) fn code_units(&self) -> Vec<u16> {
         let mut units = Vec::with_capacity(self.len());
         for part in self.bytes().chunk_by(|_, next| next & 0xC0 == 0x80) {

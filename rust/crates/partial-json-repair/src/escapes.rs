@@ -102,5 +102,5 @@ pub(crate) fn unfinished_escape(source: &[u8]) -> &str {
     if slashes.count() % 2 == 0 {
         return "";
     }
-    core::str::from_utf8(&source[from..]).unwrap_or_default()
+    partial_json_repair_kernels::utf8_text(&source[from..]).unwrap_or_default()
 }

@@ -132,7 +132,7 @@ impl<'t, 'de> Filling<'_, 't, 'de> {
 #[cold]
 fn large<'de, V: Visitor<'de>>(from: &[u8], double: f64, visitor: V) -> Result<V::Value, Refused> {
     if let Some(len) = crate::number::lost_integer(from, double)
-        && let Ok(text) = core::str::from_utf8(&from[..len])
+        && let Some(text) = partial_json_repair_kernels::utf8_text(&from[..len])
     {
         return super::visit_exact(super::Text::Transient(text), visitor).map_err(|_| Refused);
     }

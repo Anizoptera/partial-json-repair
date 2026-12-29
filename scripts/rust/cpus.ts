@@ -44,7 +44,7 @@ const BUILDS = {
 type Build = keyof typeof BUILDS;
 /** Whole calls, `<call>:<published file>@<bytes a feed>`: text, numbers, escapes, short values,
  * indentation, a live view fed in tokens and in packets, text beyond ASCII, a search, a parse behind a
- * search, and a write. */
+ * search, a write, and text as a JavaScript host holds it. */
 const CALLS = [
   "ours:twitter",
   "ours:citm_catalog",
@@ -64,6 +64,7 @@ const CALLS = [
   "ours-last:twitter",
   "ours-last-parse:twitter",
   "ours-write:twitter",
+  "ours-utf16:poet",
 ];
 const ROUNDS = 7;
 const MS = 60;
@@ -191,6 +192,8 @@ const answers = async () => {
   console.log(processor(offered()));
   const builds = runnable(offered()).filter((build) => build !== "again");
   console.log(`answers of the builds: ${builds.join(", ")}`);
+  // Once, in front of the builds that each ask for them.
+  await benchFiles();
   await Promise.all(
     builds.map((build) => {
       const command = `test --manifest-path rust/Cargo.toml --target-dir rust/target/cpus/tests-${build}`;

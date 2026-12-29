@@ -222,29 +222,28 @@ async function json5Suite(dir: string): Promise<void> {
     };
     // Keep the entire categories, including failures. A reader's output must
     // never select which examples enter the shared comparison.
-    await Bun.write(
-      `${structure}.part`,
+    await keep(
+      structure,
       joined(
         (f) =>
           f.endsWith(".json5") && ["arrays", "objects", "comments"].includes(f.split("/")[1] ?? ""),
       ),
     );
-    await Bun.write(
-      `${valid}.part`,
+    await keep(
+      valid,
       joined((f) => f.endsWith(".json") || f.endsWith(".json5")),
     );
-    await Bun.write(
-      `${invalid}.part`,
+    await keep(
+      invalid,
       joined((f) => f.endsWith(".txt") || f.endsWith(".js")),
     );
     await Promise.all(
       objectCases.map(async (name) => {
         const doc = contents.find(({ file }) => file.endsWith("/objects/" + name + ".json5"));
         if (!doc) throw new Error("Missing pinned JSON5 object " + name);
-        await Bun.write(individual(name) + ".part", doc.text);
+        await keep(individual(name), doc.text);
       }),
     );
-    for (const file of outputs) renameSync(file + ".part", file);
   }
 }
 
@@ -295,7 +294,13 @@ async function ensure(dir: string, name: string, url: string, digest: string): P
   const bytes = url.endsWith(".gz") ? Bun.gunzipSync(fetched) : fetched;
   const got = sha256(bytes);
   if (got !== digest) throw new Error(`bench-files: ${name} has digest ${got}, pinned ${digest}`);
-  // Written beside, then renamed, so a concurrent run never reads half a file.
-  await Bun.write(`${path}.part`, bytes);
-  renameSync(`${path}.part`, path);
+  await keep(path, bytes);
+}
+
+/** Written beside, then renamed, so a concurrent run never reads half a file. Under a name of its own,
+ * since that run may be fetching the same one. */
+async function keep(path: string, content: string | Uint8Array): Promise<void> {
+  const part = `${path}.${process.pid}.part`;
+  await Bun.write(part, content);
+  renameSync(part, path);
 }
