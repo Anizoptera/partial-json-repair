@@ -33,6 +33,7 @@ pub mod array;
 mod count;
 mod digits;
 mod escape;
+mod from_utf16;
 mod kernels;
 mod push_seen;
 mod short;
@@ -51,6 +52,7 @@ mod wide;
 pub use avx2::{Wide, Widest};
 pub use count::{lines_and_units, newlines, text_lines_and_units, utf16_units};
 pub use digits::{TEN_TO, digit_prefix, eight_digits, leading_digits};
+pub use from_utf16::{push_utf16, push_utf16_text};
 pub use push_seen::{Seen, copy_seen, push_seen, push_seen_text, reserve_feed};
 pub use short::{move_down, short};
 

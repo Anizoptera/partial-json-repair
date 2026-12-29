@@ -106,6 +106,20 @@ fn a_view_names_what_it_leaves_out() {
     }
 }
 
+/// Where a wrong closer before the string still rests on what follows, the string is read again for each
+/// view, and half an escape is no text of it there either.
+#[test]
+fn half_an_escape_is_not_shown_behind_a_wrong_closer() {
+    let mut stream = AzaJsonStreamParser::new(AzaJsonParser::default()).viewed();
+    for piece in ["[{]}}", "{", "}", "{/*", "}*/}\"\\"] {
+        assert_eq!(stream.feed(piece).count(), 0);
+    }
+    let Ok(Some(view)) = stream.view() else {
+        panic!("a view");
+    };
+    assert_eq!(canonical_of(&view.value), r#"[{},{},{},""]"#);
+}
+
 /// A view may be asked for right after a comma or a bracket, before any later value is read. Every
 /// match it shows then stands in text that has arrived.
 #[cfg(feature = "select")]

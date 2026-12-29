@@ -24,6 +24,7 @@ Search here before proposing a design. Each line holds for the inputs named; reo
 
 | Design | Result |
 |---|---|
+| UTF-16 to UTF-8: from each block of eight units take the leading ones of one kind, however few | Against the blocks of one kind alone (`e82996ff`): `ours-utf16:poet` 0.85 instructions but 1.84 cycles on Arm, `ours-utf16:twitter` 0.93 but 1.16. The next block waits for the count, while eight single characters run on guessed branches |
 | Calling the scan predicate through a function boundary per AVX2 block | Slower on 4 KB strings on the tested Intel and AMD CPUs. Inline the predicate inside the target-feature loop to avoid spilling each block. Check short runs separately with `kernel_costs`. |
 | A rival's reader feeding our own builder | 1.10–1.45x against our reader; the rival's gain is in its storage |
 | Copying a slice shorter than a vector into a zeroed block to scan it | about 160 per scan in calls that clear and copy memory, against 25 for its first and last eight bytes in one block |

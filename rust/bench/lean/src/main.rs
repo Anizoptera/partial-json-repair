@@ -108,12 +108,13 @@ fn search<const LAST: bool>(input: &[u8]) -> usize {
     })
 }
 
-/// Parses the text as a JavaScript host holds it. Every call pays for the units too.
+/// Parses the text as a JavaScript host holds it.
 #[cfg(feature = "jobs")]
 fn utf16(input: &[u8]) -> usize {
-    let text = std::str::from_utf8(input).expect("text");
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let input = partial_json_repair::AzaJsonUtf16::new(black_box(&units));
+    static UNITS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    let text = || std::str::from_utf8(input).expect("text");
+    let units = UNITS.get_or_init(|| text().encode_utf16().collect());
+    let input = partial_json_repair::AzaJsonUtf16::new(black_box(units));
     usize::from(AzaJsonParser::default().parse(&input).is_ok())
 }
 

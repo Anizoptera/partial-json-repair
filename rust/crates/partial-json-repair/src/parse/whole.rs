@@ -2113,6 +2113,17 @@ impl StreamValues {
             .map_or(&[], |(growing, doc)| growing.last_text(len, behind, doc))
     }
 
+    /// Has the value let go of a character that is cut at the end of those bytes: how many of them.
+    pub(crate) fn give_back(&mut self) -> usize {
+        let doc = self
+            .arrived
+            .as_mut()
+            .and_then(|arrived| arrived.value.yy_alone());
+        self.growing
+            .as_mut()
+            .map_or(0, |growing| growing.give_back(doc))
+    }
+
     /// The held text is UTF-8 as far as `to`.
     pub(crate) fn note_checked(&mut self, to: usize) {
         self.checked = to;
@@ -2634,6 +2645,8 @@ pub(crate) fn split_character(bytes: &[u8]) -> usize {
         // All of it stands there, right or wrong.
         (..0xE0, 2..) | (..0xF0, 3) => 0,
         (0xC2..0xF5, 1) => 1,
+        // Most of these characters: any byte that goes on may follow the lead.
+        (0xE1..=0xEC | 0xEE | 0xEF, 2) if tail[lead + 1] >= 0x80 => 2,
         _ => match core::str::from_utf8(&tail[lead..]) {
             Err(error) if error.error_len().is_none() => there,
             _ => 0,

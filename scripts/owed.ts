@@ -161,7 +161,11 @@ function changesCode(commit: string): boolean {
     .filter(Boolean);
   const blob = (rev: string, path: string) => {
     try {
-      return git(["show", `${rev}:${path}`]);
+      // A file the commit adds or deletes is in one of the two only: no message for that.
+      return execFileSync("git", ["show", `${rev}:${path}`], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
     } catch {
       return "";
     }

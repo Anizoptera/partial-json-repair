@@ -5,9 +5,10 @@
  * Compares whole calls of the crate with an earlier commit: here within the minute, and on processors
  * this machine does not have.
  *
- * `here <commit> [--x86] <call>...`
- *                   counts instructions and cycles of the working tree against `<commit>`; `--x86`
- *                   builds for x86_64 with AVX2, which this machine translates
+ * `here <commit> <call>...`
+ *                   counts instructions and cycles of the working tree against `<commit>`, built for
+ *                   this machine and for x86_64 with AVX2, which it translates: a gain on one that
+ *                   costs the other shows at once
  * `push`            sends the files of the checked commit to `origin` and collects what the free
  *                   runners print
  * `collect`         waits for the last run and prints it, pushing nothing
@@ -235,24 +236,21 @@ const time = async () => {
 };
 
 /** The loop while a change is made: only the crate is built, no rival, so an answer takes a minute. */
-const here = async (commit: string, given: readonly string[]) => {
-  const calls = given.filter((call) => call !== "--x86");
+const here = async (commit: string, calls: readonly string[]) => {
   if (calls.length === 0) throw new Error(`name calls, such as ${CALLS.slice(0, 3).join(" ")}`);
-  const target = calls.length === given.length ? [] : ["--target", "x86_64-apple-darwin"];
   const cases = await benchFiles();
   using old = scratchDir("pjr-cpus-");
-  const programs = await Promise.all([
-    lean("before", target, earlier(commit, old.path)),
-    lean("default", target),
-  ]);
-  const env = {
-    PJR_BENCH_CASES: cases,
-    PJR_PROFILE_MS: "150",
-    ...(target.length === 0 ? {} : { ROSETTA_ADVERTISE_AVX: "1" }),
-  };
-  for (const call of calls) {
+  const sources = earlier(commit, old.path);
+  const targets = [[], ["--target", "x86_64-apple-darwin"]];
+  const programs = await Promise.all(
+    targets.map((target) =>
+      Promise.all([lean("before", target, sources), lean("default", target)]),
+    ),
+  );
+  const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: "150", ROSETTA_ADVERTISE_AVX: "1" };
+  const compared = (call: string, pair: readonly string[]) => {
     // Other work only adds to a count, so the least of a few runs is the call itself.
-    const [before, after] = programs.map((program) => {
+    const [before, after] = pair.map((program) => {
       const runs = Array.from(
         { length: 5 },
         () =>
@@ -269,10 +267,10 @@ const here = async (commit: string, given: readonly string[]) => {
       throw new Error(`no measurement: ${call}`);
     const ratio = (count: "insn" | "cycles") => (after[count] / before[count]).toFixed(4);
     const differs = before.answer === after.answer ? "" : ", ANSWERS DIFFER";
-    console.log(
-      `\`${call}\` B/A ${ratio("insn")} instructions, ${ratio("cycles")} cycles${differs}`,
-    );
-  }
+    return `B/A ${ratio("insn")} instructions, ${ratio("cycles")} cycles${differs}`;
+  };
+  for (const call of calls)
+    console.log(`\`${call}\` ${programs.map((pair) => compared(call, pair)).join("; x86 ")}`);
 };
 
 /** The programs run from a folder of their own on the other machine, which is removed with them. */
@@ -370,6 +368,11 @@ interface Run {
   readonly databaseId: number;
   readonly url: string;
 }
+interface Job {
+  readonly databaseId: number;
+  readonly name: string;
+  readonly conclusion: string;
+}
 /** Waits for the run of the last snapshot and keeps what it printed. */
 const collect = async () => {
   const snapshot = published();
@@ -398,7 +401,19 @@ const collect = async () => {
     cwd: ROOT,
     stdio: "ignore",
   });
-  const log = run(["gh", "run", "view", id, "--log"], { quiet: true });
+  // One job at a time: a job that never got a machine has no log, and asking for all of them at once
+  // then answers with none.
+  const { jobs } = JSON.parse(
+    run(["gh", "run", "view", id, "--json", "jobs"], { quiet: true }),
+  ) as {
+    readonly jobs: readonly Job[];
+  };
+  const log = jobs
+    .filter((job) => job.conclusion !== "cancelled")
+    .map((job) =>
+      run(["gh", "run", "view", "--job", String(job.databaseId), "--log"], { quiet: true }),
+    )
+    .join("\n");
   const file = join(ROOT, "evidence", "cpus", `${snapshot.slice(0, 8)}.log`);
   await Bun.write(file, log);
   console.log(`whole log: ${file}`);
@@ -408,7 +423,9 @@ const collect = async () => {
     if (/^(?:processor|answers of|call |ours|test result|error|panicked)/u.test(shown))
       console.log(`${job}: ${shown}`);
   }
-  if (watched.status !== 0) throw new Error(`a job failed: ${started.url}`);
+  const failed = jobs.filter((job) => job.conclusion !== "success");
+  for (const job of failed) console.log(`${job.name}: ${job.conclusion}`);
+  if (watched.status !== 0) throw new Error(`not every job passed: ${started.url}`);
 };
 
 const [verb, host, commit, ...calls] = process.argv.slice(2);
@@ -421,7 +438,7 @@ else if (verb === "time") await time();
 else if (verb === "remote" && host !== undefined) await remote(host, commit);
 else {
   console.error(
-    "usage: bun scripts/rust/cpus.ts here <commit> [--x86] <call>... | push | collect | remote <host> [<commit>] | answers | time",
+    "usage: bun scripts/rust/cpus.ts here <commit> <call>... | push | collect | remote <host> [<commit>] | answers | time",
   );
   process.exit(2);
 }

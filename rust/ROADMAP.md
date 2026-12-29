@@ -8,19 +8,15 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 **Done** means: the named input returns the stated result through every public call the entry names, a test holds it and was seen red first, and the entry is deleted.
 
-**THE QUEUE** starts with the x86 kernels (1), since they still change shipped code. The full count, check and baseline (2) run once, behind the last change: each is void after another edit.
+**THE QUEUE** holds the closing checks (1). They run once, behind the last change to shipped code: each is void after another edit.
 
-1. **Finish the crate.**
-  - [ ] **x86: confirm the AVX-512 search loops.** `bun scripts/rust/cpus.ts push` times them against the last snapshot. `ours-last` and `ours-texts` gain where the runner has AVX-512, and `ours-last-parse` is no slower there, else 64-byte vectors lower the clock for what follows ⇒ delete `Widest`. `ours-view:poet@16` is faster than before on every x86 runner, else fix `short_utf8.rs`. Edits: `partial-json-repair-kernels/src/avx2.rs`.
-
-2. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
+1. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
   - [ ] Count once with `bun rust/bench/insn.ts 115259cd`. Resolve regressions per delivery and keep missing evidence visible.
   - [ ] Pass `bun run check` on the settled tree.
   - [ ] Run `bun run bench:baseline` and inspect the results.
 
 ## Small oddities
 
-- [ ] Rust live view: fed `[{]}}`, `{`, `}`, `{/*`, `}*/}"\`, it shows `\` as the text of the last string until more arrives; the same text in one feed shows it empty. Edits: `yy/recover/live.rs`.
 - [ ] TypeScript: a selection over values joined by commas without brackets (`[1],[2]`) sees only the first; a whole read returns the list of both.
 
 ## Rivals not counted yet

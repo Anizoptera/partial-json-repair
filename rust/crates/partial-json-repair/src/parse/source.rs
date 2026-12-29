@@ -94,11 +94,23 @@ impl AzaJsonUtf16 {
     /// Converts `units`; a lone surrogate, including one cut at the end, survives as data.
     #[must_use]
     pub fn new(units: &[u16]) -> Self {
-        Self::converted(
-            Transcoder::mixed(0, false),
-            AzaJsonChunk::Utf16(units),
-            units.len(),
-        )
+        let mut transcoder = Transcoder::mixed(0, false);
+        // Room for ASCII, and for what the last piece asks for in case it is not.
+        let mut text = String::with_capacity(units.len() + 2 * units.len().min(1024) + 16);
+        let taken = transcoder.text(&mut text, units);
+        let bytes = if taken == units.len() {
+            Converted::Text(text)
+        } else {
+            let mut bytes = text.into_bytes();
+            transcoder.push(&mut bytes, AzaJsonChunk::Utf16(&units[taken..]));
+            transcoder.finish(&mut bytes);
+            Converted::Wtf8(bytes)
+        };
+        Self {
+            bytes,
+            transcoder,
+            unit: AzaJsonUnit::Utf16,
+        }
     }
 
     /// Converts bytes a mark declares to be in `encoding`, and says where units stand that are no
@@ -108,11 +120,15 @@ impl AzaJsonUtf16 {
         bytes: &[u8],
         encoding: AzaJsonEncoding,
     ) -> (Self, Vec<core::ops::Range<usize>>) {
-        let mut read = Self::converted(
-            Transcoder::new(encoding),
-            AzaJsonChunk::Bytes(bytes),
-            bytes.len() / 2,
-        );
+        let (mut transcoder, input) = (Transcoder::new(encoding), AzaJsonChunk::Bytes(bytes));
+        let mut text = Vec::with_capacity(bytes.len() / 2);
+        transcoder.push(&mut text, input);
+        transcoder.finish(&mut text);
+        let mut read = Self {
+            bytes: Converted::new(text),
+            transcoder,
+            unit: input.unit(),
+        };
         let mut malformed = Vec::new();
         if let Converted::Wtf8(text) = &mut read.bytes {
             for (at, byte) in text.iter_mut().enumerate() {
@@ -124,18 +140,6 @@ impl AzaJsonUtf16 {
             read.bytes = Converted::new(core::mem::take(text));
         }
         (read, malformed)
-    }
-
-    /// `room`: how long the text is when it is ASCII.
-    fn converted(mut transcoder: Transcoder, input: AzaJsonChunk<'_>, room: usize) -> Self {
-        let mut bytes = Vec::with_capacity(room);
-        transcoder.push(&mut bytes, input);
-        transcoder.finish(&mut bytes);
-        Self {
-            bytes: Converted::new(bytes),
-            transcoder,
-            unit: input.unit(),
-        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

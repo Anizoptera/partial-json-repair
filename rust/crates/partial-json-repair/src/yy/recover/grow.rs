@@ -172,6 +172,9 @@ pub(crate) struct Growing {
     unfinished: Option<Pending>,
     /// The last string that began.
     string: Quoted,
+    /// So many bytes behind it, held too, begin a character whose end has not come. Only between
+    /// [`Self::push_text`] and [`Self::give_back`].
+    begun: usize,
     /// The open containers from the root inwards.
     open: Vec<usize>,
     /// The key whose value has yet to arrive: no value shows it before.
@@ -533,6 +536,7 @@ impl Growing {
             next: Next::First,
             unfinished: None,
             string: Quoted::behind(0, b'"', false),
+            begun: 0,
             open,
             key: None,
             max_depth: options.max_depth.get(),
@@ -614,6 +618,7 @@ impl Growing {
             next,
             unfinished: None,
             string: Quoted::behind(at, b'"', false),
+            begun: 0,
             open,
             key: waiting,
             max_depth,
@@ -766,13 +771,16 @@ impl Growing {
     #[inline(always)]
     pub(crate) fn push_text(&mut self, new: &[u8], text: bool, doc: &mut Doc) -> Took {
         let string = &mut self.string;
-        let (at, to) = (string.from + string.len, self.held + new.len());
+        let (at, to) = (string.from + string.len + self.begun, self.held + new.len());
         if doc.text.len() < to + PAD {
             grow_text(&mut doc.text, to);
         }
         let seen = partial_json_repair_kernels::copy_seen(&mut doc.text[at..], new);
         let seen = seen.unwrap_or(Seen::UNKNOWN);
-        if !seen.is_text() || !(text || seen.is_ascii()) {
+        if !seen.is_text() || !(text || seen.is_ascii() && self.begun == 0) {
+            if !text && (self.begun > 0 || seen.is_text()) {
+                return self.push_characters(new, seen, doc);
+            }
             return self.push_spelled(new, (seen, text), doc);
         }
         (self.held, string.read) = (to, to);
@@ -785,6 +793,45 @@ impl Growing {
             Some(b' ') if string.tail.newline => string.undecided(&doc.text),
             _ => 0,
         })
+    }
+
+    /// [`Self::push_text`] of bytes beyond ASCII, which stand behind the string and those that begin a
+    /// character by now. One they only begin waits there for its end.
+    #[inline(never)]
+    fn push_characters(&mut self, new: &[u8], seen: Seen, doc: &mut Doc) -> Took {
+        let shown = self.string.from + self.string.len;
+        let to = shown + self.begun + new.len();
+        let came = &doc.text[shown..to];
+        let begun = crate::parse::split_character(came);
+        let whole = came.len() - begun;
+        if !seen.is_text() || partial_json_repair_kernels::utf8_text(&came[..whole]).is_none() {
+            doc.text[to - new.len()..to].fill(0);
+            return Took::Nothing;
+        }
+        self.begun = begun;
+        self.held += new.len();
+        self.string.read = self.held;
+        self.string.len += whole;
+        if let Some(last) = doc.vals.last_mut() {
+            *last = self.string.value();
+        }
+        Took::Source(match new.last() {
+            Some(b' ') => self.string.undecided(&doc.text),
+            _ => 0,
+        })
+    }
+
+    /// Lets go of the bytes that begin a character, for whoever reads on from the held text: how many.
+    pub(crate) fn give_back(&mut self, doc: Option<&mut Doc>) -> usize {
+        let begun = core::mem::take(&mut self.begun);
+        self.held -= begun;
+        self.string.read -= begun;
+        // A caller may keep the document. They come again at this place, before anything else.
+        if let Some(doc) = doc {
+            let shown = self.string.from + self.string.len;
+            doc.text[shown..shown + begun].fill(0);
+        }
+        begun
     }
 
     /// [`Self::push_text`] of what is not mere text, which stands behind the string by now. Taken back
@@ -827,9 +874,9 @@ impl Growing {
         }
     }
 
-    /// The `len` bytes of the string it stands in that `behind` more follow.
+    /// The last `len` bytes that came by [`Self::push_text`], which `behind` more follow.
     pub(crate) fn last_text<'d>(&self, len: usize, behind: usize, doc: &'d Doc) -> &'d [u8] {
-        let to = self.string.from + self.string.len - behind;
+        let to = self.string.from + self.string.len + self.begun - behind;
         &doc.text[to - len..to]
     }
 

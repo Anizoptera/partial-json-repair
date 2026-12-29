@@ -9,16 +9,16 @@
 use crate::outcome::AzaJsonEncoding;
 use crate::parse::AzaJsonChunk;
 use crate::units::decoded::{Decoded, decode_utf8};
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 
 /// Stands for a unit the bytes cannot complete (a cut tail) or a UTF-32 value that is no scalar.
 /// `0xFF` never occurs in WTF-8, and the UTF-8 decoder reads it as one invalid byte, so it is
 /// reported as `invalid-utf8` at the original unit, as the in-place wide reader reported it.
 const INVALID: u8 = 0xff;
 
-/// Bytes between position checkpoints: a lookup counts at most this many bytes, so `k` lookups
-/// over `n` bytes cost O(n/BLOCK + k·BLOCK), never O(n·k).
-const BLOCK: usize = 4096;
+/// Units converted at once, and how far apart runs of converted text start at least, in bytes. A
+/// position is counted from the start of its run, so a lookup reads one piece, never the whole input.
+const PIECE: usize = 1024;
 
 /// One scalar or lone surrogate at the start of WTF-8 bytes.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
@@ -33,15 +33,14 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
 
 /// Original units before the end of `bytes`: a WTF-8 sequence is one unit (one UTF-16 unit,
 /// one UTF-32 scalar) except a 4-byte scalar, which is a surrogate pair in UTF-16. Additive over
-/// any split of the bytes, which is what lets checkpoints sit at arbitrary byte offsets.
+/// any split of the bytes.
 fn units(bytes: &[u8], size: usize) -> usize {
-    bytes
-        .iter()
-        .map(|&byte| {
-            usize::from(byte & 0xc0 != 0x80)
-                + usize::from(size == 2 && (0xf0..=0xf4).contains(&byte))
-        })
-        .sum()
+    if size == 2 {
+        // That one takes the byte of a cut unit for a pair.
+        let cut = bytes.iter().filter(|&&byte| byte == INVALID).count();
+        return partial_json_repair_kernels::utf16_units(bytes) - cut;
+    }
+    bytes.iter().filter(|&byte| byte & 0xc0 != 0x80).count()
 }
 
 /// WTF-8 spelling of a scalar or a surrogate, on the stack (one call per input unit).
@@ -71,7 +70,8 @@ pub(crate) fn encode(value: u32) -> ([u8; 4], usize) {
 /// Where a stretch of the buffer came from: bytes copied as received (`raw`), or units transcoded.
 /// Runs exist because one buffer can hold both (a stream mixing byte and UTF-16 chunks): raw
 /// bytes keep strict UTF-8 decoding and count one position per byte, transcoded bytes count
-/// original units.
+/// original units. Converted text starts a new one every [`PIECE`] too: the conversion knows both
+/// offsets there, so no pass has to count them.
 #[derive(Clone, Copy, Debug)]
 struct Run {
     at: usize,
@@ -93,10 +93,6 @@ pub(crate) struct Transcoder {
     /// Origin runs by logical offset (never reset by release); never empty, and `runs[0]` starts
     /// at the buffer's first retained byte.
     runs: Vec<Run>,
-    /// Original offset at logical offset `(first_block + i) * BLOCK`, for every boundary still
-    /// retained; dropped as release passes them, so it is bounded by the retained buffer.
-    marks: Vec<usize>,
-    first_block: usize,
     /// Original bytes the buffer represents; caps a position after a cut final unit, whose
     /// stand-in byte counts a whole unit.
     total: usize,
@@ -145,8 +141,6 @@ impl Transcoder {
                 original: start,
                 raw
             }],
-            marks: Vec::new(),
-            first_block: 0,
             total: start,
             pins: Vec::new(),
             switched: start,
@@ -158,7 +152,6 @@ impl Transcoder {
     pub(crate) fn adopt(&mut self, retained: &[u8]) {
         debug_assert!(self.runs[0].raw && self.total == self.start());
         self.total += retained.len();
-        self.mark(retained);
     }
 
     /// Takes `bytes`, already WTF-8 and already in the buffer, as transcoded UTF-16: text this crate
@@ -166,8 +159,10 @@ impl Transcoder {
     #[cfg(feature = "normalize-json")]
     pub(crate) fn adopt_transcoded(&mut self, bytes: &[u8]) {
         debug_assert!(!self.runs[0].raw && self.total == self.start());
-        self.total += self.per_unit * units(bytes, self.size);
-        self.mark(bytes);
+        for (nth, piece) in bytes.chunks(PIECE).enumerate() {
+            self.open_run(nth * PIECE, false);
+            self.total += self.per_unit * units(piece, self.size);
+        }
     }
 
     /// Logical offset of the first retained byte.
@@ -208,24 +203,13 @@ impl Transcoder {
                 }
             };
         }
-        // Count from the later of the run start and the last checkpoint at or before `at`;
-        // checkpoints never precede the retained start, and a run counts one way throughout.
         let run = self.runs[self.run(at)];
-        let marked = (at / BLOCK + 1)
-            .saturating_sub(self.first_block)
-            .min(self.marks.len());
-        let (from, base) = match marked.checked_sub(1) {
-            Some(i) if (self.first_block + i) * BLOCK > run.at => {
-                ((self.first_block + i) * BLOCK, self.marks[i])
-            }
-            _ => (run.at, run.original),
-        };
-        let counted = &bytes[from - start..(at - start).min(bytes.len())];
+        let counted = &bytes[run.at - start..(at - start).min(bytes.len())];
         let counted = match run.raw {
             true => counted.len(),
             false => self.per_unit * units(counted, self.size),
         };
-        (base + counted).min(self.total)
+        (run.original + counted).min(self.total)
     }
 
     /// Append one chunk. Text and UTF-16 chunks inside a declared stream join it as the scalars
@@ -236,7 +220,21 @@ impl Transcoder {
             AzaJsonChunk::Text(text) if self.per_unit == 1 => {
                 self.raw_extend(output, text.as_bytes())
             }
-            AzaJsonChunk::Bytes(bytes) => {
+            AzaJsonChunk::Bytes(mut bytes) => {
+                // Whole units of a file, some at a time; one cut between two chunks goes byte by byte.
+                while self.size == 2 && self.partial_len == 0 && bytes.len() >= 2 {
+                    let mut units = [0; 512];
+                    let pairs = bytes.as_chunks::<2>().0;
+                    let len = pairs.len().min(units.len());
+                    for (unit, &pair) in units.iter_mut().zip(pairs) {
+                        *unit = match self.little {
+                            true => u16::from_le_bytes(pair),
+                            false => u16::from_be_bytes(pair),
+                        };
+                    }
+                    self.units(output, &units[..len]);
+                    bytes = &bytes[2 * len..];
+                }
                 for &byte in bytes {
                     self.partial[self.partial_len] = byte;
                     self.partial_len += 1;
@@ -258,16 +256,7 @@ impl Transcoder {
             AzaJsonChunk::Utf16(units) => {
                 self.cut(output);
                 match self.size {
-                    2 => {
-                        let mut rest = units;
-                        while !rest.is_empty() {
-                            rest = self.ascii_run(output, rest);
-                            if let Some((&unit, tail)) = rest.split_first() {
-                                self.unit(output, unit.into());
-                                rest = tail;
-                            }
-                        }
-                    }
+                    2 => self.units(output, units),
                     _ => char::decode_utf16(units.iter().copied()).for_each(|c| match c {
                         Ok(c) => self.unit_scalar(output, c),
                         Err(_) => self.emit(output, &[INVALID], 4),
@@ -275,14 +264,12 @@ impl Transcoder {
                 }
             }
         }
-        self.mark(output);
     }
 
     /// End of input: a held high surrogate is lone, and a partial unit is a cut one.
     pub(crate) fn finish(&mut self, output: &mut Vec<u8>) {
         self.cut(output);
         self.flush_high(output);
-        self.mark(output);
     }
 
     /// Whether received input still waits to be emitted: a partial unit or a high surrogate.
@@ -329,10 +316,6 @@ impl Transcoder {
             original,
             raw,
         };
-        let keep = start.div_ceil(BLOCK);
-        let drop = keep.saturating_sub(self.first_block).min(self.marks.len());
-        self.marks.drain(..drop);
-        self.first_block += drop;
     }
 
     fn unit_scalar(&mut self, output: &mut Vec<u8>, c: char) {
@@ -377,21 +360,47 @@ impl Transcoder {
         self.emit(output, &bytes[..len], self.per_unit);
     }
 
-    /// Copies the leading run of ASCII units as one byte each and returns the rest. JSON is mostly
-    /// ASCII, and this is the transcoder's common path: one bulk extend instead of a surrogate-state
-    /// step per unit. A held high surrogate before the run is lone, as `unit` would decide.
-    fn ascii_run<'u>(&mut self, output: &mut Vec<u8>, units: &'u [u16]) -> &'u [u16] {
-        let ascii = units
-            .iter()
-            .position(|&unit| unit >= 0x80)
-            .unwrap_or(units.len());
-        if ascii > 0 {
-            self.flush_high(output);
-            self.open_run(output.len(), false);
-            output.extend(units[..ascii].iter().map(|&unit| unit.to_le_bytes()[0]));
-            self.total += self.per_unit * ascii;
+    /// UTF-16 units, all but a half of a pair that stands alone taken in runs.
+    fn units(&mut self, output: &mut Vec<u8>, mut units: &[u16]) {
+        while !units.is_empty() {
+            if self.high.is_none() {
+                let push = partial_json_repair_kernels::push_utf16;
+                units = &units[self.pieces(output, units, Vec::len, push)..];
+            }
+            if let Some((&unit, rest)) = units.split_first() {
+                self.unit(output, unit.into());
+                units = rest;
+            }
         }
-        &units[ascii..]
+    }
+
+    /// The first of `units`, up to a half of a pair that stands alone, in text that so stays text:
+    /// how many were taken.
+    pub(crate) fn text(&mut self, output: &mut String, units: &[u16]) -> usize {
+        let push = partial_json_repair_kernels::push_utf16_text;
+        self.pieces(output, units, String::len, push)
+    }
+
+    fn pieces<T>(
+        &mut self,
+        output: &mut T,
+        units: &[u16],
+        len: impl Fn(&T) -> usize,
+        push: impl Fn(&mut T, &[u16]) -> usize,
+    ) -> usize {
+        let mut taken = 0;
+        while taken < units.len() {
+            self.open_run(len(output), false);
+            let piece = &units[taken..units.len().min(taken + PIECE)];
+            // A pair cut by the edge of a piece starts the next one.
+            let now = push(output, piece);
+            if now == 0 {
+                break;
+            }
+            self.total += self.per_unit * now;
+            taken += now;
+        }
+        taken
     }
 
     fn flush_high(&mut self, output: &mut Vec<u8>) {
@@ -418,11 +427,12 @@ impl Transcoder {
         self.total += bytes.len();
     }
 
-    /// Starts a run at the buffer end unless the last run already has this origin.
+    /// Starts a run at the buffer end unless the last one has this origin and, for converted text,
+    /// started less than a piece ago.
     fn open_run(&mut self, len: usize, raw: bool) {
         let at = self.start() + len;
         let last = self.runs.last_mut().expect("runs are never empty");
-        if last.raw == raw {
+        if last.raw == raw && (raw || at - last.at < PIECE) {
             return;
         }
         match last.at == at {
@@ -439,18 +449,5 @@ impl Transcoder {
         self.open_run(output.len(), false);
         output.extend_from_slice(bytes);
         self.total += original;
-    }
-
-    /// Records a checkpoint at every block boundary the buffer now reaches.
-    fn mark(&mut self, output: &[u8]) {
-        if self.marks.is_empty() {
-            self.first_block = self.start().div_ceil(BLOCK);
-        }
-        let end = self.start() + output.len();
-        // Each new checkpoint counts from the previous one, so marking is O(appended bytes).
-        while (self.first_block + self.marks.len()) * BLOCK <= end {
-            let original = self.original(output, (self.first_block + self.marks.len()) * BLOCK);
-            self.marks.push(original);
-        }
     }
 }

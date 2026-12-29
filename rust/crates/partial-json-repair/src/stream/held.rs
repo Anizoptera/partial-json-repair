@@ -1673,7 +1673,11 @@ impl HeldText {
         if owed > 0 {
             self.buffer.settle(self.values.last_text(owed, 0));
             self.looked = self.buffer.bytes().len();
-            self.values.note_checked(self.looked);
+            let begun = self.values.give_back();
+            if begun > 0 {
+                self.unseen = Seen::SPLIT;
+            }
+            self.values.note_checked(self.looked - begun);
         }
     }
 
@@ -4824,7 +4828,7 @@ mod tests {
 
     #[test]
     fn text_owed_to_the_held_text_is_never_missed() {
-        const TEXT: &str = "{\"id\": 1, \"text\": \"a reply that doesn't end for more than a few words, \\n and \\\"more\\\" \\u00e9 é 안녕 words that  \\t go on, {and} on until it ends here\", \"n\": [2]}\n[3]";
+        const TEXT: &str = "{\"id\": 1, \"text\": \"a reply that doesn't end for more than a few words, \\n and \\\"more\\\" \\u00e9 é 안녕 日本🙂 words that  \\t go on, {and} on until it ends here\", \"n\": [2]}\n[3]";
         let parser = AzaJsonParser::default();
         let told = |arrived: Option<&super::Arrived>| {
             arrived.map(|arrived| (canonical_of(&arrived.value), arrived.pending.is_some()))

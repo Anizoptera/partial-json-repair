@@ -20,7 +20,7 @@ Read from source: sonic-rs 0.5.12 with sonic-number 0.1.3, jiter 0.21.0, simd-js
 | Pass over whitespace | two bytes one by one, then 16 per compare | sonic-rs: a 64-byte map kept between calls. simdjson, simd-json, rsonpath: absent from the index, so never met | `mesh.pretty`, `indented` |
 | Mark structure in blocks | `stage1_masks` and `nesting` in the kernels crate; `Marks` in `yy/at_path.rs` uses `nesting` on NEON | simdjson, simd-json: nibble table lookup. rsonpath: classifiers switched per state. succinctly: a bit index with rank and select | `path-index`, `get-stop` |
 | Tell which bytes stand in strings | six shift-and-xor steps | On ARM the same steps in simdjson, sonic-rs and simd-json, whose authors found carry-less multiplication slower there; that multiplication on x86. succinctly: bit deposit under SVE2 and BMI2 | nothing |
-| UTF-16 to UTF-8 | our own transcoder | Libraries: simdutf (C++), encoding_rs | `utf16` rows |
+| UTF-16 to UTF-8 | `push_utf16`: blocks of ASCII and of three-byte characters, anything mixed one character at a time | Libraries: simdutf (C++), encoding_rs | `utf16` rows |
 
 ## Numbers
 

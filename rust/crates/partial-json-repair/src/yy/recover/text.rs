@@ -1184,8 +1184,9 @@ impl Recovery<'_, '_> {
         }
         let doubt = doubt.filter(|_| arriving && self.touched.get());
         let read = match pieces {
-            // The scan met every backslash up to the end it chose, but for those of pasted JSON.
-            None if reading.escapes[1].is_none() && !reading.pasted => {
+            // The scan met every backslash up to the end it chose, but for those of pasted JSON and one
+            // at the end of the text, which it steps past.
+            None if reading.escapes[1].is_none() && !reading.pasted && i <= json.len() => {
                 self.store(from, &body, Spelling::Raw)
             }
             None => self.store(from, &body, Spelling::Escaped),

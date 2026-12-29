@@ -15,7 +15,7 @@ The sibling repository `uuid-slug` (checked out beside this one, `../uuid-slug`)
 
 Run the release kernel test binary with `--ignored --nocapture kernel_costs` after the answer tests. Compare each scan with SSE2 and both array widths. Check early stops in long buffers and whole calls before changing dispatch.
 
-**First ask here:** `bun scripts/rust/cpus.ts here <base> --x86 <call>...` counts the instructions of the x86 build on this machine and shows most losses before a push. Its cycles are the translation's, so judge time on the runners.
+**First ask here:** `bun scripts/rust/cpus.ts here <base> <call>...` counts the Arm and the x86 build on this machine and shows most losses before a push. **A gain on one processor never pays for a loss on another:** give each the code that suits it. The x86 cycles are the translation's, so judge time on the runners.
 
 **Need a processor this machine lacks? Run `bun scripts/rust/cpus.ts push`, never a Git push of your own.** It sends the files of the commit that passed `bun run check`, as one snapshot, to the branch `cpus` of `origin`, which starts `.github/workflows/cpus.yml` on every free runner. It waits and prints what they found. The maintainer allows this push without asking each time: no history leaves this machine, `main` stays untouched, and the script refuses an unchecked commit and a private name. Never push `main` for a test: old commits hold private names, and a push publishes them for good. One run answers a planned question, so batch the changes first. `collect` reads the last run again.
 
