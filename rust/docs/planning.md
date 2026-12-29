@@ -20,7 +20,7 @@ Keep the `**THE QUEUE` marker, numbered items at column one and entries indented
 
 - **Fix at the shared decision, close per entry.** One change may close several entries; each is checked on its own input with its own neighbours.
 - **NEVER patch a reader the plan replaces.** Its wrong answers become entries of the replacement. A crash, leak or lost value reaching callers before the replacement lands is the exception: fix it where it is.
-- A batch includes pending changes to the caller, engine and answer check. List those files under `Edits:`. Use focused tests and named rows until they land. Run the full count and check separately once the batch settles.
+- A batch includes pending changes to the caller, engine and answer check. List those files under `Edits:`. Use focused tests and `bun scripts/rust/cpus.ts here` (`rust/bench/AGENTS.md`) until they land. Run the full count and check separately once the batch settles.
 - Close on the requested result in the named call. A smaller difference count, a green unrelated check or a faster row closes nothing. A speed entry closes only when `insn.ts` shows its row moved.
 - Tell a wrong result from a missing setting and from a different default. Reproduce the exact call with its settings, input form and features first.
 - Regressions keep their original base and rows as their own entries. Regressions in code the plan deletes die with it.

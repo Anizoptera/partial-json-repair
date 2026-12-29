@@ -36,9 +36,19 @@ mod escape;
 mod kernels;
 mod push_seen;
 mod short;
+#[cfg(all(
+    feature = "simd-utf8",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
+mod short_utf8;
 pub mod swar;
 mod wide;
 
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+pub use avx2::{Wide, Widest};
 pub use count::{lines_and_units, newlines, text_lines_and_units, utf16_units};
 pub use digits::{TEN_TO, digit_prefix, eight_digits, leading_digits};
 pub use push_seen::{Seen, copy_seen, push_seen, push_seen_text, reserve_feed};
@@ -148,9 +158,7 @@ pub fn utf8_text(bytes: &[u8]) -> Option<&str> {
         // Per length, from one probe of instructions per byte (std / simdutf8 / this):
         // `simdutf8` sends inputs of 64 bytes or fewer to std's scalar loop (CJK 10.8/B at 64
         // against 1.3/B past 100), so short text is tested for ASCII by words (8 bytes: 2.5/B
-        // against std 8.4/B), and short non-ASCII text from 32 bytes on is validated as a
-        // zero-padded 80-byte block (64 bytes: 4.6/B against 10.8/B; zeros are ASCII). Below 32
-        // bytes the block's fixed cost loses to std (8 bytes: 28.9/B against 10.1/B).
+        // against std 8.4/B), and other short text by `short_utf8`.
         // Up to 256 bytes one look for a high bit settles most text for a tenth of the validator.
         if bytes.len() > 256 {
             return long_text(bytes);
@@ -248,19 +256,14 @@ fn short_text(bytes: &[u8]) -> Option<&str> {
             bytes.is_ascii()
         };
         if !ascii {
-            if bytes.len() < 32 {
-                return core::str::from_utf8(bytes).ok();
-            }
             if bytes.len() > 64 {
                 return simdutf8::basic::from_utf8(bytes).ok();
             }
-            let mut block = [0u8; 80];
-            block[..bytes.len()].copy_from_slice(bytes);
-            simdutf8::basic::from_utf8(&block).ok()?;
+            if !short_utf8::is_text(bytes) {
+                return None;
+            }
         }
-        // SAFETY: every byte is ASCII, or the padded block holding exactly these bytes followed
-        // by ASCII zeros was valid UTF-8, so `bytes` (which ends before the zeros) is too: a
-        // sequence cut at its end would have met a zero where a continuation byte is required.
+        // SAFETY: every byte is ASCII, or all of them were just found to be UTF-8.
         Some(unsafe { core::str::from_utf8_unchecked(bytes) })
     }
 }
@@ -656,78 +659,75 @@ pub struct Nesting {
     pub text: u64,
 }
 
-/// [`Nesting`] of one block, in less than half the work of [`stage1_masks_search`].
+/// [`Nesting`] of one block, in less than half the work of [`stage1_masks_search`]. A loop over many
+/// asks the CPU once instead ([`Blocks`]).
 #[must_use]
 #[inline]
 pub fn nesting(block: &[u8; 64]) -> Nesting {
-    #[cfg(all(
-        any(feature = "simd", feature = "simd-index"),
-        target_arch = "aarch64",
-        target_feature = "neon"
-    ))]
-    {
-        crate::neon::nesting(block)
-    }
-    #[cfg(not(all(
-        any(feature = "simd", feature = "simd-index"),
-        target_arch = "aarch64",
-        target_feature = "neon"
-    )))]
-    {
-        #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU has just been found to have AVX2.
-            #[allow(unsafe_code)]
-            return unsafe { crate::avx2::nesting(block) };
-        }
-        dispatch::nesting(block)
-    }
-}
-
-/// Whether the CPU has AVX2 and what came with it: `avx2,bmi1,bmi2,popcnt,pclmulqdq`. For a loop compiled
-/// a second time with them.
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-#[must_use]
-#[inline]
-pub fn has_wide() -> bool {
-    std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("popcnt")
-        && std::is_x86_feature_detected!("pclmulqdq")
-        && std::is_x86_feature_detected!("bmi1")
-        && std::is_x86_feature_detected!("bmi2")
-}
-
-/// The bytes from each opening quote to before its closing one, where the block starts outside a
-/// string: bit i is the parity of `quotes` up to it.
-#[must_use]
-#[inline]
-#[allow(clippy::needless_return, reason = "each target keeps one of the arms")]
-pub fn between_quotes(quotes: u64) -> u64 {
     #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-    if std::is_x86_feature_detected!("pclmulqdq") {
-        // SAFETY: the CPU has just been found to have it.
-        #[allow(unsafe_code)]
-        return unsafe { crate::avx2::between_quotes(quotes) };
+    if let Some(wide) = Wide::found() {
+        return wide.nesting(block);
     }
-    #[cfg(all(
-        any(feature = "simd", feature = "simd-index"),
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_feature = "aes"
-    ))]
-    {
-        crate::neon::between_quotes(quotes)
+    Common.nesting(block)
+}
+
+/// The vectors a loop over blocks reads them with, chosen once in front of it. To have one is proof that
+/// the CPU has them too.
+pub trait Blocks: Copy {
+    /// What decides in one block.
+    fn nesting(self, block: &[u8; 64]) -> Nesting;
+    /// The bytes from each opening quote to before its closing one, where the block starts outside a
+    /// string: bit i is the parity of `quotes` up to it.
+    fn between_quotes(self, quotes: u64) -> u64;
+}
+
+/// Those every CPU of the target has.
+#[derive(Clone, Copy, Debug)]
+pub struct Common;
+
+impl Blocks for Common {
+    #[inline(always)]
+    fn nesting(self, block: &[u8; 64]) -> Nesting {
+        #[cfg(all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon"
+        ))]
+        {
+            crate::neon::nesting(block)
+        }
+        #[cfg(not(all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon"
+        )))]
+        {
+            dispatch::nesting(block)
+        }
     }
-    #[cfg(not(all(
-        any(feature = "simd", feature = "simd-index"),
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_feature = "aes"
-    )))]
-    {
-        [1, 2, 4, 8, 16, 32]
-            .into_iter()
-            .fold(quotes, |inside, shift| inside ^ inside << shift)
+
+    #[inline(always)]
+    fn between_quotes(self, quotes: u64) -> u64 {
+        #[cfg(all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_feature = "aes"
+        ))]
+        {
+            crate::neon::between_quotes(quotes)
+        }
+        #[cfg(not(all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_feature = "aes"
+        )))]
+        {
+            [1, 2, 4, 8, 16, 32]
+                .into_iter()
+                .fold(quotes, |inside, shift| inside ^ inside << shift)
+        }
     }
 }
 

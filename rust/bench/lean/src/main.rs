@@ -155,6 +155,12 @@ fn main() {
         "ours-texts" => (search::<false> as fn(&[u8]) -> usize, "search"),
         #[cfg(feature = "jobs")]
         "ours-last" => (search::<true> as fn(&[u8]) -> usize, "search"),
+        // Wide vectors can lower the clock of the core for what runs next.
+        #[cfg(feature = "jobs")]
+        "ours-last-parse" => (
+            (|input| search::<true>(input) + parse(input)) as fn(&[u8]) -> usize,
+            "search and parse",
+        ),
         #[cfg(feature = "jobs")]
         "ours-write" => bind!(write),
         other => {

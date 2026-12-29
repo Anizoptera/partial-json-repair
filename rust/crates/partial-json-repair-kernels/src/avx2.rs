@@ -1,9 +1,9 @@
-//! Kernels that ask an x86_64 CPU for AVX2 at run time, each where its text is long enough to pay for the
-//! question. A build of the whole reader for AVX2 gains nothing beyond them, and reads whole documents
-//! slower on AMD (`rust/bench/per-cpu.md`).
+//! Kernels for the x86_64 CPUs found at run time to have AVX2 or AVX-512, each where its text is long
+//! enough to pay for the question. A build of the whole reader for either gains nothing beyond them, and
+//! reads whole documents slower on AMD (`rust/bench/per-cpu.md`).
 
 use crate::{
-    Nesting,
+    Blocks, Nesting,
     push_seen::halves::{HIGH, LOW},
 };
 use core::arch::x86_64::{
@@ -11,7 +11,70 @@ use core::arch::x86_64::{
     _mm_set1_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
     _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+    _mm512_cmpeq_epi8_mask, _mm512_cmpgt_epu8_mask, _mm512_loadu_si512, _mm512_or_si512,
+    _mm512_set1_epi8,
 };
+
+/// AVX2 and what came with it: `avx2,bmi1,bmi2,popcnt,pclmulqdq`.
+#[derive(Clone, Copy, Debug)]
+pub struct Wide(());
+
+/// AVX-512 beside them, whose comparisons are masks: also `avx512f,avx512bw,avx512vl`.
+#[derive(Clone, Copy, Debug)]
+pub struct Widest(Wide);
+
+impl Wide {
+    /// `None`: this CPU lacks one of them.
+    #[must_use]
+    #[inline]
+    pub fn found() -> Option<Self> {
+        (std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("popcnt")
+            && std::is_x86_feature_detected!("pclmulqdq")
+            && std::is_x86_feature_detected!("bmi1")
+            && std::is_x86_feature_detected!("bmi2"))
+        .then_some(Self(()))
+    }
+}
+
+impl Widest {
+    /// `None`: this CPU lacks one of them.
+    #[must_use]
+    #[inline]
+    pub fn found() -> Option<Self> {
+        (std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vl"))
+        .then(Wide::found)
+        .flatten()
+        .map(Self)
+    }
+}
+
+impl Blocks for Wide {
+    #[inline(always)]
+    fn nesting(self, block: &[u8; 64]) -> Nesting {
+        // SAFETY: `found` alone makes a `Wide`.
+        unsafe { nesting(block) }
+    }
+    #[inline(always)]
+    fn between_quotes(self, quotes: u64) -> u64 {
+        // SAFETY: `found` alone makes a `Wide`.
+        unsafe { between_quotes(quotes) }
+    }
+}
+
+impl Blocks for Widest {
+    #[inline(always)]
+    fn nesting(self, block: &[u8; 64]) -> Nesting {
+        // SAFETY: `found` alone makes a `Widest`.
+        unsafe { nesting_of_masks(block) }
+    }
+    #[inline(always)]
+    fn between_quotes(self, quotes: u64) -> u64 {
+        self.0.between_quotes(quotes)
+    }
+}
 
 #[target_feature(enable = "avx2")]
 fn twice(table: &[u8; 16]) -> __m256i {
@@ -38,10 +101,29 @@ pub(crate) fn kinds(bytes: &[u8]) -> u8 {
     lanes.iter().fold(0, |all, kinds| all | kinds)
 }
 
-/// [`crate::nesting`].
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+fn nesting_of_masks(block: &[u8; 64]) -> Nesting {
+    // SAFETY: the array holds the 64 bytes read, at any alignment.
+    let block = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+    let space = _mm512_set1_epi8(0x20);
+    // Maps `[` onto `{` and `]` onto `}`, and nothing else onto either.
+    let either = _mm512_or_si512(block, space);
+    let is = |bytes, byte: u8| _mm512_cmpeq_epi8_mask(bytes, _mm512_set1_epi8(byte.cast_signed()));
+    Nesting {
+        quote: is(block, b'"'),
+        opens: is(either, b'{'),
+        closes: is(either, b'}'),
+        commas: is(block, b','),
+        backslash: is(block, b'\\'),
+        breaks: is(block, b'\n'),
+        text: _mm512_cmpgt_epu8_mask(block, space),
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
-pub(crate) fn nesting(block: &[u8; 64]) -> Nesting {
+fn nesting(block: &[u8; 64]) -> Nesting {
     let load = |at: usize| {
         let half: &[u8; 32] = &block.as_chunks().0[at];
         // SAFETY: the array holds the 32 bytes read, at any alignment.
@@ -72,10 +154,10 @@ pub(crate) fn nesting(block: &[u8; 64]) -> Nesting {
     }
 }
 
-/// [`crate::between_quotes`]: a product without carries by all ones adds up the bits below each.
+/// A product without carries by all ones adds up the bits below each.
 #[target_feature(enable = "pclmulqdq")]
 #[inline]
-pub(crate) fn between_quotes(quotes: u64) -> u64 {
+fn between_quotes(quotes: u64) -> u64 {
     let product =
         _mm_clmulepi64_si128::<0>(_mm_set_epi64x(0, quotes.cast_signed()), _mm_set1_epi8(-1));
     _mm_cvtsi128_si64(product).cast_unsigned()

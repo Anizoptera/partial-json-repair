@@ -318,7 +318,7 @@ const ROWS: string[] = [
   ...fed(["ours-stream", "ours-view", "ours-open-view", "ours-fragments", "ours-selected-stream"]),
   ...fed(["ours-stream"], ["dirty/32768"]),
   // Non-ASCII text streamed: each chunk's UTF-8 check on three-byte characters.
-  ...fed(["ours-stream"], ["cjk/32768"]),
+  ...fed(["ours-stream", "ours-view"], ["cjk/32768"]),
   // CV1 schema-guided streamed view (the transcript case carries the schema's shape).
   ...fed(["ours-schema-view"], ["transcript/1024", "transcript/32768"]),
   // The same told as the typed nodes each feed changed.

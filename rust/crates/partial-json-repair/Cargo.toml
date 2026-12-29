@@ -56,8 +56,6 @@ safe-text = []
 # The standard library: buffers kept between calls on one thread, reader and writer doors, paced
 # previews and kept schemas. Every build reads JSON with the same readers.
 std = ["serde?/std", "partial-json-repair-kernels/std"]
-# AVX-512 kernels; take effect only where the `avx512f` target feature is on.
-avx512 = ["std", "sonic-simd/avx512"]
 # Internal continuation access for the native and WebAssembly transport crates. Unstable: no semver
 # promise, hidden from docs, and changed together with those crates.
 boundary = []

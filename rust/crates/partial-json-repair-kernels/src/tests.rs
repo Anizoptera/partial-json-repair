@@ -10,7 +10,7 @@ use std::vec::Vec;
 
 use proptest::prelude::*;
 
-use crate::{Masks, swar};
+use crate::{Blocks as _, Masks, swar};
 
 struct Backend {
     name: &'static str,
@@ -370,7 +370,12 @@ proptest! {
         prop_assert_eq!(crate::nesting(&full), want);
         let quotes = want.quote;
         let inside = (0..64).fold(0u64, |m, i| m | (u64::from((quotes << (63 - i)).count_ones() % 2) << i));
-        prop_assert_eq!(crate::between_quotes(quotes), inside);
+        prop_assert_eq!((crate::Common.nesting(&full), crate::Common.between_quotes(quotes)), (want, inside));
+        #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+        {
+            prop_assert!(crate::Wide::found().is_none_or(|by| (by.nesting(&full), by.between_quotes(quotes)) == (want, inside)));
+            prop_assert!(crate::Widest::found().is_none_or(|by| (by.nesting(&full), by.between_quotes(quotes)) == (want, inside)));
+        }
     }
 
 }

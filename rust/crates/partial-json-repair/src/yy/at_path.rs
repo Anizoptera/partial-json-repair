@@ -12,7 +12,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use partial_json_repair_kernels::Nesting;
+use partial_json_repair_kernels::{Blocks, Common, Nesting};
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+use partial_json_repair_kernels::{Wide, Widest};
 
 use super::{
     Doc, InPlace, Kind,
@@ -453,9 +455,10 @@ fn walk<L: Led>(
     }
 }
 
-/// Defines a loop over blocks out of line, whose body `$body` x86_64 has a second time for a CPU with AVX2:
-/// masks of half the instructions, and counts of brackets that take one instead of a dozen. The CPU is
-/// asked once for the whole loop.
+/// Defines a loop over blocks out of line, whose body `$body` x86_64 has twice more. For a CPU with AVX2:
+/// masks of half the instructions, and counts of brackets that take one instead of a dozen. For one with
+/// AVX-512 too: comparisons that are masks. The body is handed the vectors found, so that the CPU is
+/// asked once for the whole loop and each copy holds its own kernels alone.
 macro_rules! over_blocks {
     ($(#[$doc:meta])* fn $name:ident $(<$flag:ident>)? = $me:ident::$body:ident($($arg:ident: $type:ty),*) -> $out:ty) => {
         $(#[$doc])*
@@ -464,15 +467,23 @@ macro_rules! over_blocks {
             #[cfg(all(target_arch = "x86_64", feature = "std"))]
             {
                 #[target_feature(enable = "avx2,bmi1,bmi2,popcnt,pclmulqdq")]
-                fn wide $(<const $flag: bool>)? (me: $me, input: &[u8] $(, $arg: $type)*) -> $out {
-                    me.$body $(::<$flag>)? (input $(, $arg)*)
+                fn wide $(<const $flag: bool>)? (me: $me, input: &[u8], by: Wide $(, $arg: $type)*) -> $out {
+                    me.$body $(::<$flag>)? (input, by $(, $arg)*)
                 }
-                if partial_json_repair_kernels::has_wide() {
+                #[target_feature(enable = "avx2,bmi1,bmi2,popcnt,pclmulqdq,avx512f,avx512bw,avx512vl")]
+                fn widest $(<const $flag: bool>)? (me: $me, input: &[u8], by: Widest $(, $arg: $type)*) -> $out {
+                    me.$body $(::<$flag>)? (input, by $(, $arg)*)
+                }
+                if let Some(by) = Widest::found() {
                     // SAFETY: the CPU has just been found to have all of them.
-                    return unsafe { wide $(::<$flag>)? (self, input $(, $arg)*) };
+                    return unsafe { widest $(::<$flag>)? (self, input, by $(, $arg)*) };
+                }
+                if let Some(by) = Wide::found() {
+                    // SAFETY: the CPU has just been found to have all of them.
+                    return unsafe { wide $(::<$flag>)? (self, input, by $(, $arg)*) };
                 }
             }
-            self.$body $(::<$flag>)? (input $(, $arg)*)
+            self.$body $(::<$flag>)? (input, Common $(, $arg)*)
         }
     };
 }
@@ -506,10 +517,11 @@ impl Search {
     fn look_up<const WHOLE: bool>(
         mut self,
         input: &[u8],
+        by: impl Blocks,
         at: usize,
         key: &[u8],
     ) -> (Self, Option<Met>) {
-        let met = self.next_member::<WHOLE>(input, at, key);
+        let met = self.next_member::<WHOLE>(input, by, at, key);
         (self, met)
     }
 
@@ -519,6 +531,7 @@ impl Search {
     fn next_member<const WHOLE: bool>(
         &mut self,
         input: &[u8],
+        by: impl Blocks,
         at: usize,
         key: &[u8],
     ) -> Option<Met> {
@@ -534,7 +547,7 @@ impl Search {
         let mut open = 1;
         let met = 'object: loop {
             let strings;
-            (marks, strings) = marks.classify_strings(input);
+            (marks, strings) = marks.classify_strings(input, by);
             if strings.backslashes != 0 {
                 // Text is full of `\n` and `\"`, which spell no ordinary key.
                 let spells = if plain(key) {
@@ -757,13 +770,13 @@ impl Marks {
     }
 
     #[inline(always)]
-    fn classify(self, input: &[u8]) -> Self {
-        self.classify_strings(input).0
+    fn classify(self, input: &[u8], by: impl Blocks) -> Self {
+        self.classify_strings(input, by).0
     }
 
     /// [`Self::classify`], and the strings of the block.
     #[inline(always)]
-    fn classify_strings(mut self, input: &[u8]) -> (Self, Strings) {
+    fn classify_strings(mut self, input: &[u8], by: impl Blocks) -> (Self, Strings) {
         const EVEN: u64 = 0x5555_5555_5555_5555;
         let Nesting {
             quote: mut quotes,
@@ -772,7 +785,7 @@ impl Marks {
             commas,
             backslash: backslashes,
             ..
-        } = partial_json_repair_kernels::nesting(block_at(input, self.block, &mut [0; 64]));
+        } = by.nesting(block_at(input, self.block, &mut [0; 64]));
         let backslash = backslashes & !self.escaped;
         if backslash | self.escaped != 0 {
             let follows = backslash << 1 | self.escaped;
@@ -781,7 +794,7 @@ impl Marks {
             self.escaped = u64::from(overflow);
             quotes &= !((EVEN ^ (even << 1)) & follows);
         }
-        let inside = partial_json_repair_kernels::between_quotes(quotes) ^ self.in_string;
+        let inside = by.between_quotes(quotes) ^ self.in_string;
         let openers = inside & !(inside << 1 | self.in_string & 1);
         self.in_string = 0u64.wrapping_sub(inside >> 63);
         self.filled = if inside == u64::MAX {
@@ -816,12 +829,12 @@ impl Marks {
 
     /// [`Self::next_block`] for a loop that asks for many of them.
     #[inline(always)]
-    fn skip_block(&mut self, input: &[u8]) -> Option<()> {
+    fn skip_block(&mut self, input: &[u8], by: impl Blocks) -> Option<()> {
         self.block += 64;
         if self.block >= input.len() {
             return None;
         }
-        *self = self.classify(input);
+        *self = self.classify(input, by);
         if self.in_long_string() {
             *self = self.past_string(input)?;
         }
@@ -900,20 +913,20 @@ impl Marks {
     /// Works on a copy: an argument of this size arrives in memory and stays there, so each block would
     /// wait for the one before it to be stored.
     #[inline(always)]
-    fn close(self, input: &[u8]) -> Option<(Self, usize)> {
+    fn close(self, input: &[u8], by: impl Blocks) -> Option<(Self, usize)> {
         let mut marks = self;
-        marks.close_one(input).map(|at| (marks, at))
+        marks.close_one(input, by).map(|at| (marks, at))
     }
 
     #[inline(always)]
-    fn close_one(&mut self, input: &[u8]) -> Option<usize> {
+    fn close_one(&mut self, input: &[u8], by: impl Blocks) -> Option<usize> {
         // How many containers are open around the cursor, this one included.
         let mut open = 1;
         loop {
             if let Some(at) = self.close_in_block(&mut open) {
                 return Some(at);
             }
-            self.skip_block(input)?;
+            self.skip_block(input, by)?;
         }
     }
 
@@ -960,7 +973,13 @@ impl Marks {
     }
 
     #[inline(always)]
-    fn pass_all(mut self, input: &[u8], from: usize, items: usize) -> Option<(Self, usize)> {
+    fn pass_all(
+        mut self,
+        input: &[u8],
+        by: impl Blocks,
+        from: usize,
+        items: usize,
+    ) -> Option<(Self, usize)> {
         // How many containers are open inside the array.
         let mut open = 0;
         // Commas still to pass, and items that started.
@@ -972,7 +991,7 @@ impl Marks {
         let mut strings;
         // The first item starts outside every string.
         (self.block, self.escaped, self.in_string) = (from, 0, 0);
-        (self, strings) = self.classify_strings(input);
+        (self, strings) = self.classify_strings(input, by);
         loop {
             let nests = (self.open | self.close) & self.left;
             let closed = (self.close & self.left).count_ones() as usize;
@@ -984,11 +1003,11 @@ impl Marks {
                 if self.block >= input.len() {
                     return None;
                 }
-                (self, strings) = self.classify_strings(input);
+                (self, strings) = self.classify_strings(input, by);
                 if self.in_long_string() {
                     let behind = self.past_string(input)?.block;
                     (self.block, self.escaped, self.in_string) = (behind, 0, 0);
-                    (self, strings) = self.classify_strings(input);
+                    (self, strings) = self.classify_strings(input, by);
                 }
                 ahead = u64::MAX;
                 continue;
@@ -1055,7 +1074,7 @@ impl Marks {
             if self.block >= input.len() {
                 return None;
             }
-            (self, strings) = self.classify_strings(input);
+            (self, strings) = self.classify_strings(input, by);
             ahead = u64::MAX;
             if self.in_long_string() {
                 if open == 0 {
@@ -1064,7 +1083,7 @@ impl Marks {
                 goes_on = 0;
                 let behind = self.past_string(input)?.block;
                 (self.block, self.escaped, self.in_string) = (behind, 0, 0);
-                (self, strings) = self.classify_strings(input);
+                (self, strings) = self.classify_strings(input, by);
             }
         }
     }

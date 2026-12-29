@@ -2631,9 +2631,15 @@ pub(crate) fn split_character(bytes: &[u8]) -> usize {
     let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else {
         return 0;
     };
-    match core::str::from_utf8(&tail[lead..]) {
-        Err(error) if error.error_len().is_none() => tail.len() - lead,
-        _ => 0,
+    let there = tail.len() - lead;
+    match (tail[lead], there) {
+        // All of it stands there, right or wrong.
+        (..0xE0, 2..) | (..0xF0, 3) => 0,
+        (0xC2..0xF5, 1) => 1,
+        _ => match core::str::from_utf8(&tail[lead..]) {
+            Err(error) if error.error_len().is_none() => there,
+            _ => 0,
+        },
     }
 }
 

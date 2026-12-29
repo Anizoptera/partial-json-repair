@@ -230,7 +230,7 @@ export function owed(): string[] {
     }
     if (commits.length > 0)
       review.push(
-        `  After the batch settles, cover ${commits.length} crate commit(s) since ${at.slice(0, 10)} with ${KINDS[kind]}. ${kind === "count" ? "Pending engine, caller or answer edits? Use --cached or named rows now. A full count blocks builds through the last rival." : "Use focused tests until then. Run the gate separately from the count."}`,
+        `  After the batch settles, cover ${commits.length} crate commit(s) since ${at.slice(0, 10)} with ${KINDS[kind]}. ${kind === "count" ? "Pending engine, caller or answer edits? Compare with `bun scripts/rust/cpus.ts here` now. A full count blocks builds through the last rival." : "Use focused tests until then. Run the gate separately from the count."}`,
       );
     return review;
   });

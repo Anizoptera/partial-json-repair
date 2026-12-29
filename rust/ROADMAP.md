@@ -8,16 +8,12 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 **Done** means: the named input returns the stated result through every public call the entry names, a test holds it and was seen red first, and the entry is deleted.
 
-**THE QUEUE** starts with the default calls that got slower (0): no gain elsewhere pays for one. Then verify the committed batch (2), because no small gain is worth more than knowing that what is committed holds. After that finish CPU selection (1), whose x86 runs need the commit that check passed. Fix a new wrong answer at once, before any of them. A disputed measurement blocks only decisions that need it.
-
-0. **Keep the fastest route for each workload.** Compare like parts first (`rust/docs/techniques.md`). Use `115259cd` for default regressions and `73a4bc7b` for this batch.
-  - [ ] **No default call slower than the base.** Use named rows per `rust/bench/AGENTS.md`. Compare equal deliveries, including the text read after a view and the pieces returned by fragments. Edits: `query.rs`, `yy/search.rs`, `stream/held.rs`, `yy/recover/grow.rs`, `yy/at_path.rs`, `yy.rs`.
+**THE QUEUE** starts with the x86 kernels (1), since they still change shipped code. The full count, check and baseline (2) run once, behind the last change: each is void after another edit.
 
 1. **Finish the crate.**
-  - [ ] **x86: confirm the vector kernels on AMD and decide AVX-512.** `bun scripts/rust/cpus.ts push` times them against the last snapshot on AMD and Intel, and an AVX-512 build where a runner has it. A row slower than before ⇒ fix that kernel. AVX-512 beyond the noise on a whole call ⇒ a kernel for it beside the AVX2 ones, else delete the `avx512` feature. Edits: `partial-json-repair-kernels/src/avx2.rs`, `Cargo.toml`.
+  - [ ] **x86: confirm the AVX-512 search loops.** `bun scripts/rust/cpus.ts push` times them against the last snapshot. `ours-last` and `ours-texts` gain where the runner has AVX-512, and `ours-last-parse` is no slower there, else 64-byte vectors lower the clock for what follows ⇒ delete `Widest`. `ours-view:poet@16` is faster than before on every x86 runner, else fix `short_utf8.rs`. Edits: `partial-json-repair-kernels/src/avx2.rs`.
 
-2. **Verify the committed batch.** Run each separately.
-  - [ ] **Counts that move between runs:** isolate drift on the edit, pretty writer, nested transcript and JSONL searches. Check both sides. A stable median alone cannot settle a gap. Edits: `rust/bench/profile.ts`, `rust/bench/insn.ts`.
+2. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
   - [ ] Count once with `bun rust/bench/insn.ts 115259cd`. Resolve regressions per delivery and keep missing evidence visible.
   - [ ] Pass `bun run check` on the settled tree.
   - [ ] Run `bun run bench:baseline` and inspect the results.

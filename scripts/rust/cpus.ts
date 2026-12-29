@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Tests and times the crate on processors this machine does not have.
+ * Compares whole calls of the crate with an earlier commit: here within the minute, and on processors
+ * this machine does not have.
  *
+ * `here <commit> [--x86] <call>...`
+ *                   counts instructions and cycles of the working tree against `<commit>`; `--x86`
+ *                   builds for x86_64 with AVX2, which this machine translates
  * `push`            sends the files of the checked commit to `origin` and collects what the free
  *                   runners print
  * `collect`         waits for the last run and prints it, pushing nothing
@@ -32,19 +36,15 @@ const WORKFLOW = "cpus.yml";
 /** Each build, and what a processor must offer to run it. `again` is `default` under a second name:
  * what separates those two is noise. `before` is `default` of an earlier revision of the crates. */
 const BUILDS = {
-  default: { flags: "", features: [], needs: [] },
-  again: { flags: "", features: [], needs: [] },
-  before: { flags: "", features: [], needs: [] },
-  avx2: { flags: "-Ctarget-cpu=x86-64-v3", features: [], needs: ["avx2", "bmi2"] },
-  avx512: {
-    flags: "-Ctarget-cpu=x86-64-v4",
-    features: ["partial-json-repair/avx512"],
-    needs: ["avx512f", "avx512bw", "avx512vl"],
-  },
+  default: { flags: "", needs: [] },
+  again: { flags: "", needs: [] },
+  before: { flags: "", needs: [] },
+  avx2: { flags: "-Ctarget-cpu=x86-64-v3", needs: ["avx2", "bmi2"] },
 } as const;
 type Build = keyof typeof BUILDS;
 /** Whole calls, `<call>:<published file>@<bytes a feed>`: text, numbers, escapes, short values,
- * indentation, a live view fed in tokens and in packets, text beyond ASCII, a search and a write. */
+ * indentation, a live view fed in tokens and in packets, text beyond ASCII, a search, a parse behind a
+ * search, and a write. */
 const CALLS = [
   "ours:twitter",
   "ours:citm_catalog",
@@ -62,6 +62,7 @@ const CALLS = [
   "ours-view:poet@16",
   "ours-texts:twitter",
   "ours-last:twitter",
+  "ours-last-parse:twitter",
   "ours-write:twitter",
 ];
 const ROUNDS = 7;
@@ -81,13 +82,13 @@ const run = (cmd: string[], options: { env?: Record<string, string>; quiet?: boo
     throw new Error(`${cmd.join(" ")} exited ${done.status}\n${done.stderr ?? ""}`);
   return done.stdout.trim();
 };
-const cargo = (args: string[], flags: string) => {
-  const done = spawnSync(process.execPath, ["scripts/rust/cargo.ts", ...args], {
+const cargo = async (args: string[], flags: string) => {
+  const status = await Bun.spawn([process.execPath, "scripts/rust/cargo.ts", ...args], {
     cwd: ROOT,
     env: { ...process.env, RUSTFLAGS: flags },
-    stdio: "inherit",
-  });
-  if (done.status !== 0) throw new Error(`cargo ${args.join(" ")} exited ${done.status}`);
+    stdio: ["ignore", "inherit", "inherit"],
+  }).exited;
+  if (status !== 0) throw new Error(`cargo ${args.join(" ")} exited ${status}`);
 };
 
 /** What this processor offers, as the compiler names it. */
@@ -103,6 +104,10 @@ const runnable = (features: ReadonlySet<string | undefined>) =>
     (build) => build !== "before" && BUILDS[build].needs.every((feature) => features.has(feature)),
   );
 
+/** What decides which vectors the crate finds at run time. */
+const processor = (features: ReadonlySet<string | undefined>) =>
+  `processor: ${cpus()[0]?.model}, ${["avx512bw", "avx2", "neon"].find((name) => features.has(name)) ?? "neither AVX2 nor NEON"}`;
+
 /** Every process of a comparison, each round in the reverse order of the last, so that a machine
  * that slows down or speeds up meets each build alike. */
 const plan = (builds: readonly Build[]) =>
@@ -116,12 +121,12 @@ const argumentsOf = (call: string) => {
   const [spec = "", feed] = call.split("@");
   return feed === undefined ? [`profile:${spec}`] : [`profile:${spec}`, feed];
 };
-const lean = (build: Build, target: string[], sources = ROOT) => {
+const lean = async (build: Build, target: string[], sources = ROOT) => {
   const dir = `rust/target/cpus/${build}`;
-  const { flags, features } = BUILDS[build];
+  const { flags } = BUILDS[build];
   const manifest = join(sources, "rust/bench/lean/Cargo.toml");
-  const command = `build --release --target-dir ${dir} --features ${["jobs", ...features].join(",")}`;
-  cargo([...command.split(" "), "--manifest-path", manifest, ...target], flags);
+  const command = `build --release --target-dir ${dir} --features jobs`;
+  await cargo([...command.split(" "), "--manifest-path", manifest, ...target], flags);
   return join(ROOT, dir, target[1] ?? "", "release", "rust-lean");
 };
 
@@ -182,32 +187,38 @@ const compare = (
 };
 
 /** The tests of the crate and its kernels in every build this processor runs. */
-const answers = () => {
-  console.log(`processor: ${cpus()[0]?.model}`);
-  for (const build of runnable(offered())) {
-    if (build === "again") continue;
-    console.log(`answers of the ${build} build`);
-    const command = `test --manifest-path rust/Cargo.toml --target-dir rust/target/cpus/tests-${build}`;
-    cargo(
-      `${command} -p partial-json-repair-kernels -p partial-json-repair --all-features`.split(" "),
-      BUILDS[build].flags,
-    );
-  }
+const answers = async () => {
+  console.log(processor(offered()));
+  const builds = runnable(offered()).filter((build) => build !== "again");
+  console.log(`answers of the builds: ${builds.join(", ")}`);
+  await Promise.all(
+    builds.map((build) => {
+      const command = `test --manifest-path rust/Cargo.toml --target-dir rust/target/cpus/tests-${build}`;
+      return cargo(
+        `${command} -p partial-json-repair-kernels -p partial-json-repair --all-features`.split(
+          " ",
+        ),
+        BUILDS[build].flags,
+      );
+    }),
+  );
 };
 /** Whole calls in each build. */
 const time = async () => {
   const builds = runnable(offered());
-  console.log(`processor: ${cpus()[0]?.model}; builds: ${builds.join(", ")}`);
+  console.log(`${processor(offered())}; builds: ${builds.join(", ")}`);
   const cases = await benchFiles();
   using old = scratchDir("pjr-cpus-");
   // A runner holds the last two snapshots.
   if (spawnSync("git", ["cat-file", "-e", "HEAD^:rust/bench/lean"], { cwd: ROOT }).status === 0)
     builds.push("before");
   const programs = new Map(
-    builds.map((build) => [
-      build,
-      lean(build, [], build === "before" ? earlier("HEAD^", old.path) : ROOT),
-    ]),
+    await Promise.all(
+      builds.map(async (build) => {
+        const sources = build === "before" ? earlier("HEAD^", old.path) : ROOT;
+        return [build, await lean(build, [], sources)] as const;
+      }),
+    ),
   );
   const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: String(MS) };
   compare(
@@ -218,6 +229,47 @@ const time = async () => {
       line: run([programs.get(build) ?? "", ...argumentsOf(call)], { env, quiet: true }),
     })),
   );
+};
+
+/** The loop while a change is made: only the crate is built, no rival, so an answer takes a minute. */
+const here = async (commit: string, given: readonly string[]) => {
+  const calls = given.filter((call) => call !== "--x86");
+  if (calls.length === 0) throw new Error(`name calls, such as ${CALLS.slice(0, 3).join(" ")}`);
+  const target = calls.length === given.length ? [] : ["--target", "x86_64-apple-darwin"];
+  const cases = await benchFiles();
+  using old = scratchDir("pjr-cpus-");
+  const programs = await Promise.all([
+    lean("before", target, earlier(commit, old.path)),
+    lean("default", target),
+  ]);
+  const env = {
+    PJR_BENCH_CASES: cases,
+    PJR_PROFILE_MS: "150",
+    ...(target.length === 0 ? {} : { ROSETTA_ADVERTISE_AVX: "1" }),
+  };
+  for (const call of calls) {
+    // Other work only adds to a count, so the least of a few runs is the call itself.
+    const [before, after] = programs.map((program) => {
+      const runs = Array.from(
+        { length: 5 },
+        () =>
+          JSON.parse(run([program, ...argumentsOf(call)], { env, quiet: true })) as Measured & {
+            readonly loopInsn: number;
+            readonly loopCycles: number;
+          },
+      );
+      const least = (count: "loopInsn" | "loopCycles") =>
+        Math.min(...runs.map((each) => each[count] / each.calls));
+      return { insn: least("loopInsn"), cycles: least("loopCycles"), answer: runs[0]?.answer ?? 0 };
+    });
+    if (before === undefined || after === undefined || !(before.insn > 0) || after.answer === 0)
+      throw new Error(`no measurement: ${call}`);
+    const ratio = (count: "insn" | "cycles") => (after[count] / before[count]).toFixed(4);
+    const differs = before.answer === after.answer ? "" : ", ANSWERS DIFFER";
+    console.log(
+      `\`${call}\` B/A ${ratio("insn")} instructions, ${ratio("cycles")} cycles${differs}`,
+    );
+  }
 };
 
 /** The programs run from a folder of their own on the other machine, which is removed with them. */
@@ -236,11 +288,13 @@ const remote = async (host: string, commit?: string) => {
   using scratch = scratchDir("pjr-cpus-");
   using old = scratchDir("pjr-cpus-");
   mkdirSync(join(scratch.path, dir));
-  for (const build of builds)
-    copyFileSync(
-      `${lean(build, ["--target", target], build === "before" && commit !== undefined ? earlier(commit, old.path) : ROOT)}.exe`,
-      join(scratch.path, dir, `${build}.exe`),
-    );
+  await Promise.all(
+    builds.map(async (build) => {
+      const sources = build === "before" && commit !== undefined ? earlier(commit, old.path) : ROOT;
+      const program = await lean(build, ["--target", target], sources);
+      copyFileSync(`${program}.exe`, join(scratch.path, dir, `${build}.exe`));
+    }),
+  );
   for (const name of new Set(CALLS.map((call) => call.replaceAll(/^[^:]+:|@.*$/gu, ""))))
     copyFileSync(join(cases, `${name}.json`), join(scratch.path, dir, `${name}.json`));
   const steps = plan(builds);
@@ -354,15 +408,17 @@ const collect = async () => {
   if (watched.status !== 0) throw new Error(`a job failed: ${started.url}`);
 };
 
-const [verb, host, commit] = process.argv.slice(2);
+const [verb, host, commit, ...calls] = process.argv.slice(2);
 if (verb === "push") await push();
 else if (verb === "collect") await collect();
-else if (verb === "answers") answers();
+else if (verb === "here" && host !== undefined)
+  await here(host, commit === undefined ? [] : [commit, ...calls]);
+else if (verb === "answers") await answers();
 else if (verb === "time") await time();
 else if (verb === "remote" && host !== undefined) await remote(host, commit);
 else {
   console.error(
-    "usage: bun scripts/rust/cpus.ts push | collect | remote <host> [<commit>] | answers | time",
+    "usage: bun scripts/rust/cpus.ts here <commit> [--x86] <call>... | push | collect | remote <host> [<commit>] | answers | time",
   );
   process.exit(2);
 }

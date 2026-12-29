@@ -22,7 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Several copies draw from a pool that mixes generations: one draw may miss AVX-512.
+        # Several copies draw from a pool that mixes generations: one draw may miss AVX-512. An Apple
+        # processor is not here: the local gate runs on one, and its runner can queue past the limit.
         include:
           - { verb: time, runner: ubuntu-latest, copy: 1 }
           - { verb: time, runner: ubuntu-latest, copy: 2 }
@@ -33,11 +34,12 @@ jobs:
           - { verb: time, runner: macos-15-intel, copy: 1 }
           - { verb: answers, runner: ubuntu-latest, copy: 1 }
           - { verb: answers, runner: ubuntu-latest, copy: 2 }
+          - { verb: answers, runner: ubuntu-latest, copy: 3 }
+          - { verb: answers, runner: ubuntu-latest, copy: 4 }
           - { verb: answers, runner: windows-latest, copy: 1 }
           - { verb: answers, runner: macos-15-intel, copy: 1 }
           - { verb: answers, runner: ubuntu-24.04-arm, copy: 1 }
           - { verb: answers, runner: windows-11-arm, copy: 1 }
-          - { verb: answers, runner: macos-latest, copy: 1 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

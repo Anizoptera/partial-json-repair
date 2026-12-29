@@ -240,7 +240,8 @@ pub(crate) fn seen<V: crate::Vector<N>, const N: usize>(bytes: &[u8]) -> Seen {
     };
     let last = bytes.last_chunk::<N>().expect("a vector or more");
     let mut all = kinds(V::load(last));
-    for part in bytes.as_chunks::<N>().0 {
+    // All in front of the last byte: a token of one vector is looked at once.
+    for part in bytes[..bytes.len() - 1].as_chunks::<N>().0 {
         let more = kinds(V::load(part));
         all = (
             all.0.or(more.0),
