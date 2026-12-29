@@ -4,37 +4,59 @@
 
 import {
   decodeEngineManyResponse,
+  decodeEngineOperationResponse,
   decodeEngineRepairResponse,
   decodeEngineResponse,
   decodeEngineSnapshotResponse,
+  decodeEngineStopResponse,
   decodeEngineSpanResponse,
   decodeEngineStreamResponse,
   DEFAULT_ENGINE_DECODE_CONTEXT,
 } from "./engine-wire";
 import type {
   EngineDecodeContext,
+  EngineOperationStep,
   EngineBoundaryFailure,
+  EngineUnsupportedOption,
   EngineParseOutcome,
   EngineRepairOutcome,
   EngineSpanOutcome,
   EngineSnapshotOutcome,
   EngineStreamItem,
+  EngineStopOutcome,
 } from "./engine-wire";
 import { encodeEngineChunk, encodeEngineRequest } from "./engine-request";
+import type { EngineOperation } from "./engine-request";
 import { engineSnapshotView } from "./engine-snapshot";
-import { encodeEngineConfiguration, encodeEngineStreamOptions } from "./engine-configuration";
+import {
+  ENGINE_STREAM_READ,
+  encodeDefaultEngineConfiguration,
+  encodeEngineConfiguration,
+  encodeEngineStreamOptions,
+} from "./engine-configuration";
 import type { EngineStreamOptions } from "./engine-configuration";
-import { resolveOptions } from "./options";
-import type { ParserOptions, ResolvedOptions } from "./options";
-import type { ConfigurationFailure, Input, Result } from "./types";
-import type { StopSignal } from "./stop-signal";
+import { resolveOptions } from "../../../src/options";
+import type { AzaJsonParserOptions as ParserOptions, ResolvedOptions } from "../../../src/options";
+import type {
+  AzaJsonConfigurationFailure as ConfigurationFailure,
+  AzaJsonInput as Input,
+  AzaJsonResult as Result,
+} from "../../../src/types";
+import type { AzaJsonStopSignal as StopSignal } from "../../../src/stop-signal";
+import { readStop } from "../../../src/stop-signal";
+import { Stopper } from "../../../src/stopper";
+import type {
+  AzaJsonSignalFailure,
+  AzaJsonCleanupFailure,
+  AzaJsonAbortedFailure,
+} from "../../../src/types";
 
 type NativeParse = (request: Uint8Array) => Uint8Array;
 type NativeStreamBinding = {
   feed(request: Uint8Array): Uint8Array;
   end(): Uint8Array;
   close(): void;
-  snapshot(): Uint8Array;
+  read(mode: number): Uint8Array;
   summary(): Uint8Array;
 };
 type NativeStreamConstructor = new () => NativeStreamBinding;
@@ -70,12 +92,23 @@ export type NativeBinding = {
   readonly NativeCancellation?: unknown;
 };
 
-export type NativeAsyncOperation = "parse" | "parseMany" | "repair" | "findJsonSpan";
-export type NativeAsyncOutcome =
-  | EngineParseOutcome
-  | readonly EngineParseOutcome[]
-  | EngineRepairOutcome
-  | EngineSpanOutcome;
+export type NativeAsyncOperation = EngineOperation;
+type NativeAsyncSingle = NativeAsyncResult<
+  EngineParseOutcome | EngineRepairOutcome | EngineSpanOutcome
+>;
+export type NativeAsyncOutcome = NativeAsyncSingle | readonly NativeAsyncSingle[];
+
+type NativeAsyncResult<Outcome> =
+  | Outcome
+  | Result<
+      never,
+      (
+        | (AzaJsonSignalFailure & { readonly completed?: Extract<Outcome, { readonly ok: true }> })
+        | AzaJsonAbortedFailure
+        | (Outcome extends { readonly failure: infer Failure } ? Failure : never)
+        | (AzaJsonCleanupFailure & { readonly completed?: Extract<Outcome, { readonly ok: true }> })
+      ) & { readonly cleanupFailure?: AzaJsonCleanupFailure }
+    >;
 
 type HostProcess = {
   getBuiltinModule?(name: "module"): {
@@ -95,11 +128,15 @@ const hostRequire = (): ((specifier: string) => unknown) | undefined => {
 };
 
 export type NativeEngineStream = {
-  feed(input: Input): readonly EngineStreamItem[];
-  feedSlice(input: Input, sourceOffset: number, finalSlice: boolean): readonly EngineStreamItem[];
-  end(): readonly EngineStreamItem[];
+  readonly closed: boolean;
+  feed(input: Input): EngineStreamItem[];
+  feedSlice(input: Input, sourceOffset: number, finalSlice: boolean): EngineStreamItem[];
+  end(): EngineStreamItem[];
+  pull?(): EngineStreamItem[];
+  advance?: () => EngineOperationStep;
+  stop(): EngineStopOutcome;
   close(): void;
-  snapshot?(): EngineSnapshotOutcome;
+  snapshot?(reading?: "undelivered"): EngineSnapshotOutcome;
   summary?(): EngineStreamItem;
 };
 
@@ -200,11 +237,6 @@ export class NativeEngine {
     const parsed = engine.startupParse('{"ready":true}');
     if (!parsed.ok) return rejectStartup(engine, parsed.failure);
     const options = resolveOptions();
-    if ("kind" in options)
-      return {
-        ok: false,
-        failure: { kind: "native-engine-load-failed", reason: "initialization" },
-      };
     const configured = engine.configureResolved(options);
     engine.backgroundCapable = configured.ok && configured.value.supportsAsync();
     const configuredParsed = configured.ok
@@ -212,6 +244,8 @@ export class NativeEngine {
       : undefined;
     const stream = engine.createStream();
     const streamed = stream.ok ? stream.value.feed('{"ready":true} ') : [];
+    // An older addon can parse while lacking the non-EOF stop operation. Reject it before input.
+    const stopped = stream.ok ? stream.value.stop() : undefined;
     if (stream.ok) stream.value.close();
     if (configured.ok) configured.value.close();
     const item = streamed[0];
@@ -223,6 +257,7 @@ export class NativeEngine {
       !configuredParsed.value.ok ||
       !readyValue(configuredParsed.value.value) ||
       !stream.ok ||
+      stopped?.failure.kind !== "aborted" ||
       streamed.length !== 1 ||
       item === undefined ||
       !("ok" in item) ||
@@ -270,16 +305,23 @@ export class NativeEngine {
 
   configure(
     options?: ParserOptions,
-  ): Result<NativeEngine, ConfigurationFailure | EngineBoundaryFailure> {
+  ): Result<NativeEngine, ConfigurationFailure | EngineBoundaryFailure | EngineUnsupportedOption> {
     const resolved = resolveOptions(options);
-    if ("kind" in resolved) return { ok: false, failure: resolved };
     return this.configureResolved(resolved);
   }
 
-  configureResolved(options: ResolvedOptions): Result<NativeEngine, EngineBoundaryFailure> {
+  configureResolved(
+    options: ResolvedOptions,
+  ): Result<NativeEngine, EngineBoundaryFailure | EngineUnsupportedOption> {
     if (this.closed) return malformed();
+    const encoded = encodeEngineConfiguration(options);
+    if ("unsupported" in encoded)
+      return {
+        ok: false,
+        failure: { kind: "engine-unsupported-option", option: encoded.unsupported },
+      };
     try {
-      const parser = this.createParser(encodeEngineConfiguration(options));
+      const parser = this.createParser(encoded);
       return {
         ok: true,
         value: new NativeEngine(
@@ -289,7 +331,11 @@ export class NativeEngine {
           this.createCancellation,
           parser,
           this.lease,
-          { nullPrototype: options.nullPrototype, selected: options.select !== undefined },
+          {
+            nullPrototype: options.nullPrototype,
+            locations: options.locations,
+            selected: options.selection?.select !== undefined,
+          },
         ),
       };
     } catch {
@@ -332,12 +378,12 @@ export class NativeEngine {
     operation: "parseMany",
     input: Input,
     signal?: StopSignal,
-  ): Promise<readonly EngineParseOutcome[]>;
+  ): Promise<readonly NativeAsyncResult<EngineParseOutcome>[]>;
   async executeAsync(
     operation: Exclude<NativeAsyncOperation, "parseMany">,
     input: Input,
     signal?: StopSignal,
-  ): Promise<EngineParseOutcome | EngineRepairOutcome | EngineSpanOutcome>;
+  ): Promise<NativeAsyncResult<EngineParseOutcome | EngineRepairOutcome | EngineSpanOutcome>>;
   async executeAsync(
     operation: NativeAsyncOperation,
     input: Input,
@@ -351,42 +397,80 @@ export class NativeEngine {
     const parser = this.configured;
     const createCancellation = this.createCancellation;
     if (this.closed || parser?.executeAsync === undefined || createCancellation === undefined)
-      return malformed();
-    if (signalAborted(signal)) return aborted(operation, signal?.reason);
-    const cancellation = createCancellation();
-    const stop = () => {
-      cancellation.abort();
-    };
-    signal?.addEventListener?.("abort", stop, { once: true });
-    if (signalAborted(signal)) stop();
-    this.acquireLease();
+      return asyncFailure(operation, malformed());
+    let stopper: Stopper | undefined;
     try {
-      const response = await parser.executeAsync(
-        encodeEngineRequest(input, operation),
-        cancellation,
-      );
-      if (!(response instanceof Uint8Array)) return malformed();
-      if (operation === "parseMany") return decodeEngineManyResponse(response, this.decodeContext);
-      if (operation === "repair") return decodeEngineRepairResponse(response, this.decodeContext);
-      if (operation === "findJsonSpan")
-        return decodeEngineSpanResponse(response, this.decodeContext);
-      return decodeEngineResponse(response, this.decodeContext);
-    } catch {
-      if (signalAborted(signal)) {
-        return aborted(operation, signal?.reason);
-      }
-      return malformed();
-    } finally {
-      try {
-        signal?.removeEventListener?.("abort", stop);
-      } finally {
-        try {
-          cancellation.close?.();
-        } finally {
-          this.releaseLease();
+      if (signal !== undefined) stopper = new Stopper(signal);
+    } catch (cause) {
+      return asyncFailure(operation, { ok: false, failure: { kind: "signal-failed", cause } });
+    }
+    let cancellation: NativeCancellationBinding | undefined;
+    let leased = false;
+    let outcome: NativeAsyncOutcome = asyncFailure(operation, malformed());
+    try {
+      const stopped = readStop(stopper);
+      if (stopped !== undefined) outcome = asyncFailure(operation, { ok: false, failure: stopped });
+      else {
+        if (stopper !== undefined) {
+          cancellation = createCancellation();
+          stopper.addEventListener("abort", () => cancellation?.abort());
+        }
+        this.acquireLease();
+        leased = true;
+        const response = await parser.executeAsync(
+          encodeEngineRequest(input, operation),
+          cancellation,
+        );
+        outcome = !(response instanceof Uint8Array)
+          ? asyncFailure(operation, malformed())
+          : operation === "parseMany"
+            ? decodeEngineManyResponse(response, this.decodeContext)
+            : operation === "repair"
+              ? decodeEngineRepairResponse(response, this.decodeContext)
+              : operation === "findJsonSpan"
+                ? decodeEngineSpanResponse(response, this.decodeContext)
+                : decodeEngineResponse(response, this.decodeContext);
+        const stopped = readStop(stopper);
+        if (stopped?.kind === "signal-failed") {
+          if ("ok" in outcome) outcome = nativeSignalItem(outcome, stopped);
+          else {
+            // Earlier roots may finish before cancellation; only its terminal item changes cause.
+            const cancelled = outcome.some((item) => !item.ok && item.failure.kind === "aborted");
+            outcome = cancelled
+              ? outcome.map((item) =>
+                  !item.ok && item.failure.kind === "aborted"
+                    ? nativeSignalItem(item, stopped)
+                    : item,
+                )
+              : [...outcome, { ok: false, failure: stopped }];
+          }
         }
       }
+    } catch {
+      const stopped = readStop(stopper);
+      outcome = asyncFailure(
+        operation,
+        stopped === undefined ? malformed() : { ok: false, failure: stopped },
+      );
+    } finally {
+      // Every release is independent; one hostile signal must not retain native ownership.
+      try {
+        stopper?.detach();
+      } catch (cause) {
+        outcome = nativeCleanupOutcome(outcome, cause);
+      }
+      try {
+        cancellation?.close?.();
+      } catch (cause) {
+        outcome = nativeCleanupOutcome(outcome, cause);
+      }
+      try {
+        if (leased) this.releaseLease();
+      } catch (cause) {
+        outcome = nativeCleanupOutcome(outcome, cause);
+      }
     }
+    return outcome;
   }
 
   parse(input: Input): EngineParseOutcome {
@@ -439,23 +523,28 @@ export class NativeEngine {
 
   createStream(
     options?: EngineStreamOptions,
-  ): Result<NativeEngineStream, ConfigurationFailure | EngineBoundaryFailure> {
+  ): Result<
+    NativeEngineStream,
+    ConfigurationFailure | EngineBoundaryFailure | EngineUnsupportedOption
+  > {
     if (this.closed) return malformed();
     let binding: NativeStreamBinding;
     let owner: NativeParserBinding | undefined;
-    if (this.configured === undefined && options?.fragments === true)
+    if (
+      this.configured === undefined &&
+      options?.fragments !== undefined &&
+      options.fragments !== false
+    )
       return {
         ok: false,
-        failure: { kind: "invalid-options", field: "fragments", reason: "requires-select" },
+        failure: { kind: "invalid-options", field: "select", reason: "selector" },
       };
     try {
       if (this.configured !== undefined)
         binding = this.configured.createStream(encodeEngineStreamOptions(options));
       else if (options === undefined) binding = this.createStreamBinding();
       else {
-        const resolved = resolveOptions();
-        if ("kind" in resolved) return { ok: false, failure: resolved };
-        owner = this.createParser(encodeEngineConfiguration(resolved));
+        owner = this.createParser(encodeDefaultEngineConfiguration());
         binding = owner.createStream(encodeEngineStreamOptions(options));
       }
     } catch {
@@ -467,30 +556,56 @@ export class NativeEngine {
       this.releaseLease();
     };
     const decodeContext = this.decodeContext;
+    // A released FFI handle is no longer a valid pointer, even while its JS methods stay reachable.
     let closed = false;
+    const state = { closed: false };
     const stream: NativeEngineStream = {
+      // Processing can end before the host handle is released; never use one bit for both jobs.
+      get closed() {
+        return closed || state.closed;
+      },
       feed(input) {
+        if (closed) return [malformed()];
         try {
-          return decodeEngineStreamResponse(binding.feed(encodeEngineChunk(input)), decodeContext);
+          return decodeEngineStreamResponse(
+            binding.feed(encodeEngineChunk(input)),
+            decodeContext,
+            state,
+          );
         } catch {
+          state.closed = true;
           return [malformed()];
         }
       },
       feedSlice(input, _sourceOffset, finalSlice) {
+        if (closed) return [malformed()];
         try {
           return decodeEngineStreamResponse(
             binding.feed(encodeEngineChunk(input, finalSlice)),
             decodeContext,
+            state,
           );
         } catch {
+          state.closed = true;
           return [malformed()];
         }
       },
       end() {
+        if (closed) return [malformed()];
         try {
-          return decodeEngineStreamResponse(binding.end(), decodeContext);
+          return decodeEngineStreamResponse(binding.end(), decodeContext, state);
         } catch {
+          state.closed = true;
           return [malformed()];
+        }
+      },
+      stop() {
+        if (closed) return malformed();
+        state.closed = true;
+        try {
+          return decodeEngineStopResponse(binding.read(ENGINE_STREAM_READ.stop), decodeContext);
+        } catch {
+          return malformed();
         }
       },
       close() {
@@ -507,18 +622,65 @@ export class NativeEngine {
         }
       },
     };
-    if (options?.view !== undefined) {
-      const snapshotView = engineSnapshotView(options.view);
-      stream.snapshot = () => {
+    if (options?.pull === true) {
+      stream.pull = () => {
+        if (closed) return [malformed()];
         try {
-          return snapshotView(decodeEngineSnapshotResponse(binding.snapshot(), decodeContext));
+          return decodeEngineStreamResponse(
+            binding.read(ENGINE_STREAM_READ.pull),
+            decodeContext,
+            state,
+          );
+        } catch {
+          state.closed = true;
+          return [malformed()];
+        }
+      };
+    }
+    if (options?.cooperative !== undefined) {
+      const operation = options.cooperative;
+      stream.advance = () => {
+        if (closed || state.closed) return { kind: "complete" };
+        try {
+          return decodeEngineOperationResponse(
+            binding.read(ENGINE_STREAM_READ.advance),
+            operation,
+            decodeContext,
+            state,
+          );
+        } catch {
+          state.closed = true;
+          return { kind: "item", outcome: malformed(), complete: true };
+        }
+      };
+    }
+    if (options?.view !== undefined) {
+      const snapshotView = engineSnapshotView(options.view, decodeContext.selected);
+      stream.snapshot = (reading) => {
+        if (closed) return malformed();
+        try {
+          return snapshotView(
+            decodeEngineSnapshotResponse(
+              binding.read(
+                reading === "undelivered" ? ENGINE_STREAM_READ.preview : ENGINE_STREAM_READ.view,
+              ),
+              decodeContext,
+            ),
+          );
         } catch {
           return malformed();
         }
       };
     }
     if (options?.summary === true) {
-      stream.summary = () => decodeSummary(binding.summary());
+      stream.summary = () => {
+        if (closed) return malformed();
+        try {
+          return decodeSummary(binding.summary());
+        } catch {
+          return malformed();
+        }
+      };
     }
     return { ok: true, value: stream };
   }
@@ -527,28 +689,74 @@ export class NativeEngine {
 const readyValue = (value: unknown): boolean =>
   typeof value === "object" && value !== null && Reflect.get(value, "ready") === true;
 
-const rejectStartup = (
-  engine: NativeEngine,
+export const rejectStartup = (
+  engine: { close(): boolean },
   failure: NativeEngineLoadFailure,
-): Result<NativeEngine, NativeEngineLoadFailure> =>
-  engine.close()
-    ? { ok: false, failure }
-    : {
-        ok: false,
-        failure: { kind: "native-engine-load-failed", reason: "teardown", cause: failure },
-      };
+): { ok: false; failure: NativeEngineLoadFailure } => {
+  // A candidate still owns its resources after refusal. Losing the release
+  // prevents another open, but must not hide why this one was rejected.
+  let cause: unknown = failure;
+  try {
+    if (engine.close()) return { ok: false, failure };
+  } catch (error) {
+    cause = new AggregateError([failure, error], "Native startup and release failed");
+  }
+  return { ok: false, failure: { kind: "native-engine-load-failed", reason: "teardown", cause } };
+};
 
 const malformed = () => ({
   ok: false as const,
   failure: { kind: "engine-protocol-failed" as const, reason: "malformed-response" as const },
 });
 
-const aborted = (operation: NativeAsyncOperation, reason: unknown): NativeAsyncOutcome => {
-  const outcome = { ok: false as const, failure: { kind: "aborted" as const, reason } };
-  return operation === "parseMany" ? [outcome] : outcome;
+const asyncFailure = (
+  operation: NativeAsyncOperation,
+  outcome: NativeAsyncSingle,
+): NativeAsyncOutcome => (operation === "parseMany" ? [outcome] : outcome);
+
+const nativeSignalItem = (
+  outcome: NativeAsyncSingle,
+  failure: AzaJsonSignalFailure,
+): NativeAsyncSingle => {
+  // Native cancellation carries decoded recovery; a signal failure changes its cause, not its data.
+  if (outcome.ok) return { ok: false, failure: { ...failure, completed: outcome } };
+  const recovered = "recovered" in outcome.failure ? outcome.failure.recovered : undefined;
+  const signalFailure: AzaJsonSignalFailure = {
+    ...failure,
+    ...(recovered === undefined ? {} : { recovered }),
+  };
+  const failed: Result<never, AzaJsonSignalFailure> = { ok: false, failure: signalFailure };
+  return { ...outcome, ...failed };
 };
 
-const signalAborted = (signal?: StopSignal): boolean => signal?.aborted === true;
+const nativeCleanupItem = (outcome: NativeAsyncSingle, cause: unknown): NativeAsyncSingle => {
+  // Completed text and spans are not decoded recovery; preserve the exact completed outcome.
+  if (outcome.ok)
+    return { ok: false, failure: { kind: "cleanup-failed", cause, completed: outcome } };
+  const prior = "cleanupFailure" in outcome.failure ? outcome.failure.cleanupFailure : undefined;
+  return {
+    ...outcome,
+    failure: {
+      ...outcome.failure,
+      cleanupFailure: {
+        kind: "cleanup-failed",
+        cause:
+          prior === undefined
+            ? cause
+            : new AggregateError([prior.cause, cause], "Native operation cleanup failed", {
+                cause,
+              }),
+      },
+    },
+  };
+};
+
+const nativeCleanupOutcome = (outcome: NativeAsyncOutcome, cause: unknown): NativeAsyncOutcome =>
+  "ok" in outcome
+    ? nativeCleanupItem(outcome, cause)
+    : outcome.length === 0
+      ? [{ ok: false, failure: { kind: "cleanup-failed", cause } }]
+      : outcome.map((item) => nativeCleanupItem(item, cause));
 
 const decodeSummary = (bytes: Uint8Array): EngineStreamItem => {
   const items = decodeEngineStreamResponse(bytes);

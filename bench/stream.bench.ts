@@ -34,35 +34,46 @@ const bytes = chunks.map((c) => new TextEncoder().encode(c));
 
 const parser = initParser();
 
-/**
- * The floor: no generator, no source probe, no abort check — just the parser. Everything else in
- * this file is measured against it, because a transport's cost is only meaningful as a difference.
- */
-const direct = (source: readonly (string | Uint8Array)[]): number => {
-  const sp = configuredCreateStreamParser(parser);
-  let n = 0;
-  for (const chunk of source) for (const item of sp.feed(chunk)) if (item.ok) n++;
-  // `end()` yields only the tail the chunks left open, so the two counts add up to the stream.
-  for (const item of sp.end()) if (item.ok) n++;
-  return n;
+// Both modes drain the same transport, including the tail. Only replay retains
+// deliveries so a duplicate cannot replace a missing record at equal count.
+type Source = typeof chunks | typeof bytes;
+const transports = {
+  feed(source: Source, capture?: unknown[]) {
+    const sp = configuredCreateStreamParser(parser);
+    for (const chunk of source) for (const item of sp.feed(chunk)) capture?.push(item);
+    for (const item of sp.end()) capture?.push(item);
+  },
+  async parseStream(source: Source, capture?: unknown[]) {
+    for await (const item of parseStream(source)) capture?.push(item);
+  },
 };
 
 describe(`${CHUNKS} chunks, ${(text.length / 1024).toFixed(0)} KB, 400 values`, () => {
-  bench("feed loop, text (floor)", () => {
-    direct(chunks);
-  });
-
-  bench("feed loop, bytes", () => {
-    direct(bytes);
-  });
-
-  bench("parseStream, text", async () => {
-    for await (const v of parseStream(chunks)) void v;
-  });
-
-  bench("parseStream, bytes", async () => {
-    for await (const v of parseStream(bytes)) void v;
-  });
+  for (const [transport, drain] of Object.entries(transports)) {
+    for (const source of [chunks, bytes]) {
+      const label = transport === "feed" ? "feed loop" : transport;
+      const input = source === bytes ? "bytes" : "text";
+      const floor = transport === "feed" && source === chunks ? " (floor)" : "";
+      bench(
+        `${label}, ${input}${floor}`,
+        () => drain(source),
+        async () => {
+          const actual: unknown[] = [];
+          await drain(source, actual);
+          return {
+            input: chunks,
+            settings: { transport, encoding: source === bytes ? "utf8" : "text" },
+            expected: text.split("\n").map((line) => ({
+              ok: true,
+              value: JSON.parse(line) as object,
+              complete: true,
+            })),
+            actual,
+          };
+        },
+      );
+    }
+  }
 });
 
 await run();

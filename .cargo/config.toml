@@ -1,0 +1,7 @@
+# The bench's in-process jq rival links the system libjq through pkg-config (`rust/bench/Cargo.toml`).
+# libjq already records its own oniguruma dependency, and Homebrew names oniguruma's pkg-config file
+# `oniguruma.pc` rather than the `libonig` that jq-sys probes, so that probe is switched off. At the
+# repository root because every bench route runs Cargo from here with `--manifest-path`, and Cargo
+# reads configuration from the working directory, never from the manifest's.
+[env]
+JQ_NO_ONIG = "1"

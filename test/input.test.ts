@@ -46,7 +46,7 @@ const bytes = (...parts: (string | number[])[]): Uint8Array =>
   new Uint8Array(parts.flatMap((p) => (typeof p === "string" ? Array.from(enc.encode(p)) : p)));
 
 /** The whole result of a one-shot parse over these bytes, so a refusal is compared as a value. */
-const rejected = (b: number[]): unknown => parse(new Uint8Array(b));
+const decoded = (b: number[]): unknown => parse(new Uint8Array(b));
 
 it.each(["before", "across"] as const)(
   "keeps byte positions and refusal context %s a slice",
@@ -641,7 +641,7 @@ describe("one-shot bytes", () => {
     });
   });
 
-  it("strips a leading UTF-8 mark with a free repair, and refuses UTF-16 and UTF-32 marks", () => {
+  it("strips a leading UTF-8 mark with a free repair, and decodes UTF-16 and UTF-32 marks", () => {
     const r = parse(bytes([0xef, 0xbb, 0xbf], '{"a":1}'), REPORT);
     expect(r.ok && r.span.start).toEqual({ offset: 3, unit: "byte" });
     expect(r.diagnostics.repairs).toEqual([
@@ -652,13 +652,12 @@ describe("one-shot bytes", () => {
     expect(repair('﻿{"a":1}')).toEqual({ ok: true, complete: true, value: '{"a":1}' });
     expect(parse("﻿1")).toEqual({ ok: true, complete: true, value: 1 });
     expect(parse('["﻿"]')).toEqual({ ok: true, complete: true, value: ["﻿"] });
-    expect(rejected([0xfe, 0xff, 0, 0x7b])).toEqual({
-      ok: false,
-      failure: { kind: "unsupported-encoding", encoding: "utf-16be" },
-    });
-    expect(rejected([0xff, 0xfe, 0x7b, 0])).toMatchObject({ failure: { encoding: "utf-16le" } });
-    expect(rejected([0xff, 0xfe, 0, 0])).toMatchObject({ failure: { encoding: "utf-32le" } });
-    expect(rejected([0, 0, 0xfe, 0xff])).toMatchObject({ failure: { encoding: "utf-32be" } });
+    // UTF-16 and UTF-32 marks declare the encoding; the bytes after them are decoded, not refused.
+    const ok = { ok: true, complete: true, value: {} };
+    expect(decoded([0xfe, 0xff, 0, 0x7b, 0, 0x7d])).toEqual(ok);
+    expect(decoded([0xff, 0xfe, 0x7b, 0, 0x7d, 0])).toEqual(ok);
+    expect(decoded([0xff, 0xfe, 0, 0, 0x7b, 0, 0, 0, 0x7d, 0, 0, 0])).toEqual(ok);
+    expect(decoded([0, 0, 0xfe, 0xff, 0, 0, 0, 0x7b, 0, 0, 0, 0x7d])).toEqual(ok);
     // A stray FE is not a mark, just a malformed byte. What it decodes to, `\uFFFD1`, is then a lone
     // unquoted root, which is refused like any other (`test/root-word.test.ts`).
     expect(
@@ -746,14 +745,13 @@ describe("stream positions", () => {
     expect(string.diagnostics.errors).toEqual([]);
   });
 
-  it("refuses a mark split across chunks, and keeps a mark split from its value", () => {
-    // The mark completes with the second byte, but nothing is decoded until the text chunk flushes
-    // the decoder, so the refusal surfaces there; the closed stream then answers `end()`.
-    const items = drain([new Uint8Array([0xff]), new Uint8Array([0xfe]), "[1]"]);
-    expect(items.map((i) => !i.ok && i.failure)).toEqual([
-      { kind: "unsupported-encoding", encoding: "utf-16le" },
-      { kind: "stream-closed" },
+  it("decodes a mark split across chunks, and keeps a mark split from its value", () => {
+    const items = drain([
+      new Uint8Array([0xff]),
+      new Uint8Array([0xfe]),
+      new Uint8Array([0x5b, 0, 0x31, 0, 0x5d, 0, 0x0a, 0]),
     ]);
+    expect(items.map((i) => i.ok && i.value)).toEqual([[1]]);
     const [item] = drain(["", "﻿", "[1]"]);
     if (item?.ok !== true) throw new Error(inspect(item));
     expect(item).toMatchObject({

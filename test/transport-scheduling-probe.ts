@@ -16,7 +16,7 @@ async function verifyEofCancellation(
   const task = new AbortController();
   let timer: ReturnType<typeof timers.setImmediate> | undefined;
   let delivered = 0;
-  let terminal: Library.StreamFailure | undefined;
+  let terminal: Library.AzaJsonStreamFailure | undefined;
   const stream = parseStream([input], {
     select: select([["items", library.ANY]]),
     signal: task.signal,
@@ -137,25 +137,27 @@ async function verifyReadySources(
       const timer = timers.setTimeout(() => {
         task.abort("host-stop");
       }, 0);
-      let reads = 0;
+      let closed = false;
       function* ready() {
-        while (reads++ < 20000) yield chunk;
+        // Finite input can finish before cancellation is scheduled; the parent bounds a hang.
+        try {
+          while (true) yield chunk;
+        } finally {
+          closed = true;
+        }
       }
       async function* asynchronous() {
         yield* ready();
       }
-      let terminal: Library.StreamItem | undefined;
+      let terminal: Library.AzaJsonStreamItem | undefined;
       const stream = parseStream(asyncSource ? asynchronous() : ready(), { signal: task.signal });
       try {
         for await (const item of stream) terminal = item;
         assert.ok(
-          reads < 20000,
-          `ready source starved cancellation: async=${asyncSource}, empty=${chunk === ""}`,
-        );
-        assert.ok(
           terminal && "ok" in terminal && !terminal.ok && terminal.failure.kind === "aborted",
         );
         assert.equal(terminal.failure.reason, "host-stop");
+        assert.equal(closed, true, "cancelled ready source was not released");
       } finally {
         timers.clearTimeout(timer);
         await stream.close();

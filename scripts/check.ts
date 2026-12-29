@@ -41,7 +41,7 @@
 import { existsSync } from "node:fs";
 
 import { DOCUMENTED } from "./artifact-docs";
-import { LANE_DEADLINE_MS, runScript, type ScriptRun } from "./run-script";
+import { FULL_CHECK_FREEZE_MS, LANE_DEADLINE_MS, runScript, type ScriptRun } from "./run-script";
 
 interface Step {
   readonly script: string;
@@ -51,8 +51,7 @@ interface Step {
    */
   readonly needs?: string;
   /**
-   * Under `--changed`, the producer is needed only when a changed path matches. `lint` and
-   * `typecheck` read `dist/` only when they judge `bench/` files, so other commits skip the build.
+   * Under `--changed`, the producer is needed only when a changed path matches.
    */
   readonly needsFor?: (path: string) => boolean;
   /**
@@ -63,13 +62,19 @@ interface Step {
   /** Runs in the complete profile only, so CI can run the CPU-heavy half on its own runner. */
   readonly completeOnly?: true;
   /**
-   * Membership in the commit hook's run (`--changed`), which is NOT a gate pass: it runs the fast
-   * checks on what the commit carries, and the full lane plus CI run everything. A hook people wait on
+   * Membership in the commit hook's run (`--changed`), the fast gate, not the complete one: it runs the fast
+   * checks on what the commit carries, and the full lane runs everything. A hook people wait on
    * gets bypassed, and then none of its checks protect anything. `skip`: its value at commit
    * time does not earn its wait, so it runs only in full runs. `only`: the hook's narrow stand-in for
    * a `skip` step, which a full run would merely repeat. Absent: both.
    */
   readonly hook?: "skip" | "only";
+  /**
+   * Why a step the hook does not run (`hook: "skip"` or `completeOnly`) is still owed when the commit's
+   * paths reach it. The hook names it in one follow-up line instead of running it, so commits stay
+   * fast and the committer learns which slow check this change made due, without judging it.
+   */
+  readonly followUp?: string;
   /**
    * Paths whose content this step never reads, so `--changed` skips it when only they changed.
    * Absent means it reads every path. Under-declaring only costs time; over-declaring is a false
@@ -83,6 +88,8 @@ interface Step {
    */
   readonly scope?: (paths: readonly string[]) => readonly string[] | undefined;
 }
+
+import { stamp } from "./owed";
 
 const PROFILES = ["--commit", "--complete-only"] as const;
 const args = process.argv.slice(2);
@@ -100,17 +107,55 @@ if (
   );
 }
 
-// Markdown no step compiles or tests. README.md and docs/API.md carry compiled examples and
-// README.md is read by tests; oxfmt ignores Markdown; every other `.md` is read only by
-// `fixtures:check` (all tracked files) and, for AGENTS.md/CLAUDE.md, `steering:check`.
+// README and API examples compile. Other prose reaches fixtures and, for guides
+// and the work list, steering.
 const prose = (path: string): boolean => path.endsWith(".md") && !DOCUMENTED.includes(path);
 // Read at runtime by `size:check` alone; `format:check` and `fixtures:check` read it as a file.
 const sizeReference = (path: string): boolean => path === "bench/size-baseline.json";
 const unread = (path: string): boolean => prose(path) || sizeReference(path);
-const steering = (path: string): boolean => /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/u.test(path);
+const steeringInputs = new Set([
+  "rust/ROADMAP.md",
+  "scripts/queue.ts",
+  "scripts/check-steering.ts",
+  "scripts/check.ts",
+  "package.json",
+]);
+const wiringInputs = new Set([
+  "scripts/git-hook.sh",
+  "scripts/pre-commit.ts",
+  "scripts/commit-msg.ts",
+  "scripts/check-wiring.ts",
+  "scripts/prepare.ts",
+  "scripts/check.ts",
+  "package.json",
+]);
+const steering = (path: string): boolean =>
+  /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/u.test(path) || steeringInputs.has(path);
 const bench = (path: string): boolean => path.startsWith("bench/");
+// The Rust schedule and its comparison tests consume the shared reader and verdict records.
+const readerInput = (path: string): boolean =>
+  /^bench\/prior-art\/(?:inspection-scope|verdicts|stream-schedule)\.ts$/u.test(path);
+const rustBenchInput = (path: string): boolean =>
+  path.startsWith("rust/bench/") || readerInput(path);
+// What the evidence explorer page is built from and checked with (`explorer-check.ts --fixture`).
+// A full run (no --changed) runs the step regardless, so a missed input is caught there.
+const explorerInput = (path: string): boolean =>
+  /^scripts\/rust\/(?:inspection[\w.-]*|facets\.ts|throughput-rows\.ts|explorer-[\w-]+\.ts)$/u.test(
+    path,
+  ) ||
+  readerInput(path) ||
+  path === "bench/prior-art/comparison.ts" ||
+  path === "bench/prior-art/inspection.ts" ||
+  path === "bench/prior-art/baseline.json" ||
+  path === "rust/bench/candidates.ts" ||
+  path === "rust/bench/jobs.ts" ||
+  path === "bench/size-baseline.json" ||
+  path === "scripts/browser.ts";
 // The recorder imports `src/` and `scripts/corpus/` and reads `corpus/`; nothing else moves a row.
-const contractInput = (path: string): boolean => /^(?:src|corpus|scripts\/corpus)\//u.test(path);
+// Markdown under these trees (their AGENTS.md guides) is read by no recorder, verifier or source
+// module, so a guide edit must not spend the hook's budget re-recording the contract.
+const contractInput = (path: string): boolean =>
+  /^(?:src|corpus|scripts\/corpus)\//u.test(path) && !path.endsWith(".md");
 // A deleted path selects steps (it can break an import) but cannot be handed to a tool as a target.
 const present = (paths: readonly string[]): string[] => paths.filter((path) => existsSync(path));
 const nonEmpty = (paths: readonly string[]): readonly string[] | undefined =>
@@ -127,8 +172,6 @@ const formatPolicy = (path: string): boolean =>
   );
 
 const ALL_STEPS: readonly Step[] = [
-  // Rust is outside this gate: the npm package ships TypeScript only, and `bun run rust:check`
-  // replays the corpus Rust last met (see `scripts/rust/conform.ts`).
   { script: "build", ignores: unread },
   // The flag keeps a commit of files oxfmt ignores (Markdown) from failing on an empty target set.
   {
@@ -143,40 +186,126 @@ const ALL_STEPS: readonly Step[] = [
   {
     script: "lint",
     needs: "build",
-    // A config change lints the whole tree, `bench/` included.
-    needsFor: (path) => bench(path) || lintPolicy(path),
+    // Unlike the root typecheck, typed lint resolves the gap runner's async workloads through dist.
+    needsFor: (path) => bench(path) || path === "scripts/rust/gaps.ts" || lintPolicy(path),
     ignores: unread,
-    scope: (paths) =>
-      paths.some((path) => lintPolicy(path))
-        ? []
-        : nonEmpty(present(paths).filter((path) => code(path))),
+    // A commit touching only paths `.oxlintrc.json` ignores (`rust/js-adapters/`) leaves oxlint
+    // nothing to lint, which it reports as an error; that is a clean result here, not a failure.
+    scope: (paths) => {
+      if (paths.some((path) => lintPolicy(path))) return [];
+      const targets = nonEmpty(present(paths).filter((path) => code(path)));
+      return targets && ["--no-error-on-unmatched-pattern", ...targets];
+    },
   },
   { script: "invariants:check", ignores: unread },
+  // The explorer's filters, value picks, matrix and comparability rule, clicked through in a real
+  // browser on the committed fixture: its decisions are unit-tested in facets.ts, but the wiring
+  // (which control calls them, what a click on which element does) exists only in the page. About
+  // 1.5 s; Chromium is the pinned Playwright build `check.yml` installs.
+  { script: "explorer:check", ignores: (path) => !explorerInput(path) },
   // Run performance diagnostics separately: an optimization miss cannot reject a correct change.
   // Without paths it scans every tracked file, so an all-deleted change must not reach it empty.
   { script: "fixtures:check", scope: (paths) => nonEmpty(present(paths)) },
-  { script: "steering:check", ignores: (path) => !steering(path) },
-  { script: "wiring:check", ignores: unread },
+  { script: "steering:check", ignores: (path) => !steering(path), scope: () => ["--index"] },
+  {
+    script: "wiring:check",
+    ignores: (path) => !path.startsWith(".githooks/") && !wiringInputs.has(path),
+  },
+  // Every Rust bench row resolves (subject, output kind, rival matrix, floor, build feature) without
+  // a build: rows committed unrun otherwise fail their first count only after minutes of building.
+  { script: "bench:rows", ignores: (path) => !rustBenchInput(path) },
+  // The `docs/PRIOR-ART.md` speed, stream and memory tables equal what the accepted baseline
+  // renders, and the README import-cost table what `bench/size-baseline.json` renders: a hand
+  // edit, a new reference left unrendered, or a renderer change otherwise ships figures no
+  // measurement made. Inputs: both docs, `bench/prior-art/` (renderer, baselines, their owners),
+  // the size reference, and `.tool-versions`, which picks the table rows. Prose under
+  // `bench/prior-art/` (its guides) is no input: `speed-tables.ts` and `publication.ts` read only
+  // the two docs, the size reference, `baseline.json`, `memory.json` and their imports.
+  {
+    script: "bench:tables",
+    ignores: (path) =>
+      path !== "docs/PRIOR-ART.md" &&
+      path !== "README.md" &&
+      path !== "bench/size-baseline.json" &&
+      path !== ".tool-versions" &&
+      !(path.startsWith("bench/prior-art/") && !path.endsWith(".md")),
+  },
+  // The package suites discover test/ only. A complete row matrix says
+  // nothing about whether the reporter would promote a wrong answer.
+  { script: "bench:test", ignores: (path) => !rustBenchInput(path) },
   // One step runs the SAME suite concurrently under both runtimes. The reason is not coverage —
   // vitest isolates each file in its own environment while `bun test` runs them all in ONE process,
   // so a test that damages a global is invisible to the first and breaks an unrelated file under the
   // second: a prototype-pollution defect can pass every vitest file. JavaScriptCore instead of V8 is
   // a second, smaller benefit. It also compares their test COUNTS — a silent divergence means one of
   // them stopped seeing a file, and a runner that quietly runs fewer tests is a false green.
-  { script: "test:check", ignores: unread, hook: "skip", allCores: true },
-  // The hook's stand-in: one runtime, and only the test files whose import graph reaches a change.
-  // Bun diffs the worktree against HEAD itself, so unstaged edits count too: more tests, never
-  // fewer. It follows imports only, so it cannot see a test that READS a changed file
-  // (`readme.test.ts` reads README.md, others read `corpus/`): any changed non-code path runs the
-  // whole suite.
   {
-    script: "test:bun",
+    script: "test:check",
     ignores: unread,
+    hook: "skip",
+    allCores: true,
+    followUp: "both test runtimes, full suite",
+  },
+  // Source dependency expansion can select most of the suite and exceed the hook budget.
+  // Run committed test files here; test:check still owns both complete runtime suites and
+  // reports its required follow-up for source and runtime-read file changes.
+  {
+    script: "test:bun:commit",
+    ignores: (path) => unread(path) || /^(?:rust|scripts\/rust)\//u.test(path),
     hook: "only",
     allCores: true,
-    scope: (paths) => (paths.every((path) => code(path)) ? ["--changed=HEAD"] : []),
+    scope: (paths) =>
+      nonEmpty(
+        present(paths)
+          .filter((path) => path.startsWith("test/") && path.endsWith(".test.ts"))
+          .map((path) => `./${path}`),
+      ),
+  },
+  // The same committed files under vitest (Node): a test or helper that names its runtime
+  // (`process.execPath`, `Bun.*`) can pass under Bun and fail under Node, and test:check, the only
+  // other vitest run, is skipped in the hook.
+  {
+    script: "test:commit",
+    ignores: (path) => unread(path) || /^(?:rust|scripts\/rust)\//u.test(path),
+    hook: "only",
+    allCores: true,
+    scope: (paths) =>
+      nonEmpty(
+        present(paths).filter((path) => path.startsWith("test/") && path.endsWith(".test.ts")),
+      ),
   },
   { script: "corpus:conform", ignores: (path) => !contractInput(path) },
+  // Rust tests, Clippy, feature isolation and live replay. A recorder edit changes what is
+  // replayed. Cross-package differences are diagnostic, never a mandate to match defaults.
+  // Markdown does not enter a Rust target.
+  {
+    script: "rust:check",
+    ignores: (path) =>
+      !contractInput(path) &&
+      (!/^(?:rust|scripts\/rust)\//u.test(path) || path.endsWith(".md")) &&
+      path !== "test/transfer-cases.ts" &&
+      path !== "package.json",
+    // Tests, Clippy, the isolated-feature and WASM builds and live conformance take minutes, far past the hook's budget, and no part of them can be made to
+    // fit (compiling alone exceeds it), so commits name it as a follow-up for the committer to run.
+    hook: "skip",
+    followUp: "Rust tests, Clippy and live corpus conformance",
+  },
+  // The hook's stand-in for `rust:check`: every workspace crate and test target compiled against
+  // the committed crate code. A core change (a new `pub` field, a renamed item) breaks the boundary
+  // and conformance crates while the core crate's own tests pass, and the full lane runs only as a printed
+  // follow-up: one such break (E0063) stood through four commits. About 8 s after a core change,
+  // 0.1 s when nothing changed; tests and Clippy stay in `rust:check`.
+  {
+    script: "rust:deps",
+    // Only what the `rust/` workspace compiles: its members under `crates/`, its manifest, lockfile
+    // and toolchain pin. `rust/bench` and `rust/js-adapters` are separate Cargo projects no member
+    // reads, so selecting on them spent a cold workspace build on a commit it could not judge.
+    ignores: (path) =>
+      !/^rust\/crates\/.*(?:\.rs|Cargo\.toml)$|^rust\/Cargo\.(?:toml|lock)$|^rust\/rust-toolchain\.toml$/u.test(
+        path,
+      ),
+    hook: "only",
+  },
   // Every recorded whole-input row follows the cooperative continuation one pull at a time and
   // compares all four public outcomes with the synchronous oracle. Seconds of replay for a route
   // that `test/async.test.ts` already exercises when `src/` changes, so the full lane owns it.
@@ -184,6 +313,7 @@ const ALL_STEPS: readonly Step[] = [
     script: "async:conform",
     ignores: (path) => !contractInput(path) && path !== "scripts/check-async.ts",
     hook: "skip",
+    followUp: "cooperative replay of the corpus",
   },
   // Only `bench/` projects read `dist/`; the root project covers every other TypeScript path.
   {
@@ -201,17 +331,26 @@ const ALL_STEPS: readonly Step[] = [
     ],
   },
   // Packs both archives and compiles consumers against them: release-shaped work whose output no
-  // commit carries. A source defect it could catch reaches it through the full lane and CI.
-  { script: "artifact:check", needs: "build", ignores: unread, hook: "skip" },
+  // commit carries. A source defect it could catch reaches it through the follow-up line and the full lane.
+  {
+    script: "artifact:check",
+    needs: "build",
+    ignores: unread,
+    hook: "skip",
+    followUp: "packed-archive and consumer checks",
+  },
   // HLD D5, which `sideEffects: false` declares and cannot enforce: what a bundler may drop is
   // decided by the SHAPE of the code. It bundles `src/` per entry point, so it runs in the commit
   // hook without a build; `size:check` judges the packed artefact the same way.
   { script: "treeshake:check", ignores: unread },
   // What each of the six supported bundlers keeps, loads and emits for every consumer fixture
   // (HLD D5). Its builds take most of the complete lane's time, so the commit hook skips it.
-  { script: "size:check", needs: "build", completeOnly: true },
+  { script: "size:check", needs: "build", completeOnly: true, followUp: "bundler size matrix" },
   // Exercise registry failures and populated release history locally without publishing fixtures.
   { script: "release:check", needs: "build", completeOnly: true },
+  // Published advisories in the dependency tree. New advisories arrive without any commit, so the
+  // hook skips it; the complete lane and CI surface them before they pile up unseen.
+  { script: "audit:check", completeOnly: true },
 ];
 // The edit profile (the commit hook) leaves out `completeOnly` steps; `--complete-only` runs just
 // those and the steps they read. The two partition the complete profile, so CI runs them as parallel
@@ -252,6 +391,17 @@ for (const step of PROFILE_STEPS) {
 }
 const STEPS = PROFILE_STEPS.filter((step) => plan.has(step.script));
 const unaffected = PROFILE_STEPS.length - STEPS.length;
+// Slow steps the hook leaves out but this commit's paths reach: owed before the work counts as checked.
+// Decided from the paths and each step's own `ignores`, so no second list can drift from the steps.
+const followUps =
+  changed === undefined
+    ? []
+    : ALL_STEPS.filter(
+        (step) =>
+          step.followUp !== undefined &&
+          (step.hook === "skip" || step.completeOnly === true) &&
+          changed.some((path) => step.ignores?.(path) !== true),
+      );
 
 /**
  * One step's verdict. `skipped` adds the outcome the LANE owns to the three a run can have: a step
@@ -276,10 +426,9 @@ const stop = () => {
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
-// Held HERE and not inside a step, because the step that hung is exactly the one that would never
-// get round to checking its own clock. The whole lane finishes far inside it, so it only ever fires
-// on a hang.
-const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(LANE_DEADLINE_MS)]);
+// The hook wraps scoped edits. A full build also waits for the nested Rust suites.
+const freezeMs = profile === "--commit" ? LANE_DEADLINE_MS : FULL_CHECK_FREEZE_MS;
+const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(freezeMs)]);
 
 // Progress belongs to a human watching a terminal. Captured — by the commit hook, or by an agent —
 // it is context spent to learn that nothing happened, so only the final line survives.
@@ -395,7 +544,9 @@ if (signal.aborted) {
   // behind `build` never spawned, reports `skipped`, and listing it would bury the one that matters.
   // Steps that failed before the stop WERE judged, so their output is printed above as on a normal run.
   const stuck = settled.flatMap((result) => (result.kind === "stopped" ? [result.script] : []));
-  const why = cancelled ? "cancelled" : `gave up after ${String(LANE_DEADLINE_MS / 1000)}s`;
+  const why = cancelled
+    ? "cancelled"
+    : `stopped by freeze guard after ${String(freezeMs / 1000)}s without a complete verdict. Inspect the active step and rerun the gate`;
   console.error(
     `check: ${why}` +
       (failed.length === 0
@@ -410,6 +561,17 @@ if (signal.aborted) {
   }
 
   if (failed.length === 0 && skipped.length === 0) {
+    // Only the complete gate judges the whole tree (scripts/owed.ts says why it is recorded).
+    if (profile === undefined) stamp("check");
+    if (followUps.length > 0) {
+      // One line, BEFORE the verdict: the hook reads the LAST line as the slowest step's detail. What is due and why, and the one command that runs it. The hook
+      // (scripts/pre-commit.ts) relays lines starting with this exact prefix; change both together.
+      console.log(
+        `check: not run in the hook, due before this counts as checked: ` +
+          followUps.map((step) => `${step.script} (${step.followUp ?? ""})`).join(", ") +
+          " — run `bun run check`",
+      );
+    }
     // The hook keeps this final line; preserve the child's own bottleneck instead of hiding it.
     const detail = slowest?.output.trimEnd().split("\n").at(-1);
     console.log(

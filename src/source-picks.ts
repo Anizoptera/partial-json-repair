@@ -5,11 +5,11 @@ import { FragmentPicksConstructor } from "./decoded-picks";
 import type { DecodedPicks } from "./decoded-picks";
 import { ownText, type LexicalWindow, type NumberDrain, type WordDrain } from "./lexical-window";
 import type { QuoteAmbiguity } from "./quote-ambiguity";
-import type { QuotedSource } from "./scalar-reader";
-import type { SourceFragment } from "./types";
-import { canBeLiteral } from "./chars";
+import type { QuotedSource } from "./quoted-reader";
+import type { AzaJsonSourceFragment } from "./types";
+import { MAX_LITERAL_LEN, mayBecomeLiteral } from "./literal";
 
-type ScalarKind = Exclude<Extract<SourceFragment, { kind: "end" }>["scalar"], "missing">;
+type ScalarKind = Exclude<Extract<AzaJsonSourceFragment, { kind: "end" }>["scalar"], "missing">;
 
 // Name the reader-facing contract so declarations need not expose a factory's private class state.
 export interface SourcePicks extends DecodedPicks, QuotedSource {
@@ -95,7 +95,7 @@ const sourcePicksClass = (): new (...args: ConstructorParameters<typeof Picks>) 
       super.truncate(held);
     }
 
-    private send(piece: SourceFragment): void {
+    private send(piece: AzaJsonSourceFragment): void {
       if (!this.deferred) {
         this.out.push(piece);
         this.onDelivery();
@@ -186,6 +186,29 @@ const sourcePicksClass = (): new (...args: ConstructorParameters<typeof Picks>) 
       this.text("", true);
     }
 
+    /**
+     * The doubtful character turned out to be content (`replay-cut`): deliver it and the carried
+     * suffix up to `until`, the reader's decided point, and keep the fragment open.
+     */
+    keepCarry(until: number, ambiguity: QuoteAmbiguity): void {
+      const window = this.window;
+      if (window === undefined || this.carry === undefined) return;
+      this.b.charge(-this.carryUnits, until);
+      this.carryUnits = 0;
+      // The replay starts after a quote but AT a line break, so only a quote needs writing here.
+      if (ambiguity.end > this.carry) this.text(this.quote);
+      let left = until - ambiguity.end;
+      ambiguity.capture(window);
+      for (const part of ambiguity.parts) {
+        if (left <= 0) break;
+        this.text(part.slice(0, left));
+        left -= Math.min(left, part.length);
+      }
+      this.from = until;
+      this.carry = undefined;
+      this.quote = "";
+    }
+
     private track(text: string): void {
       // A literal has bounded spelling; once disproved, never classify a later suffix on its own.
       if (text.length === 0) return;
@@ -199,10 +222,18 @@ const sourcePicksClass = (): new (...args: ConstructorParameters<typeof Picks>) 
         return;
       }
       const joined = candidate + trimmed;
-      this.candidateText = joined.length <= 9 && canBeLiteral(joined) ? ownText(joined) : undefined;
+      this.candidateText =
+        joined.length <= MAX_LITERAL_LEN && mayBecomeLiteral(joined) ? ownText(joined) : undefined;
     }
 
-    readonly numberDrain: NumberDrain = (window, state, from) => {
+    readonly numberDrain: NumberDrain = (window, state, from) =>
+      this.drainSource(window, state, from);
+
+    private drainSource(
+      window: LexicalWindow,
+      state: Pick<Parameters<NumberDrain>[1], "start" | "next" | "parts" | "mark">,
+      from: number,
+    ): number {
       const text = window.text.slice(from, window.cursor);
       this.track(text);
       this.part(window.absolute(window.cursor), false);
@@ -211,10 +242,10 @@ const sourcePicksClass = (): new (...args: ConstructorParameters<typeof Picks>) 
       state.parts = "";
       state.next = window.absolute(window.cursor);
       return state.next - state.start;
-    };
+    }
 
     readonly sourceWordDrain: WordDrain = (window, state, from) => {
-      this.numberDrain(window, state, from);
+      this.drainSource(window, state, from);
       if (window.cursor > from) state.prevChar = window.text.charCodeAt(window.cursor - 1);
       return this.root ? 0 : state.next - state.start;
     };

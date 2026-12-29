@@ -1,7 +1,6 @@
 // Compiler-backed API compatibility: writes old caller code against two declaration versions and
 // asks every supported TypeScript checker whether it still compiles, which text cannot decide.
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { appendFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import ts from "typescript-6";
@@ -15,6 +14,7 @@ import {
 import type { DeclarationRecord } from "./api-declarations";
 import { typeScriptCheckers } from "./typescript-compilers";
 import { comparableClasses, concreteCallAliases, oldTypeParameters } from "./api-type-parameters";
+import { scratchDir } from "./scratch";
 
 // One configuration for the in-process program and every checker command. Default libraries ship
 // with each compiler and are not re-checked; checking them dominates every command's run time.
@@ -36,7 +36,7 @@ const compilerOptions = {
 const libraryFiles = new Map<string, ts.SourceFile | undefined>();
 
 function compilerRun(
-  command: string[],
+  command: readonly string[],
   directory: string,
 ): Promise<{ command: string; output: string; code: number | null }> {
   return new Promise((resolve, reject) => {
@@ -90,19 +90,20 @@ function rootTexts(rows: readonly DeclarationRecord[], root: string): string {
  * a compiler assignability check. Text comparison cannot decide this: `generate(options: Options)`
  * prints identically after the unexported `Options.at` becomes required, yet `generate({})` breaks.
  */
-export async function incompatibleExports(before: string, after: string): Promise<Set<string>> {
-  const directory = await mkdtemp(join(tmpdir(), "pjr-api-compatibility-"));
-  try {
-    return await checkDirectory(directory, before, after);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+export async function incompatibleExports(
+  before: string,
+  after: string,
+  checkers: readonly (readonly string[])[] = typeScriptCheckers,
+): Promise<Set<string>> {
+  using scratch = scratchDir("pjr-api-compatibility-");
+  return await checkDirectory(scratch.path, before, after, checkers);
 }
 
 async function checkDirectory(
   directory: string,
   before: string,
   after: string,
+  checkers: readonly (readonly string[])[],
 ): Promise<Set<string>> {
   // Each file's `unique symbol` would be a distinct type, making every branded type look
   // unrelated across versions. A caller has one version installed, so a brand keeps its identity
@@ -314,12 +315,17 @@ async function checkDirectory(
     ),
   ]);
   const completed = await Promise.allSettled(
-    typeScriptCheckers.map((command) => compilerRun(command, directory)),
+    checkers.map((command) => compilerRun(command, directory)),
   );
   const runs = completed.map((result) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
   });
+  // A check line embeds declaration text, which may span lines (a union the emitter wraps), so a
+  // diagnostic's line maps to the check whose line range holds it, never to "line minus header".
+  const lastLine: number[] = [];
+  let cursor = header.length;
+  for (const check of checks) lastLine.push((cursor += check.line.split("\n").length));
   for (const { command, output, code } of runs) {
     const errors = [...output.matchAll(/^(.+?)\((\d+),\d+\): error (TS\d+: .*)$/gmu)];
     // A failed run without diagnostics crashed or could not start; its silence proves nothing.
@@ -332,7 +338,9 @@ async function checkDirectory(
         for (const { name } of checks) incompatible.add(name);
         continue;
       }
-      const check = checks[Number(line) - 1 - header.length];
+      const at = Number(line);
+      const check =
+        at > header.length ? checks[lastLine.findIndex((last) => at <= last)] : undefined;
       if (!check)
         throw new Error(
           `Compatibility check failed outside an export under ${command}: ${message}`,

@@ -5,7 +5,7 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, rmSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { checkCalls, preparationRoute, routeCensus, routeFields } from "./async-schedule";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,24 +24,19 @@ import {
   outcomeOracle,
   workloadIdentity,
 } from "./async-oracle";
-import type { AsyncWorkload } from "./async-cases";
+import type { AsyncWorkload, WorkloadId } from "./async-cases";
 import type { AsyncRoute } from "./async-routes";
 import { sampleRoute } from "./async-sample";
 import { measureConcurrencySample } from "./async-rss-sample";
 import type { ConcurrencyMetrics } from "./async-rss-sample";
 import { PLATFORM_HOSTS, platformMembers } from "./async-platform-protocol";
 import type { AsyncRuntime } from "./async-platform-protocol";
-import {
-  supportedBunRuntimes,
-  supportedDenoRuntime,
-  supportedDenoVersion,
-  supportedNodeRuntimes,
-} from "./prior-art/runtimes";
 
+const preparingWorker = argumentAfter("--route") === preparationRoute;
 const nativeOnlyProbe =
   ["--quanta", "--scaling", "--route-concurrency", "--profile", "--gap-cpu"].some((flag) =>
     process.argv.includes(flag),
-  ) || argumentAfter("--route") === "cooperative-worker-preparation";
+  ) || preparingWorker;
 if (
   nativeOnlyProbe &&
   argumentAfter("--runtime") !== undefined &&
@@ -58,7 +53,7 @@ if (
     ["--quanta", "--scaling", "--route-concurrency", "--profile"].some((flag) =>
       process.argv.includes(flag),
     ) ||
-    argumentAfter("--route") === "cooperative-worker-preparation")
+    preparingWorker)
 )
   throw new Error("--cancel-after-first requires --workload many-roots and ordinary route timings");
 
@@ -83,10 +78,7 @@ if (
   throw new Error(
     "--concurrency and --workload concurrent require ordinary route timings or --route-concurrency",
   );
-if (
-  sampleConcurrency > 1 &&
-  (cancelAfterFirst || argumentAfter("--route") === "cooperative-worker-preparation")
-)
+if (sampleConcurrency > 1 && (cancelAfterFirst || preparingWorker))
   throw new Error("cancellation and preparation probes require --concurrency 1");
 if (
   process.argv.includes("--sampling-budget") &&
@@ -134,8 +126,12 @@ const loadFixtures = async () => {
     throw error;
   }
 };
-const [{ asyncWorkloadIds, asyncWorkloads, expectedAsyncOutcome }, { asyncRoutes }] =
-  await loadFixtures();
+const [
+  { asyncWorkload, asyncWorkloadIds, workloadId, expectedAsyncOutcome, asyncWorkloadSize: SIZE },
+  { asyncRoutes: ordinaryRoutes, asyncCells, asyncSchedule, withWorkerPreparation },
+] = await loadFixtures();
+const asyncRoutes = preparingWorker ? withWorkerPreparation() : ordinaryRoutes;
+const fullRouteCount = asyncWorkloadIds.length * asyncRoutes.length;
 
 type Measurement = {
   readonly advances: number;
@@ -146,24 +142,7 @@ type Measurement = {
   readonly totalMilliseconds: number;
 };
 
-type RouteIdentity = {
-  readonly boundary: AsyncRoute["boundary"];
-  readonly cancellationPhase: "none" | "after-first-delivery";
-  readonly cell: string;
-  readonly concurrency: number;
-  readonly execution: "auto" | NonNullable<AsyncRoute["execution"]>["kind"];
-  readonly implementation: AsyncRoute["implementation"];
-  readonly input: "bytes" | "text";
-  readonly inputDigest: string;
-  readonly operation: AsyncWorkload["operation"];
-  readonly options: string;
-  readonly placement: AsyncRoute["placement"];
-  readonly route: string;
-  readonly runtime: string;
-  readonly size: number;
-  readonly target: string;
-  readonly workload: string;
-};
+type RouteIdentity = Readonly<ReturnType<typeof workloadIdentity> & ReturnType<typeof routeFields>>;
 
 type RouteMeasurement = RouteIdentity & {
   readonly firstMilliseconds: number;
@@ -212,8 +191,6 @@ type RouteConcurrencyMeasurement = ConcurrencySummary &
     readonly status: "passed";
   };
 
-const SIZE = 64 * 1024;
-
 const BUDGETS = [512, 1024, 2048, 4096, 8192, 16_384, 32_768] as const;
 const CONCURRENT_WORKLOADS = new Set([
   "candidate-noise",
@@ -224,23 +201,30 @@ const CONCURRENT_WORKLOADS = new Set([
   "selected-scalar",
   "selected-array",
 ]);
+// Resolve filters before allocating fixtures. Explicit names override the
+// concurrency subset, including when a launcher forwards a single call.
+function selectedCalls() {
+  const workload = argumentAfter("--workload");
+  const route = argumentAfter("--route");
+  const narrow = workload === "concurrent" || process.argv.includes("--route-concurrency");
+  const workloads =
+    workload !== undefined && workload !== "concurrent"
+      ? [workloadId(workload)]
+      : narrow
+        ? asyncWorkloadIds.filter((id) => CONCURRENT_WORKLOADS.has(id))
+        : asyncWorkloadIds;
+  const routes = asyncRoutes.filter((call) => route === undefined || call.id === route);
+  if (workloads.length === 0) throw new Error(`unknown async workload: ${String(workload)}`);
+  if (routes.length === 0) throw new Error(`unknown async route: ${String(route)}`);
+  return { workloads, routes };
+}
 const TOTAL_SIZES = [SIZE, 256 * 1024, 1024 * 1024] as const;
 const TOTAL_BUDGET = 4096;
 const SAMPLES = 3;
 
 const routeIdentity = (workload: AsyncWorkload, route: AsyncRoute): RouteIdentity => {
   const identity = workloadIdentity(workload);
-  return {
-    ...identity,
-    boundary: route.boundary,
-    cancellationPhase: cancelAfterFirst ? "after-first-delivery" : "none",
-    cell: [identity.runtime, identity.target, route.id, workload.id].join("/"),
-    concurrency: sampleConcurrency,
-    execution: route.execution?.kind ?? "auto",
-    implementation: route.implementation,
-    placement: route.placement,
-    route: route.id,
-  };
+  return { ...identity, ...routeFields(identity, route, sampleConcurrency, cancelAfterFirst) };
 };
 
 const measureRoute = async (
@@ -353,14 +337,7 @@ const fastest = (run: () => Measurement): Measurement => {
 };
 
 type Observation = {
-  readonly census: {
-    readonly attempted: number;
-    readonly expected: number;
-    readonly failed: number;
-    readonly passed: number;
-    readonly selected: number;
-    readonly unavailable: number;
-  };
+  readonly census: ReturnType<typeof routeCensus>;
   readonly checkpointBudgets: Record<string, Record<string, Measurement>>;
   readonly host: ReturnType<typeof captureHostContext>;
   readonly routes: readonly RouteResult[];
@@ -420,14 +397,12 @@ const summarize = (observation: Observation): string => {
   ].join("\t");
 };
 
-const measure = (size: number, units: readonly number[], requestedWorkload?: string) => {
+const measure = (size: number, units: readonly number[], workloads: readonly WorkloadId[]) => {
   const measurements: Record<string, Record<string, Measurement>> = {};
   const sourceLengths: Record<string, number> = {};
   // A filtered checkpoint probe must not construct or time unrelated workloads.
-  for (const workload of asyncWorkloads(
-    size,
-    (id) => requestedWorkload === undefined || id === requestedWorkload,
-  )) {
+  for (const id of workloads) {
+    const workload = asyncWorkload(id, size);
     sourceLengths[workload.id] = workload.input.length;
     const expectedResult = expectedAsyncOutcome(workload);
     measurements[workload.id] = Object.fromEntries(
@@ -519,33 +494,24 @@ const bestConcurrencySample = async (
   };
 };
 
-const routeConcurrencyLevels = (): readonly number[] => {
+const routeConcurrencyLevels = (parallelism: number): readonly number[] => {
   const requested = argumentAfter("--concurrency");
   return requested === undefined
-    ? [...new Set([4, availableParallelism()])]
+    ? [...new Set([4, parallelism])]
     : [positiveInteger(requested, 1, "route concurrency")];
 };
 
 const routeConcurrency = async (): Promise<void> => {
   const host = captureHostContext();
   const size = positiveInteger(argumentAfter("--size"), SIZE, "route concurrency size");
-  const requestedWorkload = argumentAfter("--workload");
-  const requestedRoute = argumentAfter("--route");
-  const workloads = asyncWorkloads(size, (id) =>
-    requestedWorkload === undefined ? CONCURRENT_WORKLOADS.has(id) : id === requestedWorkload,
-  );
-  const routes = asyncRoutes.filter(
-    (route) => requestedRoute === undefined || route.id === requestedRoute,
-  );
-  if (workloads.length === 0)
-    throw new Error(`unknown concurrent workload: ${String(requestedWorkload)}`);
-  if (routes.length === 0) throw new Error(`unknown concurrent route: ${String(requestedRoute)}`);
-  const levels = routeConcurrencyLevels();
+  const { workloads, routes } = selectedCalls();
+  const levels = routeConcurrencyLevels(host.availableParallelism);
   const results: RouteConcurrencyMeasurement[] = [];
-  for (const workload of workloads) {
+  for (const { workload: id, routes: selected } of asyncSchedule(workloads, routes)) {
+    const workload = asyncWorkload(id, size);
     const expected = outcomeOracle(workload, false, argumentAfter("--expected-record"));
     for (const concurrency of levels) {
-      for (const route of routes) {
+      for (const route of selected) {
         // Routes stay sequential so CPU and memory remain attributable to one public strategy.
         // oxlint-disable-next-line no-await-in-loop
         const best = await bestConcurrencySample(workload, expected, concurrency, () =>
@@ -580,8 +546,7 @@ const profile = (): void => {
   const size = positiveInteger(argumentAfter("--size"), 1024 * 1024, "profile size");
   const units = positiveInteger(argumentAfter("--units"), TOTAL_BUDGET, "profile units");
   const iterations = positiveInteger(argumentAfter("--iterations"), 20, "profile iterations");
-  const workload = asyncWorkloads(size, (candidate) => candidate === id)[0];
-  if (workload === undefined) throw new Error(`unknown profile workload: ${id}`);
+  const workload = asyncWorkload(workloadId(id), size);
   const expectedResult = expectedAsyncOutcome(workload);
   let advances = 0;
   for (let iteration = 0; iteration < iterations; iteration++)
@@ -595,35 +560,28 @@ const observe = async (): Promise<void> => {
   const scaling = process.argv.includes("--scaling");
   const requestedWorkload = argumentAfter("--workload");
   const requestedSize = positiveInteger(argumentAfter("--size"), SIZE, "route size");
-  const checkpointBudgets = quanta ? measure(requestedSize, BUDGETS, requestedWorkload) : {};
+  const { workloads: selectedWorkloads, routes: selectedRoutes } = selectedCalls();
+  const checkpointBudgets = quanta ? measure(requestedSize, BUDGETS, selectedWorkloads) : {};
   const totalSizes = scaling
     ? Object.fromEntries(
-        TOTAL_SIZES.map((size) => [String(size), measure(size, [TOTAL_BUDGET], requestedWorkload)]),
+        TOTAL_SIZES.map((size) => [String(size), measure(size, [TOTAL_BUDGET], selectedWorkloads)]),
       )
     : {};
   // `--size` is forwarded to every observer; ignoring it here measured 64 KB whatever was asked.
-  const requestedRoute = argumentAfter("--route");
-  console.error(`${runtime()}: constructing ${requestedWorkload ?? "all"} workloads`);
-  const selectedWorkloads = asyncWorkloads(
-    requestedSize,
-    (id) => requestedWorkload === undefined || id === requestedWorkload,
-  );
-  const selectedRoutes = asyncRoutes.filter(
-    (route) => requestedRoute === undefined || route.id === requestedRoute,
-  );
-  if (selectedWorkloads.length === 0)
-    throw new Error(`unknown async workload: ${String(requestedWorkload)}`);
-  if (selectedRoutes.length === 0)
-    throw new Error(`unknown async route: ${String(requestedRoute)}`);
   const routes: RouteResult[] = [];
   if (!quanta && !scaling) {
-    for (const workload of selectedWorkloads) {
+    console.error(`${runtime()}: constructing ${requestedWorkload ?? "all"} workloads`);
+    for (const { workload: id, routes: selected } of asyncSchedule(
+      selectedWorkloads,
+      selectedRoutes,
+    )) {
+      const workload = asyncWorkload(id, requestedSize);
       const expected = outcomeOracle(
         workload,
         cancelAfterFirst,
         argumentAfter("--expected-record"),
       );
-      for (const route of selectedRoutes) {
+      for (const route of selected) {
         // Route observations stay isolated so their event-loop and worker state remain attributable.
         // oxlint-disable-next-line no-await-in-loop
         try {
@@ -639,24 +597,28 @@ const observe = async (): Promise<void> => {
       }
     }
   }
-  const census = {
-    attempted: routes.length,
-    expected: asyncWorkloadIds().length * asyncRoutes.length,
-    failed: routes.filter((route) => route.status === "failed").length,
-    passed: routes.filter((route) => route.status === "passed").length,
-    selected: quanta || scaling ? 0 : selectedWorkloads.length * selectedRoutes.length,
-    unavailable: routes.filter((route) => route.status === "unavailable").length,
-  };
+  const census = routeCensus(
+    routes,
+    fullRouteCount,
+    quanta || scaling ? 0 : selectedWorkloads.length * selectedRoutes.length,
+  );
   console.log(
     JSON.stringify({ census, checkpointBudgets, host, routes, runtime: runtime(), totalSizes }),
   );
 };
 
-const launch = (): void => {
+const launch = async (): Promise<void> => {
   // Keep package imports external: workers and startup must use shipped files.
   const root = ROOT;
   let packed: ReturnType<typeof packConsumer> | undefined;
   try {
+    // Only the launcher has the checkout containing the runtime pins.
+    const {
+      supportedBunRuntimes,
+      supportedNodeRuntimes,
+      supportedDenoVersion,
+      supportedDenoRuntime,
+    } = await import("./prior-art/runtimes");
     packed = packConsumer(root, "pjr-async-");
     const scratch = realpathSync(packed.consumer.dir);
     // ASCII source keeps Unicode workload literals identical across observer loaders. Package
@@ -724,19 +686,7 @@ const launch = (): void => {
     if (routeConcurrencyMode) modes.push("--route-concurrency");
     const requestedWorkload = argumentAfter("--workload");
     const requestedRoute = argumentAfter("--route");
-    const concurrentWorkloadsOnly = requestedWorkload === "concurrent" || routeConcurrencyMode;
-    // Explicit filters can expand a mode's default set; the launcher must not expand it itself.
-    const workloads = asyncWorkloadIds().filter((id) =>
-      requestedWorkload === undefined || requestedWorkload === "concurrent"
-        ? !concurrentWorkloadsOnly || CONCURRENT_WORKLOADS.has(id)
-        : id === requestedWorkload,
-    );
-    const routes = asyncRoutes.filter(
-      (route) => requestedRoute === undefined || route.id === requestedRoute,
-    );
-    if (workloads.length === 0)
-      throw new Error(`unknown async workload: ${String(requestedWorkload)}`);
-    if (routes.length === 0) throw new Error(`unknown async route: ${String(requestedRoute)}`);
+    const { workloads, routes } = selectedCalls();
     // Each first call needs a cold worker pool; one route or workload must not warm another.
     // Checkpoint modes measure scanner code, so retain their single observer per fork.
     const checkpoints =
@@ -744,7 +694,7 @@ const launch = (): void => {
       ["--quanta", "--scaling"].some((flag) => process.argv.includes(flag));
     const cells = checkpoints
       ? [{ workload: requestedWorkload, route: requestedRoute }]
-      : workloads.flatMap((workload) => routes.map((route) => ({ workload, route: route.id })));
+      : asyncCells(workloads, routes);
     const trials = Array.from({ length: SAMPLES }, (_, fork) =>
       // Preserve cold observers while varying which route sees each position in machine drift.
       (fork % 2 === 0 ? cells : cells.toReversed()).map(({ workload, route }) => ({
@@ -827,16 +777,19 @@ const launch = (): void => {
         }
         if (routeConcurrencyMode) {
           const observation = JSON.parse(result.stdout) as {
+            readonly host: ReturnType<typeof captureHostContext>;
             readonly census: { readonly expected: number; readonly passed: number };
             readonly results: readonly RouteConcurrencyMeasurement[];
             readonly runtime: string;
           };
+          const levels = routeConcurrencyLevels(observation.host.availableParallelism);
+          checkCalls(observation.results, workload, route, levels);
           if (
-            observation.results.length === 0 ||
-            observation.results.length !== observation.census.expected ||
-            observation.results.some((row) => row.workload !== workload || row.route !== route)
+            observation.results.some((row) => row.status !== "passed") ||
+            observation.census.expected !== levels.length ||
+            observation.census.passed !== levels.length
           )
-            throw new Error("concurrency observer did not measure its selected route and workload");
+            throw new Error("Concurrency results disagree with the requested levels or pass count");
           checkInputs(observation.results);
           for (const row of observation.results)
             if (row.longestHostGapMilliseconds > GAP_OPTIMIZATION_MS)
@@ -862,18 +815,17 @@ const launch = (): void => {
           continue;
         }
         const observation = JSON.parse(result.stdout) as Observation;
-        if (
-          !checkpoints &&
-          (observation.census.selected !== 1 ||
-            observation.routes.length !== 1 ||
-            observation.routes.some(
-              (row) =>
-                row.workload !== workload ||
-                row.route !== route ||
-                row.concurrency !== sampleConcurrency,
-            ))
-        )
-          throw new Error("observer did not measure its selected route, workload and concurrency");
+        checkCalls(observation.routes, workload, route, checkpoints ? [] : [sampleConcurrency]);
+        const verified = routeCensus(
+          observation.routes,
+          candidate.observerEntry === undefined ? fullRouteCount : 1,
+          checkpoints ? 0 : 1,
+        );
+        for (const key of Object.keys(verified) as (keyof typeof verified)[])
+          if (observation.census[key] !== verified[key])
+            throw new Error(
+              `Async census ${key} disagrees with the requested calls and returned statuses`,
+            );
         checkInputs(observation.routes);
         failedCells += observation.census.failed;
         // Native matrix members require workers; unsupported cannot silently qualify them.
@@ -903,11 +855,10 @@ const launch = (): void => {
 
 if (process.argv.includes("--observe") && process.argv.includes("--oracle-only")) {
   const id = argumentAfter("--workload");
-  const workload = asyncWorkloads(
+  const workload = asyncWorkload(
+    workloadId(id),
     positiveInteger(argumentAfter("--size"), SIZE, "oracle size"),
-    (candidate) => candidate === id,
-  )[0];
-  if (workload === undefined) throw new Error("oracle requires one known workload");
+  );
   console.log(oracleRecord(workload, cancelAfterFirst, expectedAsyncOutcome));
 } else if (process.argv.includes("--observe") && process.argv.includes("--route-concurrency"))
   await routeConcurrency();
@@ -918,4 +869,4 @@ else if (process.argv.includes("--profile")) {
     cleanupBuild();
   }
 } else if (process.argv.includes("--observe")) await observe();
-else launch();
+else await launch();

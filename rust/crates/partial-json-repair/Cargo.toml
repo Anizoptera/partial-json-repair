@@ -5,36 +5,178 @@ description = "Recover usable data from JSON that is damaged, cut off, or buried
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["json", "repair", "streaming", "llm", "partial"]
+categories = ["parser-implementations", "encoding", "no-std"]
+# Only what a dependent builds ships. Agent guidance steers work in this repository (the npm package
+# excludes it too); integration tests, proptest regressions and the copied upstream tests, benches and
+# CLI are development code, outside the distribution and its licence terms. In-source `#[cfg(test)]`
+# unit modules stay: small, never compiled for dependents, and they let `cargo test` run from the package.
+exclude = [
+  "**/AGENTS.md",
+  "**/CLAUDE.md",
+  "tests/**",
+  "proptest-regressions/**",
+  "**/*.proptest-regressions",
+  "src/**/upstream/tests/**",
+  "src/**/upstream/benches/**",
+  "src/**/upstream/bin-*.rs",
+]
 
 [lints]
 workspace = true
 
+# docs.rs builds every public feature; the internal `boundary` and `conformance` stay out.
+[package.metadata.docs.rs]
+features = [
+  "std",
+  "serde",
+  "async",
+  "preview",
+  "normalize",
+  "normalize-json",
+  "transfer-encode",
+  "transfer-decode",
+  "report",
+  "safe-text",
+  "select",
+  "schema",
+  "derive",
+  "edit",
+  "unread",
+]
+
 [features]
-# `std` is additive and off by default: the core is `no_std` plus `alloc` because the bottom WASM
-# rung cannot be built any other way, and retrofitting `no_std` later is a rewrite.
-default = []
-std = []
-# Internal continuation access for the native and WebAssembly transport crates.
+# Ordinary builds use std. With default features disabled the core uses alloc alone,
+# so freestanding WASM consumers do not need a host runtime.
+default = ["std"]
+# Decoded text filtering is compiled only for consumers that request it.
+safe-text = []
+# The standard library: buffers kept between calls on one thread, reader and writer doors, paced
+# previews and kept schemas. Every build reads JSON with the same readers.
+std = ["serde?/std"]
+# AVX-512 kernels; take effect only where the `avx512f` target feature is on.
+avx512 = ["std", "sonic-simd/avx512"]
+# Internal continuation access for the native and WebAssembly transport crates. Unstable: no semver
+# promise, hidden from docs, and changed together with those crates.
 boundary = []
+# Canonical strings for the conformance runner and contract tests only: they carry `#` test
+# markers that are not JSON and must never reach a production caller (docs/API.md). Unstable and
+# hidden from docs, like `boundary`.
+conformance = []
+# Shrinks whole-input slices and per-advance work to 7 units, so short corpus inputs cross slice
+# edges and the recorded answers prove an edge changes nothing. A test setting, kept apart from
+# `conformance`: a consumer of canonical strings (the benchmark) must still time shipped slicing.
+slice-edges = []
 # Application-type conversion, ruled optional by `HLD.md`: the recovery core has no required
 # third-party dependency, and enabling this changes nothing about what recovery returns.
-serde = ["dep:serde"]
+serde = ["dep:serde", "dep:zmij", "serde/derive", "serde/rc"]
 # Standard async-stream integration, ruled optional by `HLD.md` alongside Serde. It brings the
 # `Stream` TRAIT and no executor: choosing one here would pick the caller's runtime for them.
 async = ["dep:futures-core"]
+# Revisable source-stream delivery; ordinary consumers retain only completed-value iteration.
+preview = []
+# Caller-declared field mapping is independent of recovery, schemas and reports.
+normalize = []
+normalize-json = ["normalize"]
+# Server-side value transfer is independent of recovery and client receipt.
+transfer-encode = []
+transfer-decode = []
+# Requested reports (`AzaJsonDiagnosticsMode::On`/`All`), metrics and their bookkeeping. Off by default: a
+# caller who reads only values compiles none of it (R6, measured: about 6 KB of report code otherwise).
+report = []
+# `select`, `skip` and fragment delivery. Off by default: a parse-only caller compiles none of the selector
+# matcher (measured about 12 KB retained otherwise, through `Option` checks on the shared parse path).
+# With `std`, selection of clean input walks a yy document by default (`src/yy_fan.rs`, `src/yy/search.rs`),
+# never as an option a caller adds.
+select = []
+# Shape summaries (`AzaJsonParser::shape`): paths, types, counts and lengths of every value `parse_many`
+# delivers, folded and released one root at a time. A parse-only build compiles none of it (HLD D5).
+shape = []
+# Record shape fingerprints (`record_shape`): one 64-bit number per record, equal exactly when two
+# records share their member paths, value kinds and discriminator values, for format-drift checks
+# over large logs. Computed inside the parse with `std`; a parse-only build compiles none of it (HLD D5).
+record-shape = []
+# Merging stored JSON objects by top-level key from copied source slices (`merge_objects`). Member spans
+# come from a strict parse and a walk over the proven bytes, so it needs no selection (HLD D5).
+merge = []
+# A value a caller changes and writes back (`AzaJsonEditable`): only the containers on the way to a
+# change are unpacked. A reader compiles none of it (HLD D5).
+edit = []
+# Typed reads that list every member the type has no field for (`parse_typed_listing_unread`).
+# `serde_ignored` sees what a `Deserialize` skips, which no deserializer of ours can tell apart.
+unread = ["serde", "select", "dep:serde_ignored"]
+# Runtime schemas (JSON Schema, OpenAPI): partial projection and departures, no dependency. A parse-only
+# build compiles none of it (HLD D5).
+schema = []
+# `#[derive(AzaJsonRecover)]`: a type's schema from its fields. The proc macro lives in its own crate so
+# syn and quote reach only builds that ask for it.
+derive = ["schema", "dep:partial-json-repair-derive"]
 
 [dependencies]
+# String-body run kernels. Without its `simd` feature the crate compiles no unsafe code and picks the
+# fastest SAFE tier; turn `simd` on only for a tier its paired A/B shows winning on the CPU that runs it.
+partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version = "0.1.0" }
+# The vector types and number reading of the yy reader. Both are `no_std`.
+sonic-number = { path = "../sonic-number" }
+sonic-simd = { path = "../sonic-simd" }
+partial-json-repair-derive = { path = "../partial-json-repair-derive", version = "0.1.0", optional = true }
 # The trait only — `futures-core` is the definition every executor agrees on, with no runtime of its
 # own. `core::async_iter::AsyncIterator` would need no dependency at all and is the right answer the
 # day it stabilises; it is nightly-only, so it is not an option yet.
-futures-core = { version = "0.3.31", default-features = false, optional = true }
+futures-core = { version = "0.3.34", default-features = false, optional = true }
 # `alloc` only. Pulling serde's `std` here would drag `std` into a core that the bottom WASM rung
 # cannot build with it.
-serde = { version = "1.0.229", default-features = false, features = ["alloc"], optional = true }
+serde = { version = "1.0.230", default-features = false, features = ["alloc"], optional = true }
+serde_ignored = { version = "0.1.14", optional = true }
+# Shortest round-trip float digits for the serde writer (`ser.rs` `write_double`): `core::fmt` held
+# about 80% of writing a float-heavy tree (switch-off of `write-only:file/canada`: B/A 0.20). The
+# rivals serde_json and sonic-rs format with it too. `no_std`, no dependencies.
+zmij = { version = "1.0.23", optional = true }
+
+# NEON stage 1 for the structural index on aarch64, where NEON is baseline (selection is static).
+# Which kernels it turns on: see the feature's note in the kernels crate.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version = "0.1.0", features = [
+  "simd-index",
+  "simd-utf8",
+  # JSON string escaping for writers (`ser.rs` `write_escaped`), copy-then-find as sonic-rs.
+  "escape-neon",
+] }
 
 [dev-dependencies]
 # An integration test links the library but NOT the library's dependencies, so the async tests need
 # their own line to name the `Stream` trait they implement.
-futures-core = { version = "0.3.31", default-features = false }
+futures-core = { version = "0.3.34", default-features = false }
+proptest = "1.12.0"
+# `preserve_order`: a partial lists declared fields in schema order, which must be the struct's.
+schemars = { version = "1.2.3", features = ["preserve_order"] }
 # `derive` so the tests convert into ordinary application structs, which is the whole claim.
-serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
+# `float_roundtrip`: our numbers are compared with serde_json's, which rounds correctly only so.
+serde_json = { version = "1.0.157", default-features = false, features = [
+  "alloc",
+  "float_roundtrip",
+] }
+# Real executor/channel tests qualify idle publication and timer cancellation without mocks.
+tokio = { version = "1.54.2", features = ["rt", "time", "sync"] }
+
+# The contract tests compare canonical strings and move slice edges through short inputs, so they
+# run only with `conformance` and `slice-edges` enabled (`rust:check` passes `--all-features`).
+[[test]]
+name = "contract"
+path = "tests/contract/main.rs"
+required-features = ["conformance", "slice-edges"]
+
+# Damaged documents whose right answer is known. Its own target, so it builds and runs in seconds.
+[[test]]
+name = "known_answers"
+path = "tests/known_answers.rs"
+required-features = ["conformance"]
+
+# JSONTestSuite (its data and MIT licence in `tests/testdata/json_test_suite`).
+[[test]]
+name = "json_test_suite"
+path = "tests/json_test_suite.rs"
+required-features = ["std", "serde"]

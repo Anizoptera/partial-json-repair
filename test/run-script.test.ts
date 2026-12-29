@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, it } from "vitest";
+import { pinRepositoryRuntimes } from "../bench/prior-art/runtimes";
 import { runScript } from "../scripts/run-script";
+import { scratchDir } from "../scripts/scratch";
 
 it("joins cancelled child cleanup before settling and capturing its final output", async () => {
-  const work = mkdtempSync(path.join(tmpdir(), "pjr-script-settlement-"));
+  // Disposed after the `finally` below has closed the server.
+  using scratch = scratchDir("pjr-script-settlement-");
+  const work = scratch.path;
   const ready = Promise.withResolvers<void>();
   const stopping = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -33,7 +36,7 @@ it("joins cancelled child cleanup before settling and capturing its final output
     const address = server.address();
     if (address === null || typeof address === "string") throw new Error("No local probe port");
     const url = `http://127.0.0.1:${address.port}/`;
-    symlinkSync(path.resolve(".tool-versions"), path.join(work, ".tool-versions"));
+    pinRepositoryRuntimes(work);
     writeFileSync(
       path.join(work, "package.json"),
       JSON.stringify({ scripts: { fixture: "bun child.ts" } }),
@@ -87,6 +90,5 @@ await fetch(url + "ready");
         resolve();
       });
     });
-    rmSync(work, { recursive: true });
   }
 });

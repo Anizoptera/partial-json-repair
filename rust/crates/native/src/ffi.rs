@@ -14,7 +14,7 @@ struct Response {
     bytes: Box<[u8]>,
 }
 
-struct Parser {
+struct AzaJsonParser {
     inner: Arc<ConfiguredParser>,
 }
 
@@ -55,6 +55,9 @@ pub unsafe extern "C" fn pjr_ffi_parse(request: *const u8, length: usize) -> *mu
 /// Creates one immutable configured parser, or null when configuration is invalid.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+#[deprecated(
+    note = "raw-pointer handle: a stale or double-closed handle reads freed memory; replaced by a slot-plus-generation handle crossing as f64 (shared native-boundary handles)"
+)]
 pub unsafe extern "C" fn pjr_ffi_parser_create(bytes: *const u8, length: usize) -> *mut c_void {
     // SAFETY: the FFI contract keeps the configuration readable until this call returns.
     let Some(bytes) = (unsafe { borrowed_bytes(bytes, length) }) else {
@@ -66,7 +69,7 @@ pub unsafe extern "C" fn pjr_ffi_parser_create(bytes: *const u8, length: usize) 
     .ok()
     .and_then(Result::ok)
     .map_or(ptr::null_mut(), |inner| {
-        Box::into_raw(Box::new(Parser {
+        Box::into_raw(Box::new(AzaJsonParser {
             inner: Arc::new(inner),
         }))
         .cast()
@@ -88,11 +91,11 @@ pub unsafe extern "C" fn pjr_ffi_parser_execute(
     let Some(bytes) = (unsafe { borrowed_bytes(bytes, length) }) else {
         return ptr::null_mut();
     };
-    let parser = unsafe { &*parser.cast::<Parser>() };
+    let parser = unsafe { &*parser.cast::<AzaJsonParser>() };
     response(|| parser.inner.execute(bytes).into_boxed_slice())
 }
 
-/// Executes one request while polling the caller-owned cancellation state.
+/// Executes one request, polling a caller-owned cancellation state when supplied.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pjr_ffi_parser_execute_controlled(
@@ -101,34 +104,44 @@ pub unsafe extern "C" fn pjr_ffi_parser_execute_controlled(
     length: usize,
     cancellation: *const c_void,
 ) -> *mut c_void {
-    if parser.is_null() || cancellation.is_null() {
+    if parser.is_null() {
         return ptr::null_mut();
     }
-    // SAFETY: the caller keeps both handles and the request readable until this call returns.
+    // SAFETY: the caller keeps the parser, any non-null cancellation and the request readable until return.
     let Some(bytes) = (unsafe { borrowed_bytes(bytes, length) }) else {
         return ptr::null_mut();
     };
-    let parser = unsafe { &*parser.cast::<Parser>() };
-    let cancellation = unsafe { &*cancellation.cast::<CancellationHandle>() };
+    let parser = unsafe { &*parser.cast::<AzaJsonParser>() };
+    // An omitted signal owns no cancellation allocation; a null handle means there is no stop source.
+    let cancellation = if cancellation.is_null() {
+        None
+    } else {
+        Some(unsafe { &*cancellation.cast::<CancellationHandle>() })
+    };
     response(|| {
         parser
             .inner
-            .execute_controlled(bytes, || cancellation.inner.is_aborted())
+            .execute_controlled(bytes, || {
+                cancellation.is_some_and(|state| state.inner.is_aborted())
+            })
             .into_boxed_slice()
     })
 }
 
-type Completion = unsafe extern "C" fn(*mut c_void);
+type AzaJsonCompletion = unsafe extern "C" fn(*mut c_void);
 
 /// Starts one controlled operation on an owned native thread and reports its response once.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+#[deprecated(
+    note = "spawns one OS thread per call and calls back once per job; replaced by one worker with bulk submit, a threadsafe doorbell, a cap on jobs in flight and the process held open while jobs run (shared native-boundary async completion)"
+)]
 pub unsafe extern "C" fn pjr_ffi_parser_execute_async(
     parser: *const c_void,
     bytes: *const u8,
     length: usize,
     cancellation: *const c_void,
-    completion: Option<Completion>,
+    completion: Option<AzaJsonCompletion>,
 ) -> u8 {
     if parser.is_null() || cancellation.is_null() {
         return 0;
@@ -143,7 +156,7 @@ pub unsafe extern "C" fn pjr_ffi_parser_execute_async(
     };
     // SAFETY: both validated handles remain caller-owned for this call; cloning their shared state
     // makes the spawned operation independent from subsequent handle release.
-    let parser = Arc::clone(&unsafe { &*parser.cast::<Parser>() }.inner);
+    let parser = Arc::clone(&unsafe { &*parser.cast::<AzaJsonParser>() }.inner);
     let cancellation = unsafe { &*cancellation.cast::<CancellationHandle>() }
         .inner
         .clone();
@@ -166,6 +179,9 @@ pub unsafe extern "C" fn pjr_ffi_parser_execute_async(
 /// Creates one independently observable cancellation state.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+#[deprecated(
+    note = "raw-pointer handle: a stale or double-closed handle reads freed memory; replaced by a slot-plus-generation handle crossing as f64 (shared native-boundary handles)"
+)]
 pub extern "C" fn pjr_ffi_cancellation_create() -> *mut c_void {
     Box::into_raw(Box::new(CancellationHandle {
         inner: Cancellation::default(),
@@ -201,19 +217,22 @@ pub unsafe extern "C" fn pjr_ffi_cancellation_release(cancellation: *mut c_void)
 pub unsafe extern "C" fn pjr_ffi_parser_release(parser: *mut c_void) {
     if !parser.is_null() {
         // SAFETY: ownership of this handle is returned exactly once by the caller.
-        drop(unsafe { Box::from_raw(parser.cast::<Parser>()) });
+        drop(unsafe { Box::from_raw(parser.cast::<AzaJsonParser>()) });
     }
 }
 
 /// Creates one mutable stream owned by the returned opaque handle.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+#[deprecated(
+    note = "raw-pointer handle: a stale or double-closed handle reads freed memory; replaced by a slot-plus-generation handle crossing as f64 (shared native-boundary handles)"
+)]
 pub unsafe extern "C" fn pjr_ffi_stream_create(parser: *const c_void, mode: u8) -> *mut c_void {
     if parser.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: the configured parser remains caller-owned and readable for this call.
-    let parser = unsafe { &*parser.cast::<Parser>() };
+    let parser = unsafe { &*parser.cast::<AzaJsonParser>() };
     catch_unwind(AssertUnwindSafe(|| parser.inner.stream(mode)))
         .ok()
         .and_then(Result::ok)
@@ -271,12 +290,12 @@ pub unsafe extern "C" fn pjr_ffi_stream_end(stream: *const c_void) -> *mut c_voi
     unsafe { stream_response(stream, ConfiguredStream::end) }
 }
 
-/// Returns the stream's current snapshot without consuming input.
+/// Reads a view, detaches stopped recovery, or advances one requested pull without supplying EOF.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pjr_ffi_stream_snapshot(stream: *const c_void) -> *mut c_void {
+pub unsafe extern "C" fn pjr_ffi_stream_read(stream: *const c_void, mode: u8) -> *mut c_void {
     // SAFETY: the stream handle follows this module's opaque-handle contract.
-    unsafe { stream_response(stream, ConfiguredStream::snapshot) }
+    unsafe { stream_response(stream, |stream| stream.read(mode)) }
 }
 
 /// Returns the stream's current source account without consuming input.
@@ -300,6 +319,9 @@ pub unsafe extern "C" fn pjr_ffi_stream_release(stream: *mut c_void) {
 /// Returns response bytes borrowed until `pjr_ffi_response_release`.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
+#[deprecated(
+    note = "part of a three-call response protocol (length, pointer, release) followed by a JS copy; replaced by handing the buffer over once with toArrayBuffer and a deallocator, or writing into a JS-owned buffer"
+)]
 pub unsafe extern "C" fn pjr_ffi_response_pointer(response: *const c_void) -> *const u8 {
     if response.is_null() {
         return ptr::null();

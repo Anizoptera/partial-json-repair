@@ -4,29 +4,43 @@
 
 import {
   decodeEngineManyResponse,
+  decodeEngineOperationResponse,
   decodeEngineRepairResponse,
   decodeEngineResponse,
   decodeEngineSnapshotResponse,
+  decodeEngineStopResponse,
   decodeEngineSpanResponse,
   decodeEngineStreamResponse,
   DEFAULT_ENGINE_DECODE_CONTEXT,
 } from "./engine-wire";
 import type {
   EngineDecodeContext,
+  EngineOperationStep,
   EngineBoundaryFailure,
+  EngineUnsupportedOption,
   EngineParseOutcome,
   EngineRepairOutcome,
   EngineSpanOutcome,
   EngineSnapshotOutcome,
   EngineStreamItem,
+  EngineStopOutcome,
+  EngineStreamState,
 } from "./engine-wire";
 import { encodeEngineChunk, encodeEngineRequest } from "./engine-request";
 import { engineSnapshotView } from "./engine-snapshot";
-import { encodeEngineConfiguration, encodeEngineStreamOptions } from "./engine-configuration";
+import {
+  ENGINE_STREAM_READ,
+  encodeEngineConfiguration,
+  encodeEngineStreamOptions,
+} from "./engine-configuration";
 import type { EngineStreamOptions } from "./engine-configuration";
-import { resolveOptions } from "./options";
-import type { ParserOptions, ResolvedOptions } from "./options";
-import type { ConfigurationFailure, Input, Result } from "./types";
+import { resolveOptions } from "../../../src/options";
+import type { AzaJsonParserOptions as ParserOptions, ResolvedOptions } from "../../../src/options";
+import type {
+  AzaJsonConfigurationFailure as ConfigurationFailure,
+  AzaJsonInput as Input,
+  AzaJsonResult as Result,
+} from "../../../src/types";
 
 type Unary = (value: number) => number;
 type Binary = (left: number, right: number) => number;
@@ -44,7 +58,7 @@ type WasmExports = {
   readonly streamCreate: () => number;
   readonly streamFeed: Binary;
   readonly streamEnd: Binary;
-  readonly streamSnapshot: Binary;
+  readonly streamRead: Binary;
   readonly streamSummary: Binary;
   readonly streamRelease: Unary;
 };
@@ -56,11 +70,15 @@ export type WasmEngineLoadFailure = {
 };
 
 export type WasmEngineStream = {
-  feed(input: Input): readonly EngineStreamItem[];
-  feedSlice(input: Input, sourceOffset: number, finalSlice: boolean): readonly EngineStreamItem[];
-  end(): readonly EngineStreamItem[];
+  readonly closed: boolean;
+  feed(input: Input): EngineStreamItem[];
+  feedSlice(input: Input, sourceOffset: number, finalSlice: boolean): EngineStreamItem[];
+  end(): EngineStreamItem[];
+  pull?(): EngineStreamItem[];
+  advance?: () => EngineOperationStep;
+  stop(): EngineStopOutcome;
   close(): boolean;
-  snapshot?(): EngineSnapshotOutcome;
+  snapshot?(reading?: "undelivered"): EngineSnapshotOutcome;
   summary?(): EngineStreamItem;
 };
 
@@ -105,23 +123,29 @@ export class WasmEngine {
 
   configure(
     options?: ParserOptions,
-  ): Result<WasmEngine, ConfigurationFailure | EngineBoundaryFailure> {
+  ): Result<WasmEngine, ConfigurationFailure | EngineBoundaryFailure | EngineUnsupportedOption> {
     const resolved = resolveOptions(options);
-    if ("kind" in resolved) return { ok: false, failure: resolved };
     return this.configureResolved(resolved);
   }
 
-  configureResolved(options: ResolvedOptions): Result<WasmEngine, EngineBoundaryFailure> {
-    const handle = this.withRequest(encodeEngineConfiguration(options), (buffer) =>
-      this.exports.parserCreate(buffer),
-    );
+  configureResolved(
+    options: ResolvedOptions,
+  ): Result<WasmEngine, EngineBoundaryFailure | EngineUnsupportedOption> {
+    const encoded = encodeEngineConfiguration(options);
+    if ("unsupported" in encoded)
+      return {
+        ok: false,
+        failure: { kind: "engine-unsupported-option", option: encoded.unsupported },
+      };
+    const handle = this.withRequest(encoded, (buffer) => this.exports.parserCreate(buffer));
     return handle === 0
       ? { ok: false, failure: malformed().failure }
       : {
           ok: true,
           value: new WasmEngine(this.exports, handle, {
             nullPrototype: options.nullPrototype,
-            selected: options.select !== undefined,
+            locations: options.locations,
+            selected: options.selection?.select !== undefined,
           }),
         };
   }
@@ -169,11 +193,18 @@ export class WasmEngine {
 
   createStream(
     options?: EngineStreamOptions,
-  ): Result<WasmEngineStream, ConfigurationFailure | EngineBoundaryFailure> {
-    if (this.parser === undefined && options?.fragments === true)
+  ): Result<
+    WasmEngineStream,
+    ConfigurationFailure | EngineBoundaryFailure | EngineUnsupportedOption
+  > {
+    if (
+      this.parser === undefined &&
+      options?.fragments !== undefined &&
+      options.fragments !== false
+    )
       return {
         ok: false,
-        failure: { kind: "invalid-options", field: "fragments", reason: "requires-select" },
+        failure: { kind: "invalid-options", field: "select", reason: "selector" },
       };
     if (this.parser === undefined && options !== undefined) {
       const configured = this.configure();
@@ -195,12 +226,22 @@ export class WasmEngine {
     }
   }
 
-  streamFeed(handle: number, input: Input, finalSlice = true): readonly EngineStreamItem[] {
-    return this.streamCall(handle, encodeEngineChunk(input, finalSlice), this.exports.streamFeed);
+  streamFeed(
+    handle: number,
+    input: Input,
+    finalSlice = true,
+    state?: EngineStreamState,
+  ): EngineStreamItem[] {
+    return this.streamCall(
+      handle,
+      encodeEngineChunk(input, finalSlice),
+      this.exports.streamFeed,
+      state,
+    );
   }
 
-  streamEnd(handle: number): readonly EngineStreamItem[] {
-    return this.streamCall(handle, new Uint8Array(), this.exports.streamEnd);
+  streamEnd(handle: number, state?: EngineStreamState): EngineStreamItem[] {
+    return this.streamCall(handle, new Uint8Array(), this.exports.streamEnd, state);
   }
 
   streamRelease(handle: number): boolean {
@@ -211,12 +252,26 @@ export class WasmEngine {
     }
   }
 
-  streamSnapshot(handle: number): EngineSnapshotOutcome {
+  streamSnapshot(
+    handle: number,
+    reading:
+      | typeof ENGINE_STREAM_READ.view
+      | typeof ENGINE_STREAM_READ.preview = ENGINE_STREAM_READ.view,
+  ): EngineSnapshotOutcome {
     return this.call(
-      new Uint8Array(),
+      Uint8Array.of(reading),
       (bytes) => decodeEngineSnapshotResponse(bytes, this.decodeContext),
       malformed(),
-      (buffer) => this.exports.streamSnapshot(handle, buffer),
+      (buffer) => this.exports.streamRead(handle, buffer),
+    );
+  }
+
+  streamStop(handle: number): EngineStopOutcome {
+    return this.call<EngineStopOutcome>(
+      Uint8Array.of(ENGINE_STREAM_READ.stop),
+      (bytes) => decodeEngineStopResponse(bytes, this.decodeContext),
+      malformed(),
+      (buffer) => this.exports.streamRead(handle, buffer),
     );
   }
 
@@ -299,31 +354,74 @@ export class WasmEngine {
     stream: number,
     request: Uint8Array,
     operation: Binary,
-  ): readonly EngineStreamItem[] {
-    return this.call(
+    state?: EngineStreamState,
+  ): EngineStreamItem[] {
+    const failed = [malformed()];
+    const items = this.call<EngineStreamItem[]>(
       request,
-      (bytes) => decodeEngineStreamResponse(bytes, this.decodeContext),
-      [malformed()],
+      (bytes) => decodeEngineStreamResponse(bytes, this.decodeContext, state),
+      failed,
       (buffer) => operation(stream, buffer),
     );
+    if (items === failed && state !== undefined) state.closed = true;
+    return items;
   }
 
   private wrapStream(handle: number, options?: EngineStreamOptions): WasmEngineStream {
     let open = true;
+    const state = { closed: false };
     const stream: WasmEngineStream = {
-      feed: (input) => (open ? this.streamFeed(handle, input) : [malformed()]),
+      get closed() {
+        return !open || state.closed;
+      },
+      feed: (input) => (open ? this.streamFeed(handle, input, true, state) : [malformed()]),
       feedSlice: (input, _sourceOffset, finalSlice) =>
-        open ? this.streamFeed(handle, input, finalSlice) : [malformed()],
-      end: () => (open ? this.streamEnd(handle) : [malformed()]),
+        open ? this.streamFeed(handle, input, finalSlice, state) : [malformed()],
+      end: () => (open ? this.streamEnd(handle, state) : [malformed()]),
+      stop: () => {
+        state.closed = true;
+        return open ? this.streamStop(handle) : malformed();
+      },
       close: () => {
         if (!open) return false;
         open = false;
         return this.streamRelease(handle);
       },
     };
+    if (options?.pull === true)
+      stream.pull = () =>
+        open
+          ? this.streamCall(
+              handle,
+              Uint8Array.of(ENGINE_STREAM_READ.pull),
+              this.exports.streamRead,
+              state,
+            )
+          : [malformed()];
+    if (options?.cooperative !== undefined) {
+      const operation = options.cooperative;
+      stream.advance = () => {
+        if (!open || state.closed) return { kind: "complete" };
+        const step = this.call(
+          Uint8Array.of(ENGINE_STREAM_READ.advance),
+          (bytes) => decodeEngineOperationResponse(bytes, operation, this.decodeContext, state),
+          { kind: "item", outcome: malformed(), complete: true } satisfies EngineOperationStep,
+          (buffer) => this.exports.streamRead(handle, buffer),
+        );
+        if (step.kind === "complete" || (step.kind === "item" && step.complete))
+          state.closed = true;
+        return step;
+      };
+    }
     if (options?.view !== undefined) {
-      const snapshotView = engineSnapshotView(options.view);
-      stream.snapshot = () => snapshotView(this.streamSnapshot(handle));
+      const snapshotView = engineSnapshotView(options.view, this.decodeContext.selected);
+      stream.snapshot = (reading) =>
+        snapshotView(
+          this.streamSnapshot(
+            handle,
+            reading === "undelivered" ? ENGINE_STREAM_READ.preview : ENGINE_STREAM_READ.view,
+          ),
+        );
     }
     if (options?.summary === true) stream.summary = () => this.streamSummary(handle);
     return stream;
@@ -355,7 +453,7 @@ const readExports = (values: WebAssembly.Instance["exports"]): WasmExports | und
     "pjr_stream_create",
     "pjr_stream_feed",
     "pjr_stream_end",
-    "pjr_stream_snapshot",
+    "pjr_stream_read",
     "pjr_stream_summary",
     "pjr_stream_release",
   ] as const;
@@ -375,7 +473,7 @@ const readExports = (values: WebAssembly.Instance["exports"]): WasmExports | und
     streamCreate: functions[9] as () => number,
     streamFeed: functions[10] as Binary,
     streamEnd: functions[11] as Binary,
-    streamSnapshot: functions[12] as Binary,
+    streamRead: functions[12] as Binary,
     streamSummary: functions[13] as Binary,
     streamRelease: functions[14] as Unary,
   };

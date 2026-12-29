@@ -1,0 +1,326 @@
+#!/usr/bin/env bun
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Tests and times the crate on processors this machine does not have.
+ *
+ * `push`            sends the files of the checked commit to `origin` and collects what the free
+ *                   runners print
+ * `collect`         waits for the last run and prints it, pushing nothing
+ * `remote <host>`   times the same calls on a Windows x86 machine reached by SSH, installing nothing
+ * `answers`, `time` what a runner itself executes
+ *
+ * Pushing lives here so that every push meets the same conditions: `HLD.md` Permissions allows one
+ * to run CI once the local gates passed for that commit, and nothing else. This never forces, never
+ * pushes a tag and writes to no branch but its own.
+ */
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync } from "node:fs";
+import { cpus } from "node:os";
+import { join } from "node:path";
+
+import { benchFiles } from "../../rust/bench/bench-files";
+import { checkedCommit } from "../owed";
+import { findLeaks, leakReport, privateTokens } from "../private-tokens";
+import { scratchDir } from "../scratch";
+
+const ROOT = join(import.meta.dir, "..", "..");
+/** The branch that holds only snapshots, and the workflow a push to it starts. */
+const BRANCH = "cpus";
+const WORKFLOW = "cpus.yml";
+/** Each build of the same crate, and what a processor must offer to run it. `again` is `default`
+ * under a second name: what separates those two is noise. */
+const BUILDS = {
+  default: { flags: "", features: [], needs: [] },
+  again: { flags: "", features: [], needs: [] },
+  avx2: { flags: "-Ctarget-cpu=x86-64-v3", features: [], needs: ["avx2", "bmi2"] },
+  avx512: {
+    flags: "-Ctarget-cpu=x86-64-v4",
+    features: ["--features", "partial-json-repair/avx512"],
+    needs: ["avx512f", "avx512bw", "avx512vl"],
+  },
+} as const;
+type Build = keyof typeof BUILDS;
+/** Whole calls, `<call>:<published file>@<bytes a feed>`: text, numbers, escapes, short values,
+ * indentation, and a live view fed in tokens and in packets. */
+const CALLS = [
+  "ours:twitter",
+  "ours:citm_catalog",
+  "ours:canada",
+  "ours:poet",
+  "ours:github_events",
+  "ours:twitterescaped",
+  "ours:jiter-string_array",
+  "ours:jiter-short_numbers",
+  "ours-repair:twitter",
+  "ours-stream:twitter@4096",
+  "ours-view:github_events@4096",
+  "ours-view:github_events@16",
+];
+const ROUNDS = 7;
+const MS = 60;
+
+const run = (cmd: string[], options: { env?: Record<string, string>; quiet?: boolean } = {}) => {
+  const [program = "", ...args] = cmd;
+  const done = spawnSync(program, args, {
+    cwd: ROOT,
+    encoding: "utf8",
+    env: { ...process.env, ...options.env },
+    maxBuffer: 1 << 28,
+    stdio: options.quiet === true ? "pipe" : ["ignore", "pipe", "inherit"],
+  });
+  if (done.error !== undefined) throw done.error;
+  if (done.status !== 0)
+    throw new Error(`${cmd.join(" ")} exited ${done.status}\n${done.stderr ?? ""}`);
+  return done.stdout.trim();
+};
+const cargo = (args: string[], flags: string) => {
+  const done = spawnSync(process.execPath, ["scripts/rust/cargo.ts", ...args], {
+    cwd: ROOT,
+    env: { ...process.env, RUSTFLAGS: flags },
+    stdio: "inherit",
+  });
+  if (done.status !== 0) throw new Error(`cargo ${args.join(" ")} exited ${done.status}`);
+};
+
+/** What this processor offers, as the compiler names it. */
+const offered = () =>
+  new Set(
+    Array.from(
+      run(["rustc", "--print", "cfg", "-Ctarget-cpu=native"]).matchAll(/target_feature="(.+)"/gu),
+      ([, name]) => name,
+    ),
+  );
+const runnable = (features: ReadonlySet<string | undefined>) =>
+  (Object.keys(BUILDS) as Build[]).filter((build) =>
+    BUILDS[build].needs.every((feature) => features.has(feature)),
+  );
+
+/** Every process of a comparison, each round in the reverse order of the last, so that a machine
+ * that slows down or speeds up meets each build alike. */
+const plan = (builds: readonly Build[]) =>
+  Array.from({ length: ROUNDS }, (_, round) =>
+    CALLS.flatMap((call) =>
+      (round % 2 === 0 ? builds : builds.toReversed()).map((build) => ({ build, call })),
+    ),
+  ).flat();
+/** The program's arguments for a call. */
+const argumentsOf = (call: string) => {
+  const [spec = "", feed] = call.split("@");
+  return feed === undefined ? [`profile:${spec}`] : [`profile:${spec}`, feed];
+};
+const lean = (build: Build, target: string[]) => {
+  const dir = `rust/target/cpus/${build}`;
+  const { flags, features } = BUILDS[build];
+  const command = `build --locked --release --manifest-path rust/bench/lean/Cargo.toml --target-dir ${dir}`;
+  cargo([...command.split(" "), ...target, ...features], flags);
+  return join(ROOT, dir, target[1] ?? "", "release", "rust-lean");
+};
+
+/** What the program prints for a call. */
+interface Measured {
+  readonly nanos: number;
+  readonly calls: number;
+  readonly bytes: number;
+  readonly answer: number;
+}
+const middle = (values: readonly number[]) =>
+  values.toSorted((a, b) => a - b)[values.length >> 1] ?? Number.NaN;
+/** Each build's time against `default`, paired within a round. */
+const compare = (
+  builds: readonly Build[],
+  taken: { build: Build; call: string; line: string }[],
+) => {
+  const times = new Map<string, number[]>();
+  const answers = new Map<string, Set<number>>();
+  for (const { build, call, line } of taken) {
+    const { nanos, calls, bytes, answer } = JSON.parse(line) as Measured;
+    // A call that answers nothing counts 0.
+    const time = answer === 0 ? Number.NaN : nanos / calls / bytes;
+    if (!(time > 0)) throw new Error(`no measurement: ${call} ${line}`);
+    const key = `${build} ${call}`;
+    times.set(key, [...(times.get(key) ?? []), time]);
+    answers.set(call, (answers.get(call) ?? new Set()).add(answer));
+  }
+  for (const [call, given] of answers)
+    if (given.size !== 1) throw new Error(`the builds answer ${call} differently`);
+  console.log(`${"call".padEnd(30)} ns/byte  ${builds.slice(1).join("  ")}  (time / default)`);
+  for (const call of CALLS) {
+    const base = times.get(`default ${call}`) ?? [];
+    const ratios = builds.slice(1).map((build) => {
+      const own = times.get(`${build} ${call}`) ?? [];
+      const each = own.map((time, round) => time / (base[round] ?? Number.NaN));
+      return `${middle(each).toFixed(3)} [${Math.min(...each).toFixed(2)}-${Math.max(...each).toFixed(2)}]`;
+    });
+    console.log(`${call.padEnd(30)} ${middle(base).toFixed(3)}  ${ratios.join("  ")}`);
+  }
+};
+
+/** The tests of the crate and its kernels in every build this processor runs. */
+const answers = () => {
+  console.log(`processor: ${cpus()[0]?.model}`);
+  for (const build of runnable(offered())) {
+    if (build === "again") continue;
+    console.log(`answers of the ${build} build`);
+    const command = `test --manifest-path rust/Cargo.toml --target-dir rust/target/cpus/tests-${build}`;
+    cargo(
+      `${command} -p partial-json-repair-kernels -p partial-json-repair --all-features`.split(" "),
+      `${BUILDS[build].flags} --cfg pjr_unverified_tiers`.trim(),
+    );
+  }
+};
+/** Whole calls in each build. */
+const time = async () => {
+  const builds = runnable(offered());
+  console.log(`processor: ${cpus()[0]?.model}; builds: ${builds.join(", ")}`);
+  const cases = await benchFiles();
+  const programs = new Map(builds.map((build) => [build, lean(build, [])]));
+  const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: String(MS) };
+  compare(
+    builds,
+    plan(builds).map(({ build, call }) => ({
+      build,
+      call,
+      line: run([programs.get(build) ?? "", ...argumentsOf(call)], { env, quiet: true }),
+    })),
+  );
+};
+
+/** The programs run from a folder of their own on the other machine, which is removed with them. */
+const remote = async (host: string) => {
+  const target = "x86_64-pc-windows-gnu";
+  run(["rustup", "target", "add", target]);
+  const cases = await benchFiles();
+  // This machine's processor cannot say what that one offers; one that lacks AVX2 fails at once.
+  const builds: Build[] = ["default", "again", "avx2"];
+  const dir = `pjr-cpus-${process.pid}`;
+  using scratch = scratchDir("pjr-cpus-");
+  mkdirSync(join(scratch.path, dir));
+  for (const build of builds)
+    copyFileSync(
+      `${lean(build, ["--target", target])}.exe`,
+      join(scratch.path, dir, `${build}.exe`),
+    );
+  for (const name of new Set(CALLS.map((call) => call.replaceAll(/^[^:]+:|@.*$/gu, ""))))
+    copyFileSync(join(cases, `${name}.json`), join(scratch.path, dir, `${name}.json`));
+  const steps = plan(builds);
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `Set-Location "$HOME/${dir}"`,
+    `$env:PJR_BENCH_CASES = '.'; $env:PJR_PROFILE_MS = '${MS}'`,
+    ...steps.map(({ build, call }) => `& ./${build}.exe ${argumentsOf(call).join(" ")}`),
+    "",
+  ].join("\n");
+  await Bun.write(join(scratch.path, dir, "run.ps1"), script);
+  try {
+    run(["scp", "-q", "-r", join(scratch.path, dir), `${host}:${dir}`]);
+    const lines = run([
+      "ssh",
+      host,
+      `powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME/${dir}/run.ps1"`,
+    ])
+      .split(/\r?\n/u)
+      .filter((line) => line.startsWith("{"));
+    if (lines.length !== steps.length)
+      throw new Error(`${lines.length} of ${steps.length} calls answered`);
+    compare(
+      builds,
+      steps.map(({ build, call }, at) => ({ build, call, line: lines[at] ?? "" })),
+    );
+  } finally {
+    run(["ssh", host, `Remove-Item -Recurse -Force "$HOME/${dir}" -ErrorAction SilentlyContinue`]);
+  }
+};
+
+const git = (...args: string[]) => run(["git", ...args]);
+/** The snapshot the runners were last given. */
+const published = () => {
+  const listed = git("ls-remote", "origin", `refs/heads/${BRANCH}`);
+  return listed === "" ? undefined : listed.split("\t")[0];
+};
+/** The runners test files, so one commit of the checked files is all that is published: the commits
+ * behind them stay here, with every name an old one may hold. It follows the last snapshot, so no push
+ * replaces anything. */
+const push = async () => {
+  if (git("status", "--porcelain", "--untracked-files=no") !== "")
+    throw new Error("commit the working tree first: the runners test the commit");
+  const head = git("rev-parse", "HEAD");
+  if (checkedCommit() !== head)
+    throw new Error(
+      `run \`bun run check\` on ${head.slice(0, 8)} first: only a green commit is sent`,
+    );
+  git("fetch", "--quiet", "origin", "main");
+  const last = published();
+  if (last !== undefined) git("fetch", "--quiet", "origin", last);
+  const parent = last ?? git("rev-parse", "origin/main");
+  if (git("rev-parse", `${parent}^{tree}`) !== git("rev-parse", `${head}^{tree}`)) {
+    const tokens = privateTokens();
+    if (tokens.length === 0) throw new Error("no private names to look for: .private is missing");
+    const added = git("diff", "-U0", "--no-color", parent, head).split("\n");
+    const leaks = findLeaks(
+      added.filter((line) => !line.startsWith("-")).map((line) => ["files", line]),
+      tokens,
+    );
+    if (leaks.length > 0) throw new Error(leakReport("push", leaks).join("\n"));
+    const message = "test: the files of one checked commit, for the runners";
+    const snapshot = git("commit-tree", "-S", "-p", parent, "-m", message, `${head}^{tree}`);
+    git("push", "--no-follow-tags", "origin", `${snapshot}:refs/heads/${BRANCH}`);
+  }
+  await collect();
+};
+
+interface Run {
+  readonly databaseId: number;
+  readonly url: string;
+}
+/** Waits for the run of the last snapshot and keeps what it printed. */
+const collect = async () => {
+  const snapshot = published();
+  if (snapshot === undefined) throw new Error("nothing was pushed yet");
+  const find = () =>
+    (
+      JSON.parse(
+        run(
+          `gh run list --workflow ${WORKFLOW} --commit ${snapshot} --json databaseId,url --limit 1`.split(
+            " ",
+          ),
+        ),
+      ) as Run[]
+    )[0];
+  let started = find();
+  // GitHub lists a run some seconds after the push that starts it.
+  for (let wait = 2; started === undefined; wait *= 2) {
+    if (wait > 256) throw new Error("GitHub never listed a run for the push");
+    // oxlint-disable-next-line no-await-in-loop -- each look waits for the one before it
+    await Bun.sleep(wait * 1000);
+    started = find();
+  }
+  const id = String(started.databaseId);
+  console.log(started.url);
+  const watched = spawnSync("gh", ["run", "watch", id, "--exit-status", "--interval", "30"], {
+    cwd: ROOT,
+    stdio: "ignore",
+  });
+  const log = run(["gh", "run", "view", id, "--log"], { quiet: true });
+  const file = join(ROOT, "evidence", "cpus", `${snapshot.slice(0, 8)}.log`);
+  await Bun.write(file, log);
+  console.log(`whole log: ${file}`);
+  for (const line of log.split("\n")) {
+    const [job = "", , text = ""] = line.split("\t");
+    const shown = text.replace(/^\S+Z /u, "");
+    if (/^(?:processor|answers of|call |ours|test result|error|panicked)/u.test(shown))
+      console.log(`${job}: ${shown}`);
+  }
+  if (watched.status !== 0) throw new Error(`a job failed: ${started.url}`);
+};
+
+const [verb, host] = process.argv.slice(2);
+if (verb === "push") await push();
+else if (verb === "collect") await collect();
+else if (verb === "answers") answers();
+else if (verb === "time") await time();
+else if (verb === "remote" && host !== undefined) await remote(host);
+else {
+  console.error("usage: bun scripts/rust/cpus.ts push | collect | remote <host> | answers | time");
+  process.exit(2);
+}

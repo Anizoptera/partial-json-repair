@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { Runner } from "./baseline.ts";
+import type { Runner } from "../../../../bench/prior-art/baseline.ts";
 import { ENGINE_ROUTES, engineHostOf } from "./engine-routes";
 import type { EngineRoute } from "./engine-routes";
 
@@ -49,7 +49,7 @@ const buildRunner = async (): Promise<string> => {
   const target = resolve("rust/target/release");
   const runner = resolve(target, "engine-runner.js");
   const built = await Bun.build({
-    entrypoints: ["bench/prior-art/engine-runner.ts"],
+    entrypoints: ["rust/js-adapters/bench/prior-art/engine-runner.ts"],
     target: "node",
     format: "esm",
     outdir: target,

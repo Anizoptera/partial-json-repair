@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { asyncRoutes } from "./async-routes";
+import { routeCensus, routeFields, workloadFields } from "./async-schedule";
 import type { AsyncRoute } from "./async-routes";
-import { asyncWorkloads, expectedAsyncOutcome } from "./async-cases";
+import { asyncWorkload, expectedAsyncOutcome, workloadId } from "./async-cases";
 import { sampleRoute } from "./async-sample";
 import { canonical } from "../scripts/corpus/canonical";
 import type { PlatformRequest } from "./async-platform-protocol";
@@ -34,7 +35,7 @@ const clockControl = async (base: AsyncRoute, rounds: number) => {
     {
       capture(value) {
         if (typeof value !== "number" || !Number.isInteger(value))
-          throw new Error("clock control lost its work result");
+          throw new TypeError("clock control lost its work result");
         hash = value;
         captured++;
       },
@@ -72,20 +73,15 @@ export const run = async (request: PlatformRequest): Promise<string> => {
       );
     clocks = { idle, blocked };
   }
-  const workload = asyncWorkloads(request.size, (id) => id === request.workload)[0];
-  if (workload === undefined) throw new Error("unknown platform workload: " + request.workload);
+  const workload = asyncWorkload(workloadId(request.workload), request.size);
   const buildIdentity = async () => {
-    const options = canonical(workload.options ?? {});
+    const fields = workloadFields(workload);
     return {
       runtime: request.runtime,
       target: request.host === "workerd" ? "edge" : "browser",
-      input: typeof workload.input === "string" ? "text" : "bytes",
+      ...fields,
       inputDigest: await sha256(workload.input),
-      operation: workload.operation,
-      options,
-      optionsDigest: await sha256(options),
-      size: workload.input.length,
-      workload: workload.id,
+      optionsDigest: await sha256(fields.options),
       cancelAfterFirst: request.cancelAfterFirst,
     } as const;
   };
@@ -167,14 +163,7 @@ export const run = async (request: PlatformRequest): Promise<string> => {
   const observed = await identity();
   const row = {
     ...observed,
-    boundary: route.boundary,
-    cancellationPhase: request.cancelAfterFirst ? "after-first-delivery" : "none",
-    cell: [request.runtime, observed.target, route.id, workload.id].join("/"),
-    concurrency: request.concurrency,
-    execution: route.execution?.kind ?? "auto",
-    implementation: route.implementation,
-    placement: route.placement,
-    route: route.id,
+    ...routeFields(observed, route, request.concurrency, request.cancelAfterFirst),
     ...verdict,
   };
   return JSON.stringify({
@@ -184,14 +173,7 @@ export const run = async (request: PlatformRequest): Promise<string> => {
       workerSupported,
       clocks,
     },
-    census: {
-      attempted: 1,
-      expected: 1,
-      selected: 1,
-      passed: row.status === "passed" ? 1 : 0,
-      failed: row.status === "failed" ? 1 : 0,
-      unavailable: row.status === "unavailable" ? 1 : 0,
-    },
+    census: routeCensus([row], 1, 1),
     routes: [row],
     checkpointBudgets: {},
     totalSizes: {},

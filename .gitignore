@@ -11,6 +11,23 @@ release-artifacts/
 bench/prior-art/.*-candidate.json
 *.tsbuildinfo
 rust/target/
+# Local measurements and the private explorer page (real input): kept out of every build-cache purge.
+evidence/
 rust/**/target/
 # A status-line plugin writes session state into whatever directory a session works in; it is never source.
 .omc/
+# Maintainer-private notes; never commit.
+.private/
+
+# >>> Never project content (a shared tool only adds lines here; editing them is fine)
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+**/.claude/settings.local.json
+.env
+.env.*
+!.env.example
+!.env.*.example
+target/
+# <<< Never project content

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** Share whole-input behavior without making a free call retain every configured-parser method. */
-import type { ParserOptions, ResolvedOptions } from "./options";
-import type { ParseOutcome, RepairOutcome, SpanOutcome } from "./parser";
-import type { Input } from "./types";
+import type { AzaJsonParserOptions, ResolvedOptions } from "./options";
+import type { AzaJsonParseOutcome, AzaJsonRepairOutcome, AzaJsonSpanOutcome } from "./parser";
+import type { AzaJsonInput } from "./types";
 import { MODE_NATIVE } from "./native-slice";
 // Keep repair mode out of the shared builder exports so esbuild can leave it in the lazy worker chunk.
 import { MODE_EDITS } from "./edit-log";
@@ -21,10 +21,10 @@ import {
 import { wholeInputSource, wholeInputScanSource } from "./whole-source";
 
 // Options have already been captured and validated by the caller; each verb owns only its input state.
-export const parseResolved = <O extends ParserOptions>(
+export const parseResolved = <O extends AzaJsonParserOptions>(
   opts: ResolvedOptions,
-  input: Input,
-): ParseOutcome<O> => {
+  input: AzaJsonInput,
+): AzaJsonParseOutcome<O> => {
   const source = builtinAllowed(opts)
     ? wholeInputSource(input)
     : wholeInputScanSource(input, WHOLE_INPUT_SLICE);
@@ -47,10 +47,10 @@ export const parseResolved = <O extends ParserOptions>(
 /** Locate the same candidate as parse without paying for text repair. */
 // Keep recovery materialized: refusal and limits must return the available prefix. A span-only
 // scan would need a second recovery pass on failure unless the scanner retained that value itself.
-export const spanResolved = <O extends ParserOptions>(
+export const spanResolved = <O extends AzaJsonParserOptions>(
   opts: ResolvedOptions,
-  input: Input,
-): SpanOutcome<O> => {
+  input: AzaJsonInput,
+): AzaJsonSpanOutcome<O> => {
   const source = wholeInputScanSource(input, WHOLE_INPUT_SLICE);
   if ("kind" in source) return shaped(bareFailure(source, opts.diagnostics));
   const reader = createWholeInputReader(source, opts, MODE_NATIVE);
@@ -64,10 +64,10 @@ export const spanResolved = <O extends ParserOptions>(
 };
 
 /** Preserve source spelling through the existing fast route or scanner edit projection. */
-export const repairResolved = <O extends ParserOptions>(
+export const repairResolved = <O extends AzaJsonParserOptions>(
   opts: ResolvedOptions,
-  input: Input,
-): RepairOutcome<O> => {
+  input: AzaJsonInput,
+): AzaJsonRepairOutcome<O> => {
   const source = wholeInputSource(input);
   if ("kind" in source) return shaped(bareFailure(source, opts.diagnostics));
   const built = builtinRepair(source, opts);

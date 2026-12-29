@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Position } from "./types";
+import type { AzaJsonPosition } from "./types";
 import type { PositionAt } from "./positions";
 import { widthOf } from "./utf8";
 
@@ -23,6 +23,13 @@ export class DerivedBytePositions {
 
   /** Decoded text between two absolute offsets; set by the owner once the text exists. */
   read: ((from: number, until: number) => string) | undefined;
+
+  /**
+   * Bytes per decoded unit, as the decoder predicts them: UTF-8's `widthOf` unless a byte-order mark
+   * switched the source to UTF-16 or UTF-32 (`Utf8Decoder.unitWidth`), where UTF-8 widths are wrong
+   * for every unit. Set by the owner from its decoder.
+   */
+  width: (unit: number) => number = widthOf;
 
   anchor(start: number, byte: number, width: number): void {
     this.starts.push(start);
@@ -63,11 +70,11 @@ export class DerivedBytePositions {
       byte = this.checkpoints[k] as number;
     }
     const text = this.read?.(from, absolute) ?? "";
-    for (let i = 0; i < text.length; i++) byte += widthOf(text.charCodeAt(i));
+    for (let i = 0; i < text.length; i++) byte += this.width(text.charCodeAt(i));
     return byte;
   }
 
-  at(absolute: number): Position {
+  at(absolute: number): AzaJsonPosition {
     // Before any anchor (an empty source) there is only the origin, as in `PositionMap`.
     if (this.starts.length === 0) return { offset: absolute, unit: "utf16" };
     // Fill checkpoints up to this unit in order; each reads one block from the one before it.

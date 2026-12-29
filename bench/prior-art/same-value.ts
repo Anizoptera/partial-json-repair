@@ -59,3 +59,40 @@ export function* differences(
 
 /** Strict structural equality; see {@link firstDifference}, which defines it. */
 export const sameValue = (a: unknown, b: unknown): boolean => firstDifference(a, b) === undefined;
+
+/**
+ * `text` cut to `limit` UTF-16 units for a hover line. A plain slice: the bench documents are
+ * ASCII, and a split emoji in a debugging hover would cost nobody anything a grapheme walk is worth.
+ */
+const capped = (text: string, limit: number): string =>
+  text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+
+const preview = (value: unknown): string => {
+  if (value === ABSENT) return "nothing";
+  // `String` keeps NaN, infinities and undefined, which a serialiser would turn into null.
+  const text =
+    typeof value === "string" || (typeof value === "object" && value !== null)
+      ? (JSON.stringify(value) ?? "a value with no JSON spelling")
+      : String(value);
+  // Every value capped alike (as the Python and Rust runners do): a long string flooded the hover.
+  return capped(text, 40);
+};
+
+/**
+ * What a reader's different answer looked like, for the cell's hover: the first differing path,
+ * the source's value there and the reader's (`$[0].id: source 0, got "0"`). A bare "answer
+ * differs" left the matrix reader asking how; this sentence answers without a rerun.
+ */
+export const seenDifference = (want: unknown, got: unknown): string => {
+  const d = firstDifference(want, got);
+  if (!d) return "no difference";
+  const path = d.path.map((p) => (typeof p === "number" ? `[${p}]` : `.${p}`)).join("");
+  return `$${path}: source ${preview(d.a)}, got ${preview(d.b)}`;
+};
+
+/** The first line of what a failed call threw, for the cell's hover. */
+export const seenError = (error: unknown): string => {
+  const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  const line = text.split("\n", 1)[0] ?? text;
+  return capped(line, 120);
+};

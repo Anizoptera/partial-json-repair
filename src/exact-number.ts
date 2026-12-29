@@ -7,7 +7,11 @@
  * double accepts rounding explicitly, and one who wants the integer says how many digits it may
  * expand to, because `1e400` is a legal token and a 401-digit BigInt is a cost they choose.
  */
-import type { BigIntConversionFailure, NumberConversionFailure, Result } from "./types";
+import type {
+  AzaJsonBigIntConversionFailure,
+  AzaJsonNumberConversionFailure,
+  AzaJsonResult,
+} from "./types";
 import type { Exact } from "./options";
 import { checkHelperOptions, configurationError } from "./configuration-error";
 import { decompose } from "./number-fidelity";
@@ -66,17 +70,21 @@ const isExactDouble = (n: number, digits: string, scale: number): boolean => {
  * Only this package constructs one, which is why the class itself is not exported: identity is
  * `isExactNumber`, never a field shape, so a parsed `{ "text": "1" }` stays an ordinary object.
  */
-export class ExactNumber {
+export class AzaJsonExactNumber {
   /** The validated JSON number token, signed zero and spelling intact. */
   readonly text: string;
   // Present only in the type, so structurally identical objects do not pass as this class.
+  // A `declare` field emits no runtime member, so the rule's "never used" has nothing to use.
+  // eslint-disable-next-line no-unused-private-class-members
   declare private readonly brand: undefined;
 
   constructor(text: string) {
     if (!branded) {
       branded = true;
-      Object.defineProperty(ExactNumber.prototype, BRAND, { value: true });
-      Object.defineProperty(ExactNumber.prototype, Symbol.toPrimitive, { value: toPrimitive });
+      Object.defineProperty(AzaJsonExactNumber.prototype, BRAND, { value: true });
+      Object.defineProperty(AzaJsonExactNumber.prototype, Symbol.toPrimitive, {
+        value: toPrimitive,
+      });
     }
     this.text = text;
     Object.freeze(this);
@@ -89,12 +97,14 @@ export class ExactNumber {
    */
   toNumber<Options extends { allowRounding?: boolean } | undefined>(
     options: Exact<Options, { allowRounding?: boolean }>,
-  ): Result<number, NumberConversionFailure>;
+  ): AzaJsonResult<number, AzaJsonNumberConversionFailure>;
   // eslint-disable-next-line typescript/no-unnecessary-type-parameters -- Explicit generic forwarding needs this non-inferred overload; optional inference hides union typos.
   toNumber<Options extends { allowRounding?: boolean } = never>(
     options?: Exact<NoInfer<Options>, { allowRounding?: boolean }>,
-  ): Result<number, NumberConversionFailure>;
-  toNumber(options?: { allowRounding?: boolean }): Result<number, NumberConversionFailure> {
+  ): AzaJsonResult<number, AzaJsonNumberConversionFailure>;
+  toNumber(options?: {
+    allowRounding?: boolean;
+  }): AzaJsonResult<number, AzaJsonNumberConversionFailure> {
     // Checked only when given: an omitted argument costs this per-number call nothing.
     let allowRounding: unknown;
     if (options !== undefined) {
@@ -123,7 +133,7 @@ export class ExactNumber {
    */
   toBigInt<Options extends { maxDigits: number }>(
     options: Exact<Options, { maxDigits: number }>,
-  ): Result<bigint, BigIntConversionFailure> {
+  ): AzaJsonResult<bigint, AzaJsonBigIntConversionFailure> {
     const { maxDigits } = checkHelperOptions(options, ["maxDigits"]);
     if (typeof maxDigits !== "number" || !Number.isSafeInteger(maxDigits) || maxDigits < 1)
       throw configurationError({
@@ -173,7 +183,7 @@ export class ExactNumber {
  * Installed with the brand on first construction, not as a computed class member: that key would be
  * evaluated at import and keep this module in apps that never meet an exact number (HLD D5).
  */
-function toPrimitive(this: ExactNumber, hint: string): string {
+function toPrimitive(this: AzaJsonExactNumber, hint: string): string {
   if (hint !== "number") return this.text;
   throw new TypeError(
     `ExactNumber ${this.text} has no exact JavaScript number; use toNumber() or toBigInt({ maxDigits }), which report rounding and overflow`,
@@ -181,7 +191,7 @@ function toPrimitive(this: ExactNumber, hint: string): string {
 }
 
 /** Narrows to an exact number by the library's brand, never by field shape. */
-export const isExactNumber = (value: unknown): value is ExactNumber => {
+export const isExactNumber = (value: unknown): value is AzaJsonExactNumber => {
   if (typeof value !== "object" || value === null) return false;
   // Library instances carry the registry brand on their immediate prototype; cross-copy identity
   // needs no property read, which could execute an impostor's getter.

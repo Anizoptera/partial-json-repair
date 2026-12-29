@@ -7,8 +7,9 @@ generation are separate products.
 
 Read the root `AGENTS.md`, then the nearest directory `AGENTS.md`. Read `HLD.md` and `docs/API.md`
 before changing public behavior. HLD meaning changes require maintainer approval for the exact edit.
+Improve unreleased interfaces whenever that better serves callers; update call sites, docs and tests together. Preserve required capabilities and correctness, not unpublished API shapes; compatibility applies only to contracts in prior published releases.
 
-Use Bun for JavaScript and TypeScript tooling:
+Run Bun directly from the repository root so your version manager can select the project pin. Check `bun --version` against `.tool-versions` before installing or testing.
 
 ```bash
 bun install --frozen-lockfile
@@ -25,6 +26,8 @@ CI runs the same command as two parallel jobs, `bun run check --commit` and
 through `bun run check`.
 
 ## Behavior and tests
+
+For comparison changes, [trace the decision](bench/MEASUREMENT.md#who-decides-each-fact) from the published result to the caller’s request. Change one requirement and check which tests, measurements and reports follow it.
 
 Treat a corpus mismatch as changed behavior, then decide whether code or the recorded contract is
 wrong. Regenerate approved changes with `bun run corpus:record`; never edit generated observations.
@@ -73,9 +76,10 @@ maintainer permission.
    package user can notice needs a line in the version's notes. The first release has no published
    predecessor to compare against; later releases must be checked against theirs, including
    intentional breaking 0.x changes.
-3. Prove the HLD runtime matrix, which CI does not run: update the runtime pins in
-   `bench/prior-art/runtime-releases.json` to the current releases of the lines the HLD names, and
-   commit them; then
+3. Prove the HLD runtime matrix, which CI does not run: bring `.tool-versions` to each family's
+   latest release (it is the only owner of "latest") and `bench/prior-art/runtime-releases.json` to
+   the current releases of the older lines the HLD names, install both with asdf, and commit them;
+   then
    `bun run bench:baseline` must validate every registered route, with none unavailable; review
    moved cells and their uncertainty before accepting the candidate. Use `bench:baseline:routes`
    only to isolate route failures, since it repeats the normal comparison's route validation.

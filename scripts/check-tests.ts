@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** Run the shared suite in both supported test runners and reject a silent discovery mismatch. */
-import { mkdtemp, rm } from "node:fs/promises";
-import { availableParallelism, tmpdir } from "node:os";
+import { availableParallelism } from "node:os";
 import path from "node:path";
 
 import { LANE_DEADLINE_MS, runScript } from "./run-script";
+import { scratchDir } from "./scratch";
 
 interface JunitDocument {
   readonly testsuites?: { readonly "@tests"?: unknown };
@@ -78,10 +78,11 @@ const casesHolding = (report: Report, elements: readonly string[]): string[] => 
   return names;
 };
 
-const directory = await mkdtemp(path.join(tmpdir(), "partial-json-repair-tests-"));
+using scratch = scratchDir("pjr-tests-");
+const directory = scratch.path;
 const signal = AbortSignal.timeout(LANE_DEADLINE_MS);
 
-try {
+{
   const vitestReport = path.join(directory, "vitest.xml");
   const bunReport = path.join(directory, "bun.xml");
   // The runners share the machine: each alone starts a worker per core, so together they put twice
@@ -144,6 +145,4 @@ try {
   console.log(
     `tests: ${vitestCount} under Vitest and under Bun; Vitest ${vitest.ms} ms; Bun ${bun.ms} ms`,
   );
-} finally {
-  await rm(directory, { recursive: true, force: true });
 }

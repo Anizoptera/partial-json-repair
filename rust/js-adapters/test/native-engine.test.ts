@@ -10,9 +10,20 @@ const length = (value: number): number[] => {
   return [...bytes];
 };
 
-const success = (value: readonly number[]): Uint8Array => new Uint8Array([1, 0, ...value, 0, 0]);
+// A success value is followed by four flags: completion, more, span and report, all absent here.
+const success = (value: readonly number[]): Uint8Array =>
+  new Uint8Array([1, 0, ...value, 0, 0, 0, 0]);
 
 const ready = success([9, ...length(1), 6, ...length(5), ...new TextEncoder().encode("ready"), 2]);
+// Well formed, but not the ready reply: startup must call it an initialization failure.
+const notReady = success([
+  9,
+  ...length(1),
+  6,
+  ...length(5),
+  ...new TextEncoder().encode("other"),
+  2,
+]);
 const readyStream = new Uint8Array([1, 6, ...length(1), ...ready.slice(1)]);
 
 const factories = (
@@ -57,7 +68,7 @@ describe("native engine startup", () => {
         }),
     ],
     ["protocol", () => factories(() => new Uint8Array([2]))],
-    ["initialization", () => factories(() => success([2]))],
+    ["initialization", () => factories(() => notReady)],
   ] as const)("classifies %s failure before accepting the engine", (reason, build) => {
     let releases = 0;
     const candidate = build();
@@ -78,7 +89,7 @@ describe("native engine startup", () => {
   test("reports teardown when failed startup cannot release the library", () => {
     const loaded = NativeEngine.fromFactories(
       factories(
-        () => success([2]),
+        () => notReady,
         () => {
           throw new Error("release failed");
         },

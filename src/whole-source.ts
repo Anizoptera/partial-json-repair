@@ -5,9 +5,9 @@ import { DerivedBytePositions } from "./byte-positions";
 import { utf16At } from "./positions";
 import type { Scanner } from "./scan-contract";
 import { byteLength, byteSlice, describeInput, isBytes } from "./transport";
-import type { Input, ParseFailure } from "./types";
+import type { AzaJsonInput, AzaJsonParseFailure } from "./types";
 import { Utf8Decoder } from "./utf8";
-import type { DecodedBytes, DeclaredEncoding } from "./utf8";
+import type { DecodedBytes } from "./utf8";
 
 export type WholeInputSource = {
   readonly text: string;
@@ -15,18 +15,15 @@ export type WholeInputSource = {
   readonly positionAt: Scanner["positionAt"];
   // Own this slot even for text, so inherited cleanup hooks cannot run.
   readonly releasePositions: (() => void) | undefined;
-  readonly failure?: Extract<ParseFailure, { kind: "invalid-input" }>;
+  readonly failure?: Extract<AzaJsonParseFailure, { kind: "invalid-input" }>;
 };
 
-type WholeInputSourceFailure = Extract<
-  ParseFailure,
-  { kind: "invalid-input" | "unsupported-encoding" }
->;
+type WholeInputSourceFailure = Extract<AzaJsonParseFailure, { kind: "invalid-input" }>;
 
 type WholeInputSourceResult = WholeInputSource | WholeInputSourceFailure;
 
 type BytePiece = Pick<DecodedBytes, "start" | "text" | "malformed">;
-type ByteReadFailure = DeclaredEncoding | Extract<ParseFailure, { kind: "invalid-input" }>;
+type ByteReadFailure = Extract<AzaJsonParseFailure, { kind: "invalid-input" }>;
 type WholeByteSource = Pick<WholeInputSource, "positionAt" | "releasePositions"> & {
   readonly text: undefined;
   readonly next: (units: number) => BytePiece | ByteReadFailure | undefined;
@@ -72,15 +69,16 @@ const readBytes = (
     source.from,
   );
   source.from += units;
-  if (!("unsupported" in decoded))
-    for (const run of decoded.runs)
-      source.positions.anchor(decoded.start + run.start, run.byte, run.width);
+  // A byte-order mark may have switched the decoder to UTF-16 or UTF-32 widths.
+  source.positions.width = source.decoder.unitWidth;
+  for (const run of decoded.runs)
+    source.positions.anchor(decoded.start + run.start, run.byte, run.width);
   return decoded;
 };
 
 /** Decode one source through the same resumable operation used by cooperative calls. */
 export function* wholeInputSourceSteps(
-  input: Input,
+  input: AzaJsonInput,
   units: number,
 ): Generator<void, WholeInputSourceResult> {
   if (typeof input === "string")
@@ -90,7 +88,7 @@ export function* wholeInputSourceSteps(
   const bytes = byteSource(input);
   const text: string[] = [];
   const malformed: number[] = [];
-  let failure: Extract<ParseFailure, { kind: "invalid-input" }> | undefined;
+  let failure: Extract<AzaJsonParseFailure, { kind: "invalid-input" }> | undefined;
   while (true) {
     const decoded = readBytes(bytes, units);
     if (decoded === undefined) break;
@@ -98,8 +96,6 @@ export function* wholeInputSourceSteps(
       failure = decoded;
       break;
     }
-    if ("unsupported" in decoded)
-      return { kind: "unsupported-encoding", encoding: decoded.unsupported };
     for (const at of decoded.malformed) malformed.push(decoded.start + at);
     text.push(decoded.text);
     if (bytes.from < bytes.length) yield;
@@ -118,7 +114,7 @@ export function* wholeInputSourceSteps(
   return failure === undefined ? source : { ...source, failure };
 }
 
-export const wholeInputSource = (input: Input): WholeInputSourceResult => {
+export const wholeInputSource = (input: AzaJsonInput): WholeInputSourceResult => {
   if (typeof input === "string")
     return { text: input, malformed: [], positionAt: utf16At, releasePositions: undefined };
   if (!isBytes(input)) return { kind: "invalid-input", received: describeInput(input) };
@@ -126,8 +122,6 @@ export const wholeInputSource = (input: Input): WholeInputSourceResult => {
   const bytes = byteSource(input);
   const decoded = readBytes(bytes, bytes.length);
   if (decoded !== undefined && "kind" in decoded) return decoded;
-  if (decoded !== undefined && "unsupported" in decoded)
-    return { kind: "unsupported-encoding", encoding: decoded.unsupported };
   const text = decoded?.text ?? "";
   bytes.positions.read = (from, until) => text.slice(from, until);
   return {
@@ -139,7 +133,7 @@ export const wholeInputSource = (input: Input): WholeInputSourceResult => {
 };
 
 export const wholeInputScanSource = (
-  input: Input,
+  input: AzaJsonInput,
   units: number,
 ): WholeInputScanSource | WholeInputSourceFailure => {
   // Context can look behind the scan; retain decoded text without reading an unrelated suffix.
@@ -156,7 +150,6 @@ export const wholeInputScanSource = (
     const decoded = readBytes(bytes, size);
     if (decoded === undefined) return undefined;
     if ("kind" in decoded) return (refused = decoded);
-    if ("unsupported" in decoded) return (refused = decoded);
     // Context needs text only; release malformed offsets and decoder runs after delivery.
     pieces.push({ start: decoded.start, text: decoded.text });
     pending.push(decoded);
@@ -170,7 +163,7 @@ export const wholeInputScanSource = (
     next(size) {
       if (pending.length === 0) {
         const piece = readPiece(size);
-        if (piece === undefined || "unsupported" in piece || "kind" in piece) return piece;
+        if (piece === undefined || "kind" in piece) return piece;
       }
       return pending.shift();
     },
@@ -179,7 +172,7 @@ export const wholeInputScanSource = (
       while (true) {
         if (decodedEnd >= until) break;
         const piece = readPiece(Math.max(1, (until - decodedEnd) * 4));
-        if (piece === undefined || "unsupported" in piece || "kind" in piece) break;
+        if (piece === undefined || "kind" in piece) break;
       }
       let low = 0;
       let high = pieces.length - 1;

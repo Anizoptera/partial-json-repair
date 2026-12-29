@@ -2,10 +2,10 @@
 
 /** Encode worker options without loading the worker's result traversal or transfer planner. */
 
-import type { ParserOptions } from "./options";
-import type { DiagnosticsSettings } from "./types";
+import type { AzaJsonParserOptions } from "./options";
+import type { AzaJsonDiagnosticsSettings } from "./types";
 import type { SelectionFeature, WirePath } from "./selection-feature";
-import type { Input } from "./types";
+import type { AzaJsonInput } from "./types";
 import type { WholeOperation } from "./whole-operation";
 import { ownOption } from "./configuration-error";
 
@@ -28,11 +28,12 @@ export type WorkerControl = "abort" | "discard" | "pull" | "recover";
  * (`async-worker.ts`); wildcards are symbols, so paths cross in the selection's own wire form.
  */
 export type WorkerParserOptions = Omit<
-  ParserOptions,
-  "diagnostics" | "locations" | "select" | "skip"
+  AzaJsonParserOptions,
+  "diagnostics" | "locations" | "safeText" | "select" | "skip"
 > & {
-  readonly diagnostics?: DiagnosticsSettings;
+  readonly diagnostics?: AzaJsonDiagnosticsSettings;
   readonly locations?: true;
+  readonly safeText?: true;
   readonly select?: { readonly paths: readonly WirePath[]; readonly occurrences: boolean };
   readonly skip?: readonly WirePath[];
 };
@@ -69,7 +70,7 @@ export type WorkerPort<Incoming, Outgoing> = {
   unref?(): void;
 };
 export type WorkerRequest = {
-  readonly input: Input;
+  readonly input: AzaJsonInput;
   readonly operation: WorkerOperation;
   readonly options: WorkerParserOptions;
   readonly port: WorkerPort<WorkerControl, WorkerResponse>;
@@ -140,22 +141,28 @@ export type WorkerResponse =
  * key: a destructuring read would take a `locations` planted on `Object.prototype`, and the worker
  * would then answer differently from the same call run on the main thread.
  */
-export const encodeWorkerOptions = (options: ParserOptions): WorkerParserOptions => {
+export const encodeWorkerOptions = (options: AzaJsonParserOptions): WorkerParserOptions => {
   const plain = { __proto__: null, ...options };
-  const own = <K extends "diagnostics" | "locations" | "select" | "skip">(
+  const own = <K extends "diagnostics" | "locations" | "safeText" | "select" | "skip">(
     key: K,
-  ): ParserOptions[K] | undefined => ownOption(options, key, plain) as ParserOptions[K] | undefined;
+  ): AzaJsonParserOptions[K] | undefined =>
+    ownOption(options, key, plain) as AzaJsonParserOptions[K] | undefined;
   const diagnostics = own("diagnostics");
   const locations = own("locations");
+  const safeText = own("safeText");
   const select = own("select");
   const skip = own("skip");
   delete plain.diagnostics;
   delete plain.locations;
+  delete plain.safeText;
   delete plain.select;
   delete plain.skip;
   // Spread defines own data properties; assignment would invoke a caller's inherited setters.
   return {
-    ...(plain as Omit<ParserOptions, "diagnostics" | "locations" | "select" | "skip">),
+    ...(plain as Omit<
+      AzaJsonParserOptions,
+      "diagnostics" | "locations" | "safeText" | "select" | "skip"
+    >),
     ...(diagnostics !== undefined && diagnostics !== false
       ? {
           diagnostics:
@@ -165,6 +172,7 @@ export const encodeWorkerOptions = (options: ParserOptions): WorkerParserOptions
         }
       : {}),
     ...(locations !== undefined && locations !== false ? { locations: true as const } : {}),
+    ...(safeText !== undefined && safeText !== false ? { safeText: true as const } : {}),
     ...(select !== undefined && select !== false
       ? {
           select: {

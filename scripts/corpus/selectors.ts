@@ -22,7 +22,9 @@
  * reader lives in `rust/crates/conformance`** and must spell the same table; there is no way to
  * share one across the languages, which is why the table is two lines long.
  */
-import { ANY, ANY_DEPTH } from "../../src/index";
+import { ANY, ANY_DEPTH, indexRange, keyMatch, valueMatch } from "../../src/index";
+import type { AzaJsonIndexBounds, AzaJsonKeyTest, AzaJsonValueTest } from "../../src/index";
+import type { CorpusOptions } from "./profile";
 
 /** The wire name of each wildcard. Hyphenated like every other kind name in this package. */
 const WIRE = new Map<symbol, string>([
@@ -48,8 +50,39 @@ export const encodeWildcards = (_key: string, value: unknown): unknown => {
  * option values are scalars and lists of strings — so the tag cannot be shadowed by real data.
  */
 export const decodeWildcards = (_key: string, value: unknown): unknown => {
-  if (typeof value !== "object" || value === null || !("wildcard" in value)) return value;
+  if (typeof value !== "object" || value === null) return value;
+  // A text segment arrives as its `toJSON` spelling. The reviver sees the inner `{ contains }` of
+  // `{ value: { contains } }` first and makes it a key match, so the outer reads its `test` back.
+  if ("value" in value && Object.keys(value).length === 1) {
+    const inner = value.value as { test?: unknown };
+    return valueMatch((inner.test ?? inner) as AzaJsonValueTest);
+  }
+  if (
+    Object.keys(value).length === 1 &&
+    ("contains" in value || "prefix" in value || "suffix" in value)
+  )
+    return keyMatch(value as AzaJsonKeyTest);
+  if ("from" in value && "to" in value) return indexRange(value as AzaJsonIndexBounds);
+  if (!("wildcard" in value)) return value;
   const name = value.wildcard;
   for (const [symbol, wire] of WIRE) if (wire === name) return symbol;
   throw new Error(`corpus: unknown selector wildcard ${JSON.stringify(name)}`);
 };
+
+/** The recorded contract's header (`scripts/corpus/record.ts --out`, line 1). */
+export type ContractHeader = {
+  readonly jobs?: Readonly<Record<string, [profile: number, source: number, control?: string]>>;
+  readonly profiles: readonly CorpusOptions[];
+  readonly coverage: {
+    readonly exercised: Readonly<Record<string, readonly string[]>>;
+    readonly missing?: string[];
+  };
+};
+
+/**
+ * The ONE reader of a contract header: profiles come back with their selectors decoded. A plain
+ * `JSON.parse` leaves each wildcard as its wire object, so the profile then fails validation
+ * (`option select must be a list of paths…`) in whatever tool replays it.
+ */
+export const contractHeader = (contract: string): ContractHeader =>
+  JSON.parse(contract.split("\n", 1)[0] ?? "", decodeWildcards) as ContractHeader;

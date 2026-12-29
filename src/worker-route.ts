@@ -18,11 +18,11 @@ import type * as WorkerExecutor from "./worker-executor";
 import type { OperationRelease, PlannedWorker } from "./async-operation";
 import { finishOutcome } from "./async-operation";
 import { unavailable } from "./worker-unavailable";
-import { ExactNumber } from "./exact-number";
+import { AzaJsonExactNumber } from "./exact-number";
 import { bareFailure, shaped } from "./parser-outcome";
 import { readStop } from "./stop-signal";
 import { describeInput, isBytes } from "./transport";
-import type { Input } from "./types";
+import type { AzaJsonInput } from "./types";
 import type { WholeRequest } from "./whole-operation";
 
 const loadExecutor = async (): Promise<typeof WorkerExecutor | undefined> => {
@@ -52,7 +52,7 @@ const loadExecutor = async (): Promise<typeof WorkerExecutor | undefined> => {
  */
 export async function* runInWorker(
   operation: WholeRequest,
-  input: Input,
+  input: AzaJsonInput,
   planned: PlannedWorker,
   release?: OperationRelease,
 ): AsyncGenerator<unknown, void, undefined> {
@@ -64,7 +64,7 @@ export async function* runInWorker(
       yield finishOutcome(shaped(bareFailure(stopped, planned.reported)), release);
       return;
     }
-    // Input no verb accepts is refused here, as every route refuses it; posted to a worker, a
+    // AzaJsonInput no verb accepts is refused here, as every route refuses it; posted to a worker, a
     // function or symbol fails to clone and reads as an absent worker. Answered without the
     // same-thread executor, so a worker-only app does not ship it.
     if (typeof input !== "string" && !isBytes(input)) {
@@ -109,7 +109,7 @@ export async function* runInWorker(
       verb,
       input,
       planned.workerOptions,
-      ExactNumber,
+      AzaJsonExactNumber,
       import.meta.url,
       // Consumer bundlers recognize only this literal constructor shape and emit its worker.
       () => new Worker(new URL("./async-worker.js", import.meta.url), { type: "module" }),

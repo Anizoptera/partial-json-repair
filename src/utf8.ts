@@ -27,10 +27,8 @@ export type DecodedBytes = Readonly<{
   runs: readonly DecodedRun[];
 }>;
 
-type UnsupportedEncoding = "utf-16be" | "utf-16le" | "utf-32be" | "utf-32le";
-
-/** A leading byte-order mark that declares an encoding this package does not decode. */
-export type DeclaredEncoding = Readonly<{ unsupported: UnsupportedEncoding }>;
+/** An encoding a leading byte-order mark declares, decoded instead of UTF-8 from then on. */
+type WideEncoding = "utf-16be" | "utf-16le" | "utf-32be" | "utf-32le";
 
 const REPLACEMENT = 0xfffd;
 const CONTINUATION_MIN = 0x80;
@@ -42,7 +40,7 @@ const BATCH = 4096;
  * name the wrong encoding. Only a first byte no UTF-8 text can begin with starts the probe, so
  * ordinary input never waits on it.
  */
-const bomOf = (b: readonly number[]): UnsupportedEncoding | undefined => {
+const bomOf = (b: readonly number[]): WideEncoding | undefined => {
   if (b[0] === 0x00 && b[1] === 0x00 && b[2] === 0xfe && b[3] === 0xff) return "utf-32be";
   if (b[0] === 0xff && b[1] === 0xfe && b[2] === 0x00 && b[3] === 0x00) return "utf-32le";
   if (b[0] === 0xfe && b[1] === 0xff) return "utf-16be";
@@ -72,6 +70,9 @@ const decodeNative = (bytes: Uint8Array): string | undefined => {
   const text = native.decode(bytes);
   return text.includes(String.fromCharCode(REPLACEMENT)) ? undefined : text;
 };
+
+const widthOf16 = (): number => 2;
+const widthOf32 = (unit: number): number => (unit >= 0xd800 && unit <= 0xdfff ? 2 : 4);
 
 /** UTF-8 bytes per UTF-16 unit: 1-3 below the surrogates, 2 per half of an astral pair's 4. */
 export const widthOf = (unit: number): number =>
@@ -132,6 +133,19 @@ export class Utf8Decoder {
    * question is settled.
    */
   private held: { byte: number; chunk: number | undefined; at: number }[] | undefined = [];
+  /**
+   * Set once a UTF-16 or UTF-32 mark opened the source: from then on every byte is decoded in that
+   * encoding instead of refused, because the bytes are JSON a caller can recover (HLD Mission). The
+   * mark itself decodes to U+FEFF, so the scanner reports and strips it exactly as a UTF-8 BOM.
+   * `pending` holds the bytes of a unit a chunk cut, with their provenance.
+   */
+  private wide:
+    | {
+        readonly size: 2 | 4;
+        readonly little: boolean;
+        readonly pending: { byte: number; chunk: number | undefined; at: number }[];
+      }
+    | undefined;
 
   /**
    * Decodes one chunk. `chunk` is its ordinal in the stream, or `undefined` for one-shot input;
@@ -142,7 +156,7 @@ export class Utf8Decoder {
     chunk: number | undefined,
     end = false,
     sourceOffset = 0,
-  ): DecodedBytes | DeclaredEncoding {
+  ): DecodedBytes {
     const start = this.offset;
     const length = byteLength(bytes);
     const parts: string[] = [];
@@ -213,6 +227,8 @@ export class Utf8Decoder {
       emit(REPLACEMENT, fromChunk, fromByte, width);
       reset();
     };
+    // recursion bounded: a rejected continuation byte is read once more with `needed` reset to 0,
+    // where it is a lead byte and returns, so depth is at most 2 whatever the input.
     const step = (byte: number, fromChunk: number | undefined, at: number): void => {
       if (this.needed === 0) {
         if (byte <= 0x7f) {
@@ -256,6 +272,59 @@ export class Utf8Decoder {
       }
     };
 
+    /**
+     * One UTF-16 unit as decoded. Derived mode predicts its bytes with `unitWidth`, so only an
+     * irregular unit (a replacement for a cut unit) is anchored; runs of equal width merge.
+     */
+    const emitWide = (
+      unit: number,
+      fromChunk: number | undefined,
+      fromByte: number,
+      width: number,
+    ): void => {
+      if (this.derived) mark(fromChunk, fromByte, width, this.unitWidth(unit), width);
+      else run(fromChunk, fromByte, width);
+      units.push(unit);
+      this.offset++;
+      if (units.length >= BATCH) flush();
+    };
+    /**
+     * Collects one code unit of the declared wide encoding. A UTF-16 lone surrogate stays a unit, as
+     * in text input; a UTF-32 value no Unicode scalar has (a surrogate, past U+10FFFF) is malformed.
+     */
+    const stepWide = (byte: number, fromChunk: number | undefined, at: number): void => {
+      const wide = this.wide;
+      if (wide === undefined) return;
+      wide.pending.push({ byte, chunk: fromChunk, at });
+      if (wide.pending.length < wide.size) return;
+      const b = wide.pending.map((p) => p.byte);
+      const head = wide.pending[0] as { chunk: number | undefined; at: number };
+      wide.pending.length = 0;
+      if (wide.size === 2) {
+        const unit = wide.little
+          ? (b[0] as number) | ((b[1] as number) << 8)
+          : ((b[0] as number) << 8) | (b[1] as number);
+        emitWide(unit, head.chunk, head.at, 2);
+        return;
+      }
+      const [b0, b1, b2, b3] = b as [number, number, number, number];
+      const point =
+        (wide.little
+          ? b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+          : (b0 << 24) | (b1 << 16) | (b2 << 8) | b3) >>> 0;
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+        malformed.push(this.offset - start);
+        emitWide(REPLACEMENT, head.chunk, head.at, 4);
+      } else if (point <= 0xffff) {
+        emitWide(point, head.chunk, head.at, 4);
+      } else {
+        // An astral character's two units share its four bytes, as a 4-byte UTF-8 sequence's do.
+        const scalar = point - 0x10000;
+        emitWide(0xd800 + (scalar >> 10), head.chunk, head.at, 2);
+        emitWide(0xdc00 + (scalar & 0x3ff), head.chunk, head.at + 2, 2);
+      }
+    };
+
     let from = 0;
     if (this.held !== undefined) {
       // Still deciding whether the source opens with a mark. Nothing decodes until it is settled,
@@ -280,10 +349,32 @@ export class Utf8Decoder {
         });
       }
       const encoding = bomOf(this.held.map((h) => h.byte));
-      if (encoding !== undefined) return Object.freeze({ unsupported: encoding });
+      if (encoding !== undefined) {
+        this.wide = {
+          size: encoding.startsWith("utf-32") ? 4 : 2,
+          little: encoding.endsWith("le"),
+          pending: [],
+        };
+      }
       const replay = this.held;
       this.held = undefined;
-      for (const h of replay) step(h.byte, h.chunk, h.at);
+      for (const h of replay) {
+        if (this.wide === undefined) step(h.byte, h.chunk, h.at);
+        else stepWide(h.byte, h.chunk, h.at);
+      }
+    }
+    if (this.wide !== undefined) {
+      for (let i = from; i < length; i++) stepWide(bytes[i] as number, chunk, sourceOffset + i);
+      const cut = this.wide.pending;
+      const first = cut[0];
+      if (end && first !== undefined) {
+        // A unit the source ends inside: its bytes are malformed, placed at the first of them.
+        malformed.push(this.offset - start);
+        emitWide(REPLACEMENT, first.chunk, first.at, cut.length);
+        cut.length = 0;
+      }
+      flush();
+      return Object.freeze({ start, text: parts.join(""), malformed, runs });
     }
     // A sequence an earlier chunk opened finishes on the byte path, which holds its state.
     while (this.needed !== 0 && from < length) {
@@ -344,7 +435,16 @@ export class Utf8Decoder {
    * otherwise make allocates and walks the whole decode setup on every feed for nothing.
    */
   get idle(): boolean {
-    return this.needed === 0 && this.held === undefined;
+    return this.needed === 0 && this.held === undefined && (this.wide?.pending.length ?? 0) === 0;
+  }
+
+  /**
+   * Bytes per decoded unit from here on: UTF-8's `widthOf`, or the declared wide encoding's. UTF-32
+   * gives each character four bytes, shared two and two by an astral pair's units.
+   */
+  get unitWidth(): (unit: number) => number {
+    if (this.wide === undefined) return widthOf;
+    return this.wide.size === 2 ? widthOf16 : widthOf32;
   }
 
   /** UTF-16 offset in the complete decoded stream of whatever comes next. */

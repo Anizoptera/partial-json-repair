@@ -20,12 +20,12 @@ import { describe, expect, it } from "vitest";
 // exports no such API, so AST tools read source through the `typescript-6` alias.
 import ts from "typescript-6";
 
-import type { ParserOptions } from "../src/options";
+import type { AzaJsonParserOptions } from "../src/options";
 import { resolveOptions } from "../src/options";
 import { COMPAT, LLM_BALANCED, LLM_FULL, STRICT } from "../src/presets";
 import { scan } from "../src/scan-collect";
 import { RECOVERY_FLAG } from "../src/options";
-import { diagnostics } from "../src/index";
+import { diagnostics, safeText } from "../src/index";
 
 const TYPES = new URL("../src/types.ts", import.meta.url);
 
@@ -59,16 +59,19 @@ const unionMembers = (name: string): string[] => {
  * the rest exist because a kind is reachable ONLY under an option no preset sets — the key policies
  * and the two budgets that stop a scan. Each one names the kinds it is here for.
  */
-const PROFILES: ParserOptions[] = [
+const PROFILES: AzaJsonParserOptions[] = [
   LLM_BALANCED,
   LLM_FULL,
   STRICT,
   COMPAT,
   { ...LLM_FULL, onDangerousKey: "drop" }, // dangerous-key repair
   { ...LLM_FULL, onDangerousKey: "reject" }, // dangerous-key error
-  { ...LLM_FULL, maxDepth: 2 }, // depth-budget
-  { ...LLM_FULL, maxScalar: 4 }, // unparsable-span from a stopped scalar
+  { ...LLM_FULL, maxDepth: 2 }, // depth-cut
+  { ...LLM_FULL, maxDepth: 2, failFast: true }, // depth-budget
+  { ...LLM_FULL, maxScalar: 4 }, // scalar-cut
+  { ...LLM_FULL, maxScalar: 4, failFast: true }, // unparsable-span from a stopped scalar
   { ...LLM_FULL, recover: { "guessed-string-end": true } }, // opt-in, on in no preset
+  { ...LLM_FULL, safeText }, // unsafe-text, its own opt-in feature
 ];
 
 const CORPUS = ["corpus.jsonl", "seeds.jsonl"]
@@ -84,7 +87,7 @@ const CORPUS = ["corpus.jsonl", "seeds.jsonl"]
   .filter((t) => t !== "");
 
 /** One input and the profile that produced a given repair, kept so it can be replayed switched off. */
-type Witness = { text: string; profile: ParserOptions };
+type Witness = { text: string; profile: AzaJsonParserOptions };
 
 const produced = (): {
   repairs: Set<string>;
@@ -109,11 +112,21 @@ const produced = (): {
   return { repairs, errors, witness };
 };
 
+// The `schema-*` kinds come from `project`, never the scanner: they change the PROJECTED value by design
+// (parse's value never sees them), and the corpus `schema` seeds are their witnesses, which the
+// recorder's coverage list requires. A scanner sweep cannot produce them. Nor the stream-only cuts:
+// `scalar-cut` and `replay-cut` need input still arriving at a chunk edge (a root token, a quote's
+// replay), and `retained-cut` needs the stream's storage bound, which whole text never enforces;
+// their stream corpus rows are the witnesses the recorder requires.
+const STREAM_CUTS = new Set(["scalar-cut", "replay-cut", "retained-cut"]);
+const scannerKind = (kind: string): boolean =>
+  !kind.startsWith("schema-") && !STREAM_CUTS.has(kind);
+
 describe("every kind has a case", () => {
   const seen = produced();
 
   it("produces every RepairKind from a corpus input", () => {
-    const kinds = unionMembers("RepairKind");
+    const kinds = unionMembers("AzaJsonRepairKind").filter((kind) => scannerKind(kind));
     expect(kinds.length).toBeGreaterThan(0);
     expect(kinds.filter((k) => !seen.repairs.has(k))).toEqual([]);
   });
@@ -121,7 +134,7 @@ describe("every kind has a case", () => {
   it("produces every ErrorKind from a corpus input", () => {
     // This scanner-only sweep reads text. The byte decoder's `invalid-utf8` cases are checked by
     // test/input.test.ts and corpus conformance, which consume raw byte records.
-    const kinds = unionMembers("ErrorKind").filter((k) => k !== "invalid-utf8");
+    const kinds = unionMembers("AzaJsonErrorKind").filter((k) => k !== "invalid-utf8");
     expect(kinds.length).toBeGreaterThan(0);
     expect(kinds.filter((k) => !seen.errors.has(k))).toEqual([]);
   });
@@ -156,13 +169,13 @@ describe("every kind has a case", () => {
     // the configuration, so a caller who declines a recovery gets the SAME value plus a failure
     // telling them their assumption about their input was wrong. Break it and tightening a switch
     // silently restructures a document. No type can catch it — every path here is `boolean` either
-    // way — and the value half is live: deleting the `js-literal` exemption below fails this on
+    // way — and the value half is live: deleting the `non-json-literal` exemption below fails this on
     // `expected [{ key: 'undefined' }] to deeply equal [{ key: undefined }]`.
     //
     // `maxErrors` is lifted on BOTH runs so the comparison is like for like: a refusal that stopped
     // the scan would truncate the value for a reason that has nothing to do with the kind.
     const budget = { diagnostics, maxErrors: 1_000_000 } as const;
-    for (const kind of Object.keys(RECOVERY_FLAG)) {
+    for (const kind of Object.keys(RECOVERY_FLAG).filter((name) => scannerKind(name))) {
       const seat = seen.witness.get(kind);
       expect(seat, `no corpus input produces ${kind}`).toBeDefined();
       if (seat === undefined) continue;
@@ -192,9 +205,9 @@ describe("every kind has a case", () => {
         expect(after.errors, `opt-in ${kind} off added an error`).toEqual(before.errors);
       else expect(refused, `${kind} off reported no refusal naming it`).toBe(true);
       // The value half has exactly the exceptions `src/AGENTS.md` names, each a case where the two
-      // values cannot both be produced: `js-literal` (off, `undefined` is the STRING the source
+      // values cannot both be produced: `non-json-literal` (off, `undefined` is the STRING the source
       // spelled rather than a JavaScript value) and an opt-in kind's other reading.
-      if (kind !== "js-literal" && !otherReading)
+      if (kind !== "non-json-literal" && !otherReading)
         expect(after.values, `${kind} off changed the value`).toEqual(before.values);
     }
   });

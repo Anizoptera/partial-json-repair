@@ -3,30 +3,35 @@
 import type { BuildMode, Builder } from "./builder";
 import { BUILT, DEAD, IN_ARRAY, IN_OBJECT, TRANSIT } from "./builder";
 import type { CompiledSelection } from "./options";
-import type { Fragment, Match, SourcePath, SourceFragment } from "./types";
+import type {
+  AzaJsonFragment,
+  AzaJsonMatch,
+  AzaJsonSourcePath,
+  AzaJsonSourceFragment,
+} from "./types";
 import type { FragmentDelivery } from "./decoded-picks";
 import type { Scanner } from "./scan-contract";
 import { Selection } from "./selector";
 import { isExactNumber } from "./exact-number";
-import { cloneJson } from "./tree";
+import { cloneJson, scalarUnits } from "./tree";
 import { matchesOf, success } from "./parser-outcome";
 import type { Outcome } from "./parser-outcome";
 import { selectionCopy } from "./selection-copy";
-import { scalarIsWanted } from "./path-filter";
+import { scalarIsSkipped, scalarIsWanted } from "./path-filter";
 
 /** What the builder hands the consumer besides whole values: a match, a fragment, or the refusal of a container selected under `fragments`. */
 export type Delivery =
-  | Match
-  | Fragment
-  | SourceFragment
-  | { kind: "non-scalar-selection"; path: SourcePath };
+  | AzaJsonMatch
+  | AzaJsonFragment
+  | AzaJsonSourceFragment
+  | { kind: "non-scalar-selection"; path: AzaJsonSourcePath };
 
-type PreparedSelectionRoot = { value: unknown; matches: Match[] };
+type PreparedSelectionRoot = { value: unknown; matches: AzaJsonMatch[] };
 
 /** A selected node between being seen and being delivered: its span is filled in when it closes. */
 type Occurrence = {
   value: unknown;
-  path: SourcePath;
+  path: AzaJsonSourcePath;
   valueIndex: number;
   start: number;
   end: number;
@@ -35,6 +40,8 @@ type Occurrence = {
   nested: boolean;
   /** A container still receiving members. Held from its opener so ancestors precede descendants. */
   open: boolean;
+  /** How many edits were on the log when a container opened; an insert at its start is its own only from there on. */
+  openEdit: number | undefined;
   /** How many edits were on the log when it closed; only inserts before that can belong inside it. */
   closeEdit: number;
   /** `content` charged when it opened, so what it retained can be released when it leaves under `occurrences`. */
@@ -54,6 +61,8 @@ type Occurrence = {
  */
 // Shared predicates avoid webpack keeping this unused class when package metadata is absent.
 export class Picks {
+  /** Whether the last scalar offered also went into its container. */
+  wrote = false;
   declare readonly fragmentDelivery?: FragmentDelivery;
   private readonly selection: Selection;
   /** Matches leave as source occurrences, before their ancestors close; `fragments` implies it. */
@@ -84,7 +93,9 @@ export class Picks {
     | undefined;
   // This state exists only on the imported selection feature; ordinary roots need no drain state.
   private preparedRoot: PreparedSelectionRoot | undefined;
-  private unread: { matches: (Match | undefined)[]; at: number; root: number | "open" } | undefined;
+  private unread:
+    | { matches: (AzaJsonMatch | undefined)[]; at: number; root: number | "open" }
+    | undefined;
   /** What the consumer may take, in delivery order. The parser empties it. */
   readonly out: Delivery[] = [];
   /** Stack index of the outermost open matched container, or -1 when none is open. */
@@ -137,8 +148,35 @@ export class Picks {
     return this.pending.length;
   }
 
+  /**
+   * A string an array holds may yet prove a key, so its match waits for what follows it: a value
+   * handed out cannot be taken back.
+   */
+  private stringWaits = false;
+  /** Where the last value that left as fragments began. */
+  private streamedAt = -1;
+
+  /** What followed the waiting string left it an item, so its match may go. */
+  settleString(): void {
+    if (!this.stringWaits) return;
+    this.stringWaits = false;
+    const waiting = this.pending.pop();
+    if (waiting !== undefined && typeof waiting !== "function") this.settle(waiting);
+  }
+
+  /** Takes back the match of the string at `at`, answering the units only it retained; -1 once streamed. */
+  withdrawString(at: number): number {
+    this.stringWaits = false;
+    if (this.streamedAt === at) return -1;
+    const last = this.pending.at(-1);
+    if (last === undefined || typeof last === "function" || last.start !== at) return 0;
+    this.pending.pop();
+    return this.wrote ? 0 : scalarUnits(last.value);
+  }
+
   /** Drops what was held after a mark, for a builder retraction: a candidate rejected as prose takes its matches with it. */
   truncate(held: number): void {
+    if (held < this.pending.length) this.stringWaits = false;
     this.pending.length = held;
   }
 
@@ -172,14 +210,23 @@ export class Picks {
     return scalarIsWanted(this.b, this.selection, this.matchFrame >= 0);
   }
 
+  skipsScalar(): boolean {
+    return scalarIsSkipped(this.b, this.selection);
+  }
+
   /**
    * Classifies a container about to open as child `label` of a live `parent`, and answers its frame
    * mode. A selected container's match is remembered for `opened`, which registers it once the
    * container exists. The matcher steps back up at `close`.
    */
-  open(label: string | number, at: number, parent: number): number {
-    if (parent >= 0) this.selection.descend(label);
-    const placement = this.selection.placement();
+  open(label: string | number | undefined, at: number, parent: number): number {
+    // Balance leave even for a discarded subtree. No selector can name an absent key,
+    // and treating it as "" would supersede a real empty key.
+    if (parent >= 0) this.selection.descend(label ?? "");
+    if (label === undefined) return DEAD;
+    const raw = this.selection.placement();
+    // A value test matches scalars only, so a container is never its match.
+    const placement = { ...raw, hits: this.selection.untested(raw.hits) };
     if (typeof label === "string" && parent >= 0) this.supersedeIfDuplicate(parent, label);
     // `dead` says no selector can reach this node or anything under it, which is a reason to
     // decline the subtree only OUTSIDE a match. Inside one the contents are the matched value
@@ -193,7 +240,8 @@ export class Picks {
         const path = parent < 0 ? [] : this.b.pathTo(label);
         this.out.push({ kind: "non-scalar-selection", path: Object.freeze(path) });
         this.onDelivery();
-        return DEAD;
+        // What stands in it may be selected on its own (`..content` in a list of blocks).
+        return placement.dead ? DEAD : TRANSIT;
       }
       this.opening = this.occurrence(undefined, label, at, at, placement.hits, parent);
       return BUILT;
@@ -213,6 +261,7 @@ export class Picks {
     if ((dropped || this.b.refusedFrom >= 0) && !this.occurrences) return true;
     if (occurrence === undefined) return false;
     occurrence.value = container;
+    occurrence.openEdit = this.b.edits.length;
     this.openMatches[frame] = occurrence;
     if (this.matchFrame < 0) this.matchFrame = frame;
     // Held from the opener, so a match is ordered by where it STARTS: ancestors before
@@ -249,17 +298,24 @@ export class Picks {
     stopped: boolean,
   ): boolean {
     if (parent >= 0) this.selection.descend(label);
-    const placement = this.selection.placement();
+    const raw = this.selection.placement();
+    const placement = { ...raw, hits: this.selection.passing(raw.hits, v) };
     if (typeof label === "string" && parent >= 0) this.supersedeIfDuplicate(parent, label);
-    if (placement.skipped) return false;
+    // A reader's placeholder carries loss, not a value that selection may publish.
+    if (placement.skipped || this.b.cutNext) return false;
     const selectingRoot = parent < 0 && this.selection.selecting;
     // Inside an object refused whole, nothing reaches the final tree, so nothing is a final match.
     if (placement.hits === undefined || (this.b.refusedFrom >= 0 && !this.occurrences))
       return selectingRoot ? false : write;
+    if (parent >= 0 && !this.fragments && this.b.cutsValue(v)) {
+      this.b.cutNext = true;
+      return false;
+    }
     if (selectingRoot) write = true;
-    if (this.fragments)
+    if (this.fragments) {
+      this.streamedAt = at;
       this.fragmentDelivery?.emitScalar(v, label, at, end, placement.hits, parent);
-    else {
+    } else {
       const occurrence = this.occurrence(v, label, at, end, placement.hits, parent);
       occurrence.open = false;
       // Retained by the match alone when no parent holds it. Charged BEFORE `settle`, which
@@ -268,8 +324,11 @@ export class Picks {
       // A root scalar is held even under `occurrences`: its quote is a mark of data, yet prose
       // after it can still make it no value, so it leaves with its root (see `emitScalar`).
       // A stopped prefix belongs only to failed recovery, never to a successful occurrence.
-      if (this.occurrences && parent >= 0 && !stopped) this.settle(occurrence);
-      else this.hold(occurrence);
+      if (!this.occurrences || parent < 0 || stopped) this.hold(occurrence);
+      else if (typeof v === "string" && typeof label === "number") {
+        this.pending.push(occurrence);
+        this.stringWaits = true;
+      } else this.settle(occurrence);
     }
     return write;
   }
@@ -297,6 +356,7 @@ export class Picks {
       selectors,
       nested: this.matchFrame >= 0,
       open: true,
+      openEdit: undefined,
       closeEdit: this.b.edits.length,
       chargedAt: this.b.content,
     };
@@ -368,6 +428,7 @@ export class Picks {
 
   /** Hands out every pending occurrence, in the order recorded: source order, ancestors first. */
   flush(): void {
+    this.stringWaits = false;
     if (this.pending.length === 0) return;
     for (const held of this.pending) {
       if (typeof held === "function") held();
@@ -392,7 +453,7 @@ export class Picks {
     this.onDelivery();
   }
 
-  matchOf(occurrence: Readonly<Occurrence>, value: unknown): Match {
+  matchOf(occurrence: Readonly<Occurrence>, value: unknown): AzaJsonMatch {
     return {
       value,
       path: occurrence.path,
@@ -415,32 +476,32 @@ export class Picks {
     return this.matchFrame < 0 ? undefined : this.openMatches[this.matchFrame];
   }
 
-  outcome(match: Match, scanner: Pick<Scanner, "cutAt">): Outcome<Match, never> {
+  outcome(
+    match: AzaJsonMatch,
+    scanner: Pick<Scanner, "cutAt" | "limitedAt">,
+  ): Outcome<AzaJsonMatch, never> {
     // Selection owns match completion so ordinary recovery retains none of this projection.
-    // Only a cut at or below a match's path makes that match incomplete.
-    // Other matches closed before the cut; deliveries from an open root have no cut yet.
-    let cut = scanner.cutAt(match.valueIndex);
-    if (cut !== undefined) {
-      if (match.path.length > cut.path.length) cut = undefined;
-      else
-        for (let i = 0; i < match.path.length; i++) {
-          if (match.path[i] !== cut.path[i]) {
-            cut = undefined;
-            break;
-          }
-        }
-    }
-    return success(match, cut);
+    // Only a cut or limit at or below a match's path touches that match; other matches closed
+    // before the cut, and deliveries from an open root have no cut yet.
+    const inside = (path: AzaJsonSourcePath): boolean =>
+      match.path.length <= path.length && match.path.every((key, i) => key === path[i]);
+    const cut = scanner.cutAt(match.valueIndex);
+    const limited = scanner.limitedAt(match.valueIndex)?.filter((entry) => inside(entry.path));
+    return success(
+      match,
+      cut !== undefined && inside(cut.path) ? cut : undefined,
+      limited !== undefined && limited.length > 0 ? limited : undefined,
+    );
   }
 
   /** The matches gathered and not yet delivered, as they would have been delivered: what a failed root still holds. */
-  recovery(): Match[] {
-    const matches: Match[] = [];
+  recovery(): AzaJsonMatch[] {
+    const matches: AzaJsonMatch[] = [];
     this.recoverInto(matches, 0, Infinity);
     return matches;
   }
 
-  retainDeliveries(matches: Match[], root: number | "open"): void {
+  retainDeliveries(matches: AzaJsonMatch[], root: number | "open"): void {
     // Iteration can stop between matches; keep its unread suffix in the recovery owner.
     this.unread = matches.length === 0 ? undefined : { matches, at: 0, root };
   }
@@ -456,7 +517,7 @@ export class Picks {
     return this.unread?.root;
   }
 
-  recoverInto(matches: Match[], from: number, units: number): number | undefined {
+  recoverInto(matches: AzaJsonMatch[], from: number, units: number): number | undefined {
     // Sync and stopped async recovery use the same membership and record construction.
     // Charge skipped fragment callbacks too, so a sparse selection cannot hide an unbounded walk.
     const unread = this.unread;
@@ -465,7 +526,7 @@ export class Picks {
     let left = units;
     for (; from < count && left > 0; from++) {
       if (unread !== undefined && from < remaining) {
-        matches.push(unread.matches[unread.at + from] as Match);
+        matches.push(unread.matches[unread.at + from] as AzaJsonMatch);
         left--;
         continue;
       }
@@ -589,14 +650,13 @@ export class Picks {
    * `value()` matches a root scalar. Otherwise steps the matcher down and back up, so the matcher is
    * where it was.
    */
-  selectedSlot(): { path: SourcePath; hits: readonly number[] } | undefined {
+  selectedSlot(): { path: AzaJsonSourcePath; hits: readonly number[] } | undefined {
     const b = this.b;
     const parent = b.stack.length - 1;
     if (parent < 0) {
       const root = this.selection.placement();
-      return root.skipped || root.hits === undefined
-        ? undefined
-        : { path: Object.freeze([]), hits: root.hits };
+      const hits = this.selection.untested(root.hits);
+      return root.skipped || hits === undefined ? undefined : { path: Object.freeze([]), hits };
     }
     if (b.modes[parent] === DEAD) return undefined;
     const label = b.kinds[parent] === IN_ARRAY ? (b.counts[parent] as number) : b.keys[parent];
@@ -604,7 +664,9 @@ export class Picks {
     this.selection.descend(label);
     const placement = this.selection.placement();
     this.selection.ascend();
-    if (placement.skipped || placement.hits === undefined) return undefined;
-    return { path: Object.freeze(b.pathTo(label)), hits: placement.hits };
+    // An unfinished string is never shown under a value test: it may still fail it.
+    const hits = this.selection.untested(placement.hits);
+    if (placement.skipped || hits === undefined) return undefined;
+    return { path: Object.freeze(b.pathTo(label)), hits };
   }
 }

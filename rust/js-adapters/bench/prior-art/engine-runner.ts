@@ -4,10 +4,10 @@
 
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { ANY, parse, parseMany } from "../../dist/index.js";
-import { ANY as ENGINE_ANY } from "../../src/selector";
+import { ANY, parse, parseMany } from "../../../../dist/index.js";
+import { ANY as ENGINE_ANY } from "../../../../src/selector";
 import type { EngineParseOutcome, EngineStreamItem } from "../../src/engine-wire";
-import { estimate } from "../estimator.ts";
+import { estimate } from "../../../../bench/estimator.ts";
 import { loadEngine } from "./engine-load";
 import { ENGINE_MODES, engineModeOf } from "./engine-routes";
 

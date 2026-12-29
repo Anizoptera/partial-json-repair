@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { DecodedFragmentsFeature } from "./types";
+import type { AzaJsonDecodedFragmentsFeature } from "./types";
 import type { DecodedFragmentsImplementation, FilterFactory } from "./selection-feature";
 import type { Picks } from "./picks";
 import type { DecodedPicks } from "./decoded-picks";
 import { FragmentPicksConstructor } from "./decoded-picks";
-import type { SourcePath } from "./types";
+import type { AzaJsonSourcePath } from "./types";
 import { isExactNumber } from "./exact-number";
 import { fragmentPositions } from "./positions";
 
@@ -31,7 +31,7 @@ const decodedPicksClass = (): new (
 
     private start(
       id: number,
-      path: SourcePath,
+      path: AzaJsonSourcePath,
       selectors: readonly number[],
       scalar: "string" | "number" | "literal",
     ): void {
@@ -62,6 +62,8 @@ const decodedPicksClass = (): new (
       if (streamed !== undefined) {
         this.fragmentData(v as string);
         this.fragment = undefined;
+        // Pieces cleaned earlier; the reader reported a cleaned tail with the value itself.
+        if (streamed.unsafe === true) this.b.repair("unsafe-text", at);
         this.out.push({
           kind: "end",
           id: streamed.id,
@@ -113,4 +115,4 @@ const decodedFeature = (): DecodedFragmentsImplementation => {
 };
 
 /** Deliver selected decoded scalar contents incrementally without retaining each complete string. */
-export const decodedFragments: DecodedFragmentsFeature = /* @__PURE__ */ decodedFeature();
+export const decodedFragments: AzaJsonDecodedFragmentsFeature = /* @__PURE__ */ decodedFeature();

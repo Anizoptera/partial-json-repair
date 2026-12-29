@@ -8,31 +8,34 @@ import { spanOf } from "./parser-outcome";
 import type { Scanner } from "./scan-contract";
 import type { ScanDiagnostics } from "./scan-diagnostics";
 import type {
-  ConfigurationFailure,
-  Diagnostics,
-  DiagnosticsFeature,
-  DiagnosticsSettings,
-  Input,
-  ParseError,
-  Repair,
-  RepairKind,
-  Span,
+  AzaJsonConfigurationFailure,
+  AzaJsonDiagnostics,
+  AzaJsonDiagnosticsFeature,
+  AzaJsonDiagnosticsSettings,
+  AzaJsonInput,
+  AzaJsonParseError,
+  AzaJsonRepair,
+  AzaJsonRepairKind,
+  AzaJsonSpan,
 } from "./types";
 import type { ReaderResult, WholeInputReader } from "./whole-reader";
 import { REPAIR_PENALTY } from "./types";
 import { configurationError } from "./configuration-error";
 import { RootLog } from "./root-log";
+import type { PenaltyCounts } from "./confidence";
+import { confidenceFromCounts, countPenalty, rememberPenaltyCounts } from "./confidence";
 
 // Released roots have no report totals; default scans must not retain this report-only state.
 const NO_TALLY: Tally = /* @__PURE__ */ Object.freeze({
   repairs: 0,
   errors: 0,
   certainty: 1,
+  penalties: undefined,
   overflow: undefined,
 });
 
 // Empty reports belong to the imported feature too; unreported failures must retain no report data.
-const CLEAN_DIAGNOSTICS: Diagnostics = /* @__PURE__ */ Object.freeze({
+const CLEAN_DIAGNOSTICS: AzaJsonDiagnostics = /* @__PURE__ */ Object.freeze({
   repairs: /* @__PURE__ */ Object.freeze([]),
   errors: /* @__PURE__ */ Object.freeze([]),
   counts: /* @__PURE__ */ Object.freeze({ repairs: 0, errors: 0 }),
@@ -49,24 +52,25 @@ const CLEAN_DIAGNOSTICS: Diagnostics = /* @__PURE__ */ Object.freeze({
  * force when it was taken and a rewind restores it by reference. `keys` has a null prototype: the keys
  * counted are `__proto__` and its kin.
  */
-export type Overflow = Readonly<Partial<Record<RepairKind, number>>> & {
+export type Overflow = Readonly<Partial<Record<AzaJsonRepairKind, number>>> & {
   readonly keys: Readonly<Record<string, number>>;
 };
 
 // Metrics needs capped repairs without adding a public field to every report. Weak keys keep this
 // accounting alive only as long as its report; the imported diagnostics feature owns projection.
-const OVERFLOW = /* @__PURE__ */ new WeakMap<Diagnostics, Overflow>();
+const OVERFLOW = /* @__PURE__ */ new WeakMap<AzaJsonDiagnostics, Overflow>();
 
 /** Repairs beyond the entry cap that a metrics consumer must still count. */
-export const overflowOf = (report: Diagnostics): Overflow | undefined => OVERFLOW.get(report);
+export const overflowOf = (report: AzaJsonDiagnostics): Overflow | undefined =>
+  OVERFLOW.get(report);
 
 /** One delivery's overflow delta; earlier deliveries of the same root already counted the rest. */
 const overflowDelta = (now: Overflow, before: Overflow | undefined): Overflow => {
   if (before === undefined) return now;
   const keys = Object.create(null) as Record<string, number>;
   for (const [key, n] of Object.entries(now.keys)) keys[key] = n - (before.keys[key] ?? 0);
-  const delta: Partial<Record<RepairKind, number>> & { keys: typeof keys } = { keys };
-  for (const kind of Object.keys(now) as (RepairKind | "keys")[])
+  const delta: Partial<Record<AzaJsonRepairKind, number>> & { keys: typeof keys } = { keys };
+  for (const kind of Object.keys(now) as (AzaJsonRepairKind | "keys")[])
     if (kind !== "keys") delta[kind] = (now[kind] ?? 0) - (before[kind] ?? 0);
   return delta;
 };
@@ -77,16 +81,16 @@ const project = (
   opts: ResolvedOptions,
   valueIndex: number,
   cursor: LogCursor,
-): Diagnostics => {
+): AzaJsonDiagnostics => {
   const repairLog = scanner.repairs ?? CLEAN_DIAGNOSTICS.repairs;
   const errorLog = scanner.errors ?? CLEAN_DIAGNOSTICS.errors;
-  const repairs: Repair[] = [];
+  const repairs: AzaJsonRepair[] = [];
   for (let r = repairLog[cursor.repair]; r?.valueIndex === valueIndex;) {
     repairs.push(r);
     cursor.repair++;
     r = repairLog[cursor.repair];
   }
-  const errors: ParseError[] = [];
+  const errors: AzaJsonParseError[] = [];
   for (let e = errorLog[cursor.error]; e?.valueIndex === valueIndex;) {
     errors.push(e);
     cursor.error++;
@@ -94,7 +98,7 @@ const project = (
   }
   const tally = scanner.tallyAt?.(valueIndex) ?? NO_TALLY;
   const counts = { repairs: tally.repairs, errors: tally.errors };
-  const report: Diagnostics = {
+  const report: AzaJsonDiagnostics = {
     repairs,
     errors,
     counts,
@@ -110,6 +114,7 @@ const project = (
     laterValues: CLEAN_DIAGNOSTICS.laterValues,
   };
   const overflow = tally.overflow;
+  if (tally.penalties !== undefined) rememberPenaltyCounts(report, tally.penalties);
   if (overflow !== undefined) {
     const seen = cursor.overflowSeen?.index === valueIndex ? cursor.overflowSeen.counts : undefined;
     if (seen !== overflow) OVERFLOW.set(report, overflowDelta(overflow, seen));
@@ -123,7 +128,7 @@ const project = (
 const NO_KEYS: Readonly<Record<string, number>> = /* @__PURE__ */ (() =>
   Object.freeze(Object.create(null) as Record<string, number>))();
 
-const overflowed = (prev: Overflow | undefined, kind: RepairKind, key: string): Overflow => {
+const overflowed = (prev: Overflow | undefined, kind: AzaJsonRepairKind, key: string): Overflow => {
   // Keep immutable rewind snapshots in one object rather than allocate a wrapper per repair.
   const next = { ...prev, [kind]: (prev?.[kind] ?? 0) + 1, keys: prev?.keys ?? NO_KEYS };
   if (kind !== "dangerous-key") return next;
@@ -139,6 +144,7 @@ export type Tally = {
   readonly errors: number;
   /** `∏(1 - penalty)` over every repair of the root. */
   readonly certainty: number;
+  readonly penalties: PenaltyCounts | undefined;
   readonly overflow: Overflow | undefined;
 };
 
@@ -153,8 +159,8 @@ export type Tally = {
  * because the entry cap bounds the two logs together.
  */
 export class Report {
-  readonly repairs = new RootLog<Repair>();
-  readonly errors = new RootLog<ParseError>();
+  readonly repairs = new RootLog<AzaJsonRepair>();
+  readonly errors = new RootLog<AzaJsonParseError>();
   /** Entries retained for the root in progress, both logs together. */
   private retained = 0;
   /**
@@ -163,7 +169,11 @@ export class Report {
    * not raise the score. A rewind restores both from its mark.
    */
   repairCount = 0;
-  certainty = 1;
+  private penalties: PenaltyCounts | undefined = undefined;
+
+  get certainty(): number {
+    return confidenceFromCounts(this.penalties);
+  }
   /** In-scope errors of the root in progress, stored or not. */
   errorCount = 0;
   /** Repairs of the root in progress counted past the cap; `undefined` until the first one. */
@@ -195,9 +205,9 @@ export class Report {
    * the score; `key` names the blocked key a dangerous-key repair overflows under. Entry construction
    * belongs to the imported report so callers without diagnostics retain no repair-entry constructor.
    */
-  recordRepair(kind: RepairKind, at: number, key: string, build: Builder): void {
+  recordRepair(kind: AzaJsonRepairKind, at: number, key: string, build: Builder): void {
     this.repairCount++;
-    this.certainty *= 1 - REPAIR_PENALTY[kind];
+    this.penalties = countPenalty(this.penalties, REPAIR_PENALTY[kind]);
     if (this.retained >= this.maxEntries) {
       // Counted, not stored: the count must survive the cap, and a rewind must take it back.
       this.overflow = overflowed(this.overflow, kind, key);
@@ -224,7 +234,7 @@ export class Report {
   markInto(into: Mark): void {
     into.r = this.repairs.end;
     into.c = this.repairCount;
-    into.p = this.certainty;
+    into.p = this.penalties;
     into.o = this.overflow;
   }
 
@@ -232,7 +242,7 @@ export class Report {
   rewind(mark: Mark): void {
     this.retained -= this.repairs.truncate(mark.r);
     this.repairCount = mark.c;
-    this.certainty = mark.p;
+    this.penalties = mark.p;
     this.overflow = mark.o;
   }
 
@@ -251,7 +261,7 @@ export class Report {
     const tally = this.live();
     this.retained = 0;
     this.repairCount = 0;
-    this.certainty = 1;
+    this.penalties = undefined;
     this.errorCount = 0;
     this.overflow = undefined;
     return tally;
@@ -263,6 +273,7 @@ export class Report {
       repairs: this.repairCount,
       errors: this.errorCount,
       certainty: this.certainty,
+      penalties: this.penalties,
       overflow: this.overflow,
     };
   }
@@ -279,7 +290,7 @@ export class Report {
  * readers.
  */
 function* later(
-  input: Input,
+  input: AzaJsonInput,
   result: ReaderResult,
   rescan: () => WholeInputReader | undefined,
 ): Generator<void, void> {
@@ -299,7 +310,7 @@ function* later(
   const reader = rescan();
   if (reader === undefined) return;
   const cap = result.options.diagnostics.maxEntries;
-  const spans: Span[] = [];
+  const spans: AzaJsonSpan[] = [];
   try {
     while (true) {
       const step = reader.next();
@@ -330,19 +341,23 @@ function* later(
 }
 
 /** What the core calls on the `diagnostics` feature it was handed: the only route to `Report`. */
-export type ReportFeature = DiagnosticsFeature & {
-  readonly empty: Diagnostics;
+export type ReportFeature = AzaJsonDiagnosticsFeature & {
+  readonly empty: AzaJsonDiagnostics;
   readonly open: (owner: Pick<ScanDiagnostics, "build" | "ledger">) => Report;
   readonly project: typeof project;
   readonly later: typeof later;
 };
 
-/** The report entry cap when none is set: `maxDiagnostics`' default before features were imports. */
-const MAX_ENTRIES = 1000;
+/**
+ * The report entry cap when none is set. A cap protects the caller's memory, so it sits far above
+ * what a large damaged document produces (one repair per single-quoted string of a big object easily
+ * passes a thousand) and stops only a runaway report.
+ */
+const MAX_ENTRIES = 1_000_000;
 const SCOPES: ReadonlySet<unknown> = /* @__PURE__ */ new Set(["all", "selected"]);
 const SETTINGS: ReadonlySet<string> = /* @__PURE__ */ new Set(["maxEntries", "scope"]);
 
-const settingsFailure = (field: string, reason: ConfigurationFailure["reason"]): TypeError =>
+const settingsFailure = (field: string, reason: AzaJsonConfigurationFailure["reason"]): TypeError =>
   configurationError({ kind: "invalid-options", field: `diagnostics.${field}`, reason });
 
 /**
@@ -351,8 +366,11 @@ const settingsFailure = (field: string, reason: ConfigurationFailure["reason"]):
  * from this one's settings plus the given ones, so settings layer the way option objects do.
  * Frozen, because one value is shared by every call that passes it.
  */
-const configured = (maxEntries: number, scope: DiagnosticsSettings["scope"]): ReportFeature => {
-  const derive = (settings: DiagnosticsSettings): DiagnosticsFeature => {
+const configured = (
+  maxEntries: number,
+  scope: AzaJsonDiagnosticsSettings["scope"],
+): ReportFeature => {
+  const derive = (settings: AzaJsonDiagnosticsSettings): AzaJsonDiagnosticsFeature => {
     if (typeof settings !== "object" || settings === null || Array.isArray(settings))
       throw settingsFailure("settings", "object");
     for (const key of Object.getOwnPropertyNames(settings))
@@ -383,4 +401,7 @@ const configured = (maxEntries: number, scope: DiagnosticsSettings["scope"]): Re
  * The report feature: pass it as `{ diagnostics }`, or call it for other settings. Built by a pure
  * factory call so importing the package does no work for it and a bundler drops it when unused.
  */
-export const diagnostics: DiagnosticsFeature = /* @__PURE__ */ configured(MAX_ENTRIES, undefined);
+export const diagnostics: AzaJsonDiagnosticsFeature = /* @__PURE__ */ configured(
+  MAX_ENTRIES,
+  undefined,
+);

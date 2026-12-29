@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { numberKind, wordValue, WORD_TEXT, SOURCE_VALUE } from "./bare-values";
-import { ST_KEY, QUOTE, APOSTROPHE, isLiteralPrefix } from "./chars";
-import type { Cut, SourceFragmentsFeature } from "./types";
+import { ST_KEY, QUOTE, APOSTROPHE } from "./chars";
+import { cutLiteral } from "./literal";
+import type { AzaJsonCut, AzaJsonSourceFragmentsFeature } from "./types";
 import type { NumberDrain, WordDrain } from "./lexical-window";
 import { StreamScalarReader } from "./stream-scalars";
-import type { ScalarRead, QuotedSource } from "./scalar-reader";
+import type { ScalarRead, QuotedSource } from "./quoted-reader";
 import type { ScanCursor } from "./scan-cursor";
 import type { ScanDiagnostics } from "./scan-diagnostics";
 import type { ResolvedOptions } from "./options";
@@ -68,7 +69,7 @@ const sourceFeature = (): SourceFragmentsImplementation => {
     override readWord(
       state: number,
       depth: number,
-      prefix?: string,
+      prefix?: string | null,
       prefixStart?: number,
     ): ScalarRead<string> {
       this.begin(state);
@@ -124,15 +125,33 @@ const sourceFeature = (): SourceFragmentsImplementation => {
       const candidate = this.picks.candidate;
       const ends =
         this.cursor.atEnd && this.cursor.pos === this.cursor.length && !this.picks.trailingSpace;
-      if (ends && candidate !== undefined && isLiteralPrefix(candidate)) return this.cutToken("");
-      const value = wordValue(this.cursor.window, this.diagnostics, this.opts, candidate, depth);
+      const found =
+        ends && candidate !== undefined && candidate !== ""
+          ? cutLiteral(candidate, depth > 0)
+          : undefined;
+      if (found === "undecided") return this.cutToken("");
+      const value = wordValue(
+        this.cursor.window,
+        this.diagnostics,
+        this.opts,
+        candidate,
+        depth,
+        ends,
+      );
       this.picks.scalar = value === WORD_TEXT || typeof value === "string" ? "string" : "literal";
       if (ends && this.picks.scalar === "string")
         this.cutValue("string", this.diagnostics.build.path(), "");
+      // A literal the end cut short (`tru`): its source is delivered, and the cut names the guess.
+      else if (typeof found === "object" && found.cut && candidate !== undefined)
+        this.cutValue("literal", this.diagnostics.build.path(), candidate);
       return { status: "done", value: SOURCE_VALUE, quoted: false };
     }
 
-    protected override cutValue(kind: "string" | "number", path: Cut["path"], text: string): void {
+    protected override cutValue(
+      kind: "string" | "number" | "discarded" | "literal",
+      path: AzaJsonCut["path"],
+      text: string,
+    ): void {
       super.cutValue(
         this.picks.streaming ? (this.picks.scalar === "string" ? "string" : kind) : kind,
         path,
@@ -166,4 +185,4 @@ const sourceFeature = (): SourceFragmentsImplementation => {
 };
 
 /** Deliver selected scalar source text without constructing its complete recovered value. */
-export const sourceFragments: SourceFragmentsFeature = /* @__PURE__ */ sourceFeature();
+export const sourceFragments: AzaJsonSourceFragmentsFeature = /* @__PURE__ */ sourceFeature();

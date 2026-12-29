@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { NATIVE_TARGETS } from "../../src/native-targets";
+import { NATIVE_TARGETS } from "../src/native-targets";
 
 type MatrixRecord = {
   readonly routes: readonly string[];
@@ -72,7 +72,14 @@ if (mode === "host") {
     environment,
   );
   run(
-    [process.execPath, "scripts/rust/check-native.ts", "--target", target.id, "--record", record],
+    [
+      process.execPath,
+      "rust/js-adapters/scripts/check-native.ts",
+      "--target",
+      target.id,
+      "--record",
+      record,
+    ],
     environment,
   );
 } else if (mode === "reconcile") {

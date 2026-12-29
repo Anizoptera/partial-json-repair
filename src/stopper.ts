@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop, signalFailures } from "./stop-signal";
 
 /**
@@ -8,7 +8,7 @@ import { readStop, signalFailures } from "./stop-signal";
  * same way. `closing` tells the two apart afterwards: an abort yields a final `aborted` item, a
  * close yields nothing more.
  */
-export class Stopper implements StopSignal {
+export class Stopper implements AzaJsonStopSignal {
   private stopped = false;
   protected detached = false;
   reason: unknown;
@@ -18,7 +18,7 @@ export class Stopper implements StopSignal {
     this.observeAbort(this.outer);
   };
 
-  constructor(private outer: StopSignal | undefined) {
+  constructor(private outer: AzaJsonStopSignal | undefined) {
     try {
       // A known stop needs no host subscription; setup must not replace cancellation with failure.
       const stopped = readStop(outer);
@@ -53,7 +53,7 @@ export class Stopper implements StopSignal {
     return this.stopped;
   }
 
-  protected observeAbort(signal?: StopSignal): void {
+  protected observeAbort(signal?: AzaJsonStopSignal): void {
     if (this.stopped) return;
     let reason: unknown;
     try {

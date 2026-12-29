@@ -52,7 +52,15 @@ jobs:
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
         with:
           deno-version-file: .tool-versions
+      # `rust:check` resolves the pin in `rust/rust-toolchain.toml` through `rustup which`, which
+      # never installs it; the runner ships rustup, and this installs the pinned toolchain from there.
+      - run: rustup toolchain install
+        working-directory: rust
       - run: bun install --frozen-lockfile
+      # `explorer:check` (in the --commit profile) drives the report page in the headless Chromium
+      # build the pinned playwright-core expects; --with-deps adds the system libraries it loads.
+      - if: matrix.profile == '--commit'
+        run: ./node_modules/.bin/playwright-core install --with-deps --only-shell chromium
       - run: bun run check "$PROFILE"
         env:
           PROFILE: ${{ matrix.profile }}

@@ -2,14 +2,13 @@
 
 /** Load the shared native protocol through Bun's synchronous FFI boundary. */
 
-import { encodeEngineConfiguration } from "./engine-configuration";
+import { encodeDefaultEngineConfiguration } from "./engine-configuration";
 import { createFfiBinding } from "./ffi-binding";
 import type { FfiSymbols } from "./ffi-binding";
 import { FFI_SIGNATURES } from "./ffi-signatures";
 import { NativeEngine } from "./native-engine";
 import type { NativeEngineLoadFailure } from "./native-engine";
-import { DEFAULT_OPTIONS } from "./options";
-import type { Result } from "./types";
+import type { AzaJsonResult as Result } from "../../../src/types";
 
 type BunPointer = bigint | number | null;
 type BunLibrary = { readonly symbols: FfiSymbols<BunPointer>; close(): void };
@@ -54,7 +53,7 @@ export const loadBunFfi = (path: string | URL): Result<NativeEngine, NativeEngin
         library.symbols,
         memory,
         (length) => length,
-        encodeEngineConfiguration(DEFAULT_OPTIONS),
+        encodeDefaultEngineConfiguration(),
         library,
         () => {
           library.close();

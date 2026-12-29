@@ -133,7 +133,11 @@ describe("native route ladder", () => {
 
     expect(selected).toEqual({
       ok: false,
-      failure: { kind: "native-engine-load-failed", reason: "teardown" },
+      failure: {
+        kind: "native-engine-load-failed",
+        reason: "teardown",
+        cause: failure("initialization"),
+      },
     });
     expect(laterAttempted).toBe(false);
   });

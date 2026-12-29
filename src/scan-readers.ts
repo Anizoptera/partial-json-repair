@@ -7,7 +7,7 @@ import type { Scanner, ScanEnd, ScanResult } from "./scan-contract";
 import type { FinishedRoot } from "./root-log";
 import type { ScanCursor } from "./scan-cursor";
 import type { Limit, ScanDiagnostics, Verdict } from "./scan-diagnostics";
-import type { Cut } from "./types";
+import type { AzaJsonCut } from "./types";
 
 // Only the full internal collector needs empty logs; ordinary scanner readers keep no report state.
 const NO_ENTRIES: readonly never[] = /* @__PURE__ */ Object.freeze([]);
@@ -80,7 +80,9 @@ export const scanReaders = (
       return span;
     },
     rootInfoAt: (valueIndex: number): RootInfo | undefined => ledger.at(valueIndex)?.info,
-    cutAt: (valueIndex: number): Cut | undefined => ledger.at(valueIndex)?.cut,
+    cutAt: (valueIndex: number): AzaJsonCut | undefined => ledger.at(valueIndex)?.cut,
+    limitedAt: (valueIndex: number) => ledger.at(valueIndex)?.limited,
+    openLimited: () => scalars.openLimited,
     verdictAt: (valueIndex: number): Verdict | undefined => diagnostics.verdictAt(valueIndex),
     scanCompleteAt: (valueIndex: number): boolean => diagnostics.scanCompleteAt(valueIndex),
     tallyAt: diagnostics.report?.tallyAt,

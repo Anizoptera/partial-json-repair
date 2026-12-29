@@ -19,14 +19,38 @@ from importlib.metadata import version
 import json_repair
 
 
-def same(a, b):
-    if type(a) is not type(b):
-        return False
-    if isinstance(a, list):
-        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict):
-        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
-    return a == b
+# The first place `got` differs from `want`, spelled as same-value.ts `seenDifference` spells
+# it, so a Python cell's hover answers "differs how?" in the same words as a JS cell's.
+def difference(want, got, path="$"):
+    if type(want) is not type(got):
+        return f"{path}: source {preview(want)}, got {preview(got)}"
+    if isinstance(want, list):
+        for i in range(max(len(want), len(got))):
+            if i >= len(got):
+                return f"{path}[{i}]: source {preview(want[i])}, got nothing"
+            if i >= len(want):
+                return f"{path}[{i}]: source nothing, got {preview(got[i])}"
+            found = difference(want[i], got[i], f"{path}[{i}]")
+            if found:
+                return found
+        return None
+    if isinstance(want, dict):
+        for k in want:
+            if k not in got:
+                return f"{path}.{k}: source {preview(want[k])}, got nothing"
+            found = difference(want[k], got[k], f"{path}.{k}")
+            if found:
+                return found
+        for k in got:
+            if k not in want:
+                return f"{path}.{k}: source nothing, got {preview(got[k])}"
+        return None
+    return None if want == got else f"{path}: source {preview(want)}, got {preview(got)}"
+
+
+def preview(value):
+    text = json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 40 else text[:39] + "…"
 
 
 def estimate_ns(fn):
@@ -69,21 +93,29 @@ def estimate_ns(fn):
 def main():
     received = json.load(sys.stdin)
     cases, wants = received["cases"], received["wants"]
+    # Each recorded reader's owed documents (`inspection-scope.ts` `owedBy`): the record, not this
+    # file, decides what is timed. A reader with no record runs everything, so the audit reports it.
+    owed = received["owed"]
     subjects = {"json": json.loads, "json_repair": json_repair.loads}
     rates = {}
     for name, fn in subjects.items():
         cells = {}
         for case, text in cases.items():
+            if name in owed and case not in owed[name]:
+                continue
             try:
                 got = fn(text)
-            except Exception as error:  # a refusal is a missing cell, not a crash of the runner
+            except Exception as error:
+                line = f"{type(error).__name__}: {error}".split("\n", 1)[0][:120]
+                cells[case] = {"verdict": "call failed", "seen": line}
                 print(f"{name} {case}: {type(error).__name__}", file=sys.stderr)
                 continue
-            if not same(got, wants[case]):
+            seen = difference(wants[case], got)
+            if seen:
+                cells[case] = {"verdict": "answer differs", "seen": seen}
                 print(f"{name} {case}: value differs from oracle; no rate", file=sys.stderr)
                 continue
-            # MB/s over UTF-16 code units, the unit every JavaScript row divides by.
-            size = len(text.encode("utf-16-le")) / 2 / 1024 / 1024
+            size = len(text.encode("utf-8")) / 1024 / 1024
             cells[case] = size / (estimate_ns(lambda: fn(text)) / 1e9)
         rates[name] = cells
     v = sys.version_info

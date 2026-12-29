@@ -1,0 +1,642 @@
+//! Fills a type straight from clean input: each value goes to its field as it is read.
+//!
+//! It answers only what the recovering route would answer the same way and refuses everything else
+//! (damage, malformed UTF-8, a lone surrogate, a struct from an array, a repeated field), without
+//! saying why: that route then reads the input again and names the failure and its path.
+
+use core::fmt;
+
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
+    VariantAccess, Visitor, value::StrDeserializer,
+};
+
+use crate::yy::{
+    Kind,
+    on_demand::{Allowed, OnDemand, Text, read_with},
+};
+
+/// `None` where the recovering route has to answer.
+pub(super) fn fill<'de, T: serde::Deserialize<'de>>(
+    input: &'de [u8],
+    allowed: Allowed,
+) -> Option<T> {
+    read_with(input, allowed, |from| {
+        T::deserialize(Filling { from, input }).ok()
+    })
+}
+
+/// The type refused the value, or this reader did.
+#[derive(Debug)]
+pub(super) struct Refused;
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("refused")
+    }
+}
+
+impl serde::de::StdError for Refused {}
+
+impl serde::de::Error for Refused {
+    fn custom<M: fmt::Display>(_: M) -> Self {
+        Self
+    }
+}
+
+/// The next value of the input.
+struct Filling<'r, 't, 'de> {
+    from: &'r mut OnDemand<'t, 'de>,
+    input: &'de [u8],
+}
+
+impl<'t, 'de> Filling<'_, 't, 'de> {
+    #[inline]
+    fn next(&mut self) -> Filling<'_, 't, 'de> {
+        Filling {
+            from: self.from,
+            input: self.input,
+        }
+    }
+
+    /// A number for a target that names no float: a whole double arrives as the integer it is, so
+    /// `1e2` fills the same field in clean and in damaged input.
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "whole and within 2^53: the casts are exact"
+    )]
+    fn number<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        const EXACT: f64 = 9_007_199_254_740_992.0;
+        let (kind, bits, at) = self.from.number().ok_or(Refused)?;
+        match kind {
+            Kind::Uint => return visitor.visit_u64(bits),
+            Kind::Int => return visitor.visit_i64(bits.cast_signed()),
+            _ => {}
+        }
+        let double = f64::from_bits(bits);
+        if crate::number::has_fraction(double) || (double == 0.0 && double.is_sign_negative()) {
+            return visitor.visit_f64(double);
+        }
+        // Past 2^53 the source may hold digits this double lost, and only its text tells.
+        if double.abs() >= EXACT {
+            return large(&self.input[at..], double, visitor);
+        }
+        if double < 0.0 {
+            visitor.visit_i64(double as i64)
+        } else {
+            visitor.visit_u64(double as u64)
+        }
+    }
+
+    #[inline]
+    fn string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        match self.from.text().ok_or(Refused)? {
+            Text::Lent(text) => visitor.visit_borrowed_str(text),
+            Text::Unescaped(text) => visitor.visit_str(text),
+        }
+    }
+
+    /// The items or members up to `close`. Those the visitor leaves are read too: what follows
+    /// stands behind them.
+    #[inline]
+    fn container<T>(
+        self,
+        close: u8,
+        visit: impl FnOnce(&mut Contents<'_, 't, 'de>) -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
+        self.from.enter().ok_or(Refused)?;
+        let mut contents = Contents {
+            next: self,
+            close,
+            first: true,
+            ended: false,
+            owes_value: false,
+        };
+        let value = visit(&mut contents)?;
+        if contents.ended {
+            return Ok(value);
+        }
+        contents.pass_rest()?;
+        Ok(value)
+    }
+
+    fn passes(&mut self, word: &[u8; 4]) -> Result<(), Refused> {
+        self.from.word(word).then_some(()).ok_or(Refused)
+    }
+}
+
+/// A whole number past what every double holds, as the recovering route hands it over: the double
+/// where that is the number, else the narrowest integer, else the digits.
+#[cold]
+fn large<'de, V: Visitor<'de>>(from: &[u8], double: f64, visitor: V) -> Result<V::Value, Refused> {
+    if let Some(len) = crate::number::lost_integer(from, double)
+        && let Ok(text) = core::str::from_utf8(&from[..len])
+    {
+        return super::visit_exact(super::Text::Transient(text), visitor).map_err(|_| Refused);
+    }
+    let digits = |b: &u8| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E');
+    let to = from.iter().position(|b| !digits(b)).unwrap_or(from.len());
+    let text = partial_json_repair_kernels::utf8_text(&from[..to]).ok_or(Refused)?;
+    if crate::number::keeps(text, double) {
+        super::visit_double(double, visitor)
+    } else {
+        super::visit_exact(super::Text::Transient(text), visitor)
+    }
+    .map_err(|_| Refused)
+}
+
+impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
+    type Error = Refused;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Refused> {
+        match self.from.peek() {
+            b'"' => self.string(visitor),
+            b'-' | b'0'..=b'9' => self.number(visitor),
+            b'{' => self.container(b'}', |members| visitor.visit_map(members)),
+            b'[' => self.container(b']', |items| visitor.visit_seq(items)),
+            b't' => {
+                self.passes(b"true")?;
+                visitor.visit_bool(true)
+            }
+            b'f' if self.from.word_false() => visitor.visit_bool(false),
+            b'n' => {
+                self.passes(b"null")?;
+                visitor.visit_unit()
+            }
+            _ => Err(Refused),
+        }
+    }
+
+    /// The target names a double, so the nearest one is its answer whatever the source spelled.
+    #[inline]
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        if !matches!(self.from.peek(), b'-' | b'0'..=b'9') {
+            return self.deserialize_any(visitor);
+        }
+        match self.from.number().ok_or(Refused)? {
+            (Kind::Uint, bits, _) => visitor.visit_u64(bits),
+            (Kind::Int, bits, _) => visitor.visit_i64(bits.cast_signed()),
+            (_, bits, _) => visitor.visit_f64(f64::from_bits(bits)),
+        }
+    }
+
+    #[inline]
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        self.deserialize_f64(visitor)
+    }
+
+    #[inline]
+    fn deserialize_option<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Refused> {
+        if self.from.peek() == b'n' {
+            self.passes(b"null")?;
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
+        }
+    }
+
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        visitor.visit_newtype_struct(self)
+    }
+
+    #[inline]
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        if self.from.peek() != b'{' {
+            return Err(Refused);
+        }
+        self.container(b'}', |members| visitor.visit_map(members))
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        match self.from.peek() {
+            b'"' => {
+                let (Text::Lent(name) | Text::Unescaped(name)) = self.from.text().ok_or(Refused)?;
+                let name: StrDeserializer<'_, Refused> = name.into_deserializer();
+                visitor.visit_enum(name)
+            }
+            // `{"Name": data}`, and no other member.
+            b'{' => self.container(b'}', |members| {
+                let value = visitor.visit_enum(&mut *members)?;
+                match members.key(core::marker::PhantomData::<IgnoredAny>)? {
+                    None => Ok(value),
+                    Some(_) => Err(Refused),
+                }
+            }),
+            _ => Err(Refused),
+        }
+    }
+
+    #[inline]
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        self.from.skip().ok_or(Refused)?;
+        visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char str string bytes byte_buf identifier
+        unit unit_struct seq tuple tuple_struct map
+    }
+}
+
+/// What is left of an array or an object.
+struct Contents<'r, 't, 'de> {
+    next: Filling<'r, 't, 'de>,
+    close: u8,
+    first: bool,
+    ended: bool,
+    /// A key was read, and its value was not.
+    owes_value: bool,
+}
+
+impl<'de> Contents<'_, '_, 'de> {
+    #[inline]
+    fn follows(&mut self) -> Result<bool, Refused> {
+        if self.ended {
+            return Ok(false);
+        }
+        let more = self.next.from.follows(self.close, self.first);
+        let more = more.ok_or(Refused)?;
+        self.first = false;
+        self.ended = !more;
+        Ok(more)
+    }
+
+    #[inline]
+    fn take<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Refused> {
+        let taken = seed.deserialize(self.next.next());
+        if taken.is_err() {
+            // A visitor may swallow this and go on, from the middle of a value.
+            self.next.from.lose();
+        }
+        taken
+    }
+
+    /// The next item, with its end told by failing to read one: a comma may stand before it, and
+    /// asking that ahead of every item would cost every array.
+    #[inline]
+    fn item<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<Option<S::Value>, Refused> {
+        if !self.follows()? {
+            return Ok(None);
+        }
+        let mark = self.next.from.mark();
+        match seed.deserialize(self.next.next()) {
+            Ok(item) => Ok(Some(item)),
+            Err(_) if self.next.from.ends_behind_comma(mark, self.close) => {
+                self.ended = true;
+                Ok(None)
+            }
+            Err(refused) => {
+                self.next.from.lose();
+                Err(refused)
+            }
+        }
+    }
+
+    #[inline]
+    fn key<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<Option<S::Value>, Refused> {
+        if !self.follows()? {
+            return Ok(None);
+        }
+        if self.next.from.peek() != b'"' {
+            let mark = self.next.from.mark();
+            self.ended = self.next.from.ends_behind_comma(mark, self.close);
+            return if self.ended { Ok(None) } else { Err(Refused) };
+        }
+        self.owes_value = true;
+        self.take(seed).map(Some)
+    }
+
+    #[inline]
+    fn value<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Refused> {
+        self.owes_value = false;
+        self.next.from.colon().ok_or(Refused)?;
+        self.take(seed)
+    }
+
+    fn pass_rest(&mut self) -> Result<(), Refused> {
+        if self.owes_value {
+            self.value(core::marker::PhantomData::<IgnoredAny>)?;
+        }
+        let rest = core::marker::PhantomData::<IgnoredAny>;
+        if self.close == b'}' {
+            while self.key(rest)?.is_some() {
+                self.value(rest)?;
+            }
+        } else {
+            while self.item(rest)?.is_some() {}
+        }
+        Ok(())
+    }
+}
+
+impl<'de> SeqAccess<'de> for &mut Contents<'_, '_, 'de> {
+    type Error = Refused;
+
+    #[inline]
+    fn next_element_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<Option<S::Value>, Refused> {
+        self.item(seed)
+    }
+}
+
+impl<'de> MapAccess<'de> for &mut Contents<'_, '_, 'de> {
+    type Error = Refused;
+
+    #[inline]
+    fn next_key_seed<S: DeserializeSeed<'de>>(
+        &mut self,
+        seed: S,
+    ) -> Result<Option<S::Value>, Refused> {
+        self.key(seed)
+    }
+
+    #[inline]
+    fn next_value_seed<S: DeserializeSeed<'de>>(&mut self, seed: S) -> Result<S::Value, Refused> {
+        self.value(seed)
+    }
+}
+
+impl<'de> EnumAccess<'de> for &mut Contents<'_, '_, 'de> {
+    type Error = Refused;
+    type Variant = Self;
+
+    fn variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<(S::Value, Self), Refused> {
+        Ok((self.key(seed)?.ok_or(Refused)?, self))
+    }
+}
+
+impl<'de> VariantAccess<'de> for &mut Contents<'_, '_, 'de> {
+    type Error = Refused;
+
+    fn unit_variant(self) -> Result<(), Refused> {
+        Err(Refused)
+    }
+
+    fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value, Refused> {
+        self.value(seed)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value, Refused> {
+        self.next.from.colon().ok_or(Refused)?;
+        self.next.next().deserialize_any(visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        self.next.from.colon().ok_or(Refused)?;
+        self.next.next().deserialize_any(visitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Allowed, fill};
+    use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+    use serde_json::Value;
+
+    const STRICT: Allowed = Allowed {
+        max_depth: 1024,
+        utf8: true,
+        raw_controls: false,
+        trailing_commas: false,
+    };
+
+    fn strict<'de, T: serde::Deserialize<'de>>(input: &'de str) -> Option<T> {
+        fill(input.as_bytes(), STRICT)
+    }
+
+    /// Exact: bits, so a zero's sign too.
+    #[test]
+    fn numbers_are_those_of_serde_json() {
+        let numbers: Vec<String> = (0..400)
+            .map(|i| format!("-{i}.{:09}e-3", i * 7919))
+            .chain(["-0.0", "0", "18446744073709551616", "5e-324", "1e308"].map(String::from))
+            .collect();
+        let text = format!("[{}]", numbers.join(","));
+        let expected: Vec<f64> = serde_json::from_str(&text).unwrap();
+        let got: Vec<f64> = strict(&text).unwrap();
+        assert_eq!(got.len(), expected.len());
+        for (g, e) in got.iter().zip(&expected) {
+            assert_eq!(g.to_bits(), e.to_bits(), "{g} against {e}");
+        }
+    }
+
+    #[test]
+    fn text_is_lent_where_the_input_spells_it() {
+        let input = r#"{"plain":"a b","escaped":"a\nb"}"#;
+        let lent: BTreeMap<&str, Value> = strict(input).expect("keys without escapes");
+        assert_eq!(lent["escaped"], "a\nb");
+        assert!(
+            input
+                .as_bytes()
+                .as_ptr_range()
+                .contains(&lent.keys().next().unwrap().as_ptr())
+        );
+        assert!(strict::<BTreeMap<&str, &str>>(input).is_none());
+    }
+
+    /// Digits a double loses, and those it keeps, arrive as the recovering route hands them over.
+    #[test]
+    fn numbers_past_every_double_are_those_of_the_recovering_route() {
+        fn same<T: serde::de::DeserializeOwned + PartialEq + core::fmt::Debug>(text: &str) {
+            let parsed = crate::parse(text).expect("clean").value;
+            assert_eq!(
+                strict::<T>(text),
+                T::deserialize(parsed.root()).ok(),
+                "{text}"
+            );
+        }
+        for number in [
+            "9007199254740992.0",
+            "9007199254740993.0",
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+            "340282366920938463463374607431768211456",
+            "123456789012345678901234567890",
+            "123e45",
+            "1e22",
+            "1e23",
+            "-1e300",
+        ] {
+            for text in [format!("[{number}]"), format!("[ 1.5, {number} , \"é\"]")] {
+                same::<Value>(&text);
+                same::<Vec<serde::de::IgnoredAny>>(&text);
+                same::<Vec<String>>(&text);
+                same::<Vec<i128>>(&text);
+                same::<Vec<u64>>(&text);
+            }
+        }
+    }
+
+    /// What a visitor leaves is read past, and one that swallows a refusal does not get to answer.
+    #[test]
+    fn a_visitor_that_stops_early_leaves_nothing_behind() {
+        struct Firsts(Vec<u64>);
+        impl<'de> serde::Deserialize<'de> for Firsts {
+            fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+                struct Take;
+                impl<'de> serde::de::Visitor<'de> for Take {
+                    type Value = Firsts;
+                    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        f.write_str("numbers")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut items: A,
+                    ) -> Result<Firsts, A::Error> {
+                        let mut kept = Vec::new();
+                        while let Ok(Some(n)) = items.next_element() {
+                            kept.push(n);
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        Ok(Firsts(kept))
+                    }
+                }
+                from.deserialize_seq(Take)
+            }
+        }
+        let all: Vec<Firsts> = strict(r#"[[1,0,{"a":[2]},"]"],[3 ],[ ]]"#).expect("clean");
+        let kept: Vec<_> = all.into_iter().map(|firsts| firsts.0).collect();
+        assert_eq!(kept, [alloc::vec![1, 0], alloc::vec![3], alloc::vec![]]);
+        assert!(strict::<Vec<Firsts>>("[[1,[2,3],4]]").is_none());
+        assert!(
+            strict::<Vec<Firsts>>("[[0,\"a\tb\"]]").is_none(),
+            "strict in what is left"
+        );
+        assert!(strict::<Vec<Firsts>>("[[0,tru]]").is_none());
+    }
+
+    /// What nobody wants is checked like what is read, however deep and wherever its blocks end.
+    #[test]
+    fn an_ignored_value_is_checked_and_passed() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Wanted {
+            n: u8,
+        }
+        let deep = format!("{}1{}", "[{\"a\":".repeat(100), "}]".repeat(100));
+        let clean = [
+            "-0.5e+3",
+            "0",
+            "1e999",
+            "[]",
+            "{ }",
+            "[[],[ ],{},\"\"]",
+            r#"{"a":[true,false,null,{"b":"]}\"\\"}],"c":"\u00e9 \ud83d\ude00é"}"#,
+            &deep,
+        ];
+        let damaged = [
+            "",
+            "01",
+            "-",
+            "1.",
+            "1e",
+            ".5",
+            "tru",
+            "nul",
+            "fals",
+            "[1 2]",
+            "[1,]",
+            "{\"a\"}",
+            "{\"a\":1,}",
+            "{a:1}",
+            "[1}",
+            "\"\\x\"",
+            "\"\\u12g4\"",
+            "\"a\tb\"",
+            "\"a",
+            "[",
+            "]",
+        ];
+        for pad in 0..70 {
+            let pad = " ".repeat(pad);
+            let wrap = |value: &str| format!("{{\"x\":{pad}{value},\"y\":\"{pad}\",\"n\":7}}");
+            for value in clean {
+                assert_eq!(strict(&wrap(value)), Some(Wanted { n: 7 }), "{value}");
+                assert!(
+                    serde_json::from_str::<Wanted>(&wrap(value)).is_ok(),
+                    "{value}"
+                );
+            }
+            for value in damaged {
+                assert_eq!(strict::<Wanted>(&wrap(value)), None, "{value}");
+            }
+        }
+        let cut = &deep[..deep.len() - 1];
+        assert!(strict::<serde::de::IgnoredAny>(cut).is_none());
+        let shallow = Allowed {
+            max_depth: 199,
+            ..STRICT
+        };
+        assert!(fill::<serde::de::IgnoredAny>(deep.as_bytes(), shallow).is_none());
+    }
+
+    #[test]
+    fn what_the_recovering_route_answers_another_way_is_refused() {
+        for input in [
+            "[1,]",
+            "[1] x",
+            "{'a':1}",
+            "[\"a\tb\"]",
+            "[\"\\n\tb\"]",
+            "[\"\\ud800\"]",
+            "",
+            "[tru]",
+        ] {
+            assert!(strict::<Value>(input).is_none(), "{input:?}");
+        }
+        assert_eq!(strict::<Vec<u8>>("[1.0, 2e1]"), Some(alloc::vec![1, 20]));
+        assert_eq!(strict::<Value>("[\n\t\"a\\tb\"\n]").unwrap()[0], "a\tb");
+        let lenient = Allowed {
+            utf8: false,
+            raw_controls: true,
+            trailing_commas: true,
+            ..STRICT
+        };
+        let lent =
+            |input: &'static [u8]| fill::<Value>(input, lenient).map(|v| alloc::format!("{v}"));
+        assert_eq!(lent(b"[\"a\tb\"]").as_deref(), Some(r#"["a\tb"]"#));
+        assert_eq!(lent(b"[\"\xff\"]"), None);
+        assert_eq!(
+            lent(b"[[1 , ], {\"a\":[2,],\n} , ]").as_deref(),
+            Some(r#"[[1],{"a":[2]}]"#)
+        );
+        for damaged in [
+            "[,]",
+            "{,}",
+            "[1,,]",
+            "[1,}",
+            "[[1],",
+            "{\"a\":1,]",
+            "{\"a\",}",
+        ] {
+            assert_eq!(lent(damaged.as_bytes()), None, "{damaged}");
+        }
+        assert_eq!(fill::<Vec<u8>>(b"[1,\"2\"]", lenient), None);
+    }
+}

@@ -5,7 +5,7 @@ import type { CandidateReader } from "./candidate-reader";
 import type { ResolvedOptions } from "./options";
 import type { ScanCursor } from "./scan-cursor";
 import type { ScanDiagnostics } from "./scan-diagnostics";
-import type { SwitchableRepair } from "./types";
+import type { AzaJsonSwitchableRepair } from "./types";
 import {
   TRIVIA_END,
   TRIVIA_ESCAPE,
@@ -62,9 +62,9 @@ export class TriviaRun {
    * buffer drops the consumed prefix. Not for any other unfinished run: a lone `/` at a chunk's end
    * may be content.
    */
-  read(atRoot: boolean): boolean {
+  read(atRoot: boolean, marked = false): boolean {
     const cursor = this.cursor;
-    this.consume(atRoot, true);
+    this.consume(atRoot, true, marked);
     if (atRoot && (!cursor.needMore || cursor.window.inComment))
       this.candidate.consumedLeading(this.from + cursor.base, cursor.pos + cursor.base);
     if (!cursor.needMore) return true;
@@ -85,10 +85,11 @@ export class TriviaRun {
     this.consume(false, false);
   };
 
-  private consume(atRoot: boolean, commit: boolean): void {
+  /** `marked`: a key or separator belongs here, so `#` and `<!--` open comments (`trivia`). */
+  private consume(atRoot: boolean, commit: boolean, marked = false): void {
     const { cursor, build, opts } = this;
     for (;;) {
-      const status = cursor.window.trivia(cursor.pos, cursor.atEnd);
+      const status = cursor.window.trivia(cursor.pos, cursor.atEnd, marked);
       cursor.pos = cursor.window.cursor;
       if (status === TRIVIA_READY) return;
       if (status === TRIVIA_WAIT) {
@@ -119,7 +120,7 @@ export class TriviaRun {
   }
 
   /** Absolute `at`: a repair when the policy allows the construct, else its refusal. */
-  private lenient(kind: SwitchableRepair, at: number): void {
+  private lenient(kind: AzaJsonSwitchableRepair, at: number): void {
     if (this.opts.recover[kind]) this.build.repair(kind, at);
     else this.diagnostics.fail("unparsable-span", at - this.cursor.base, kind);
   }

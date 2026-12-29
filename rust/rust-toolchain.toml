@@ -1,0 +1,14 @@
+# The one Rust toolchain pin for this repository. scripts/rust/cargo.ts resolves it from rust/, so
+# every Rust command run through it uses this version; bump it together with `rust-version` in
+# Cargo.toml (no published consumer holds the MSRV back yet).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+# x86_64-apple-darwin: `rust:check` runs the tests as x86 on an Arm Mac.
+targets = [
+  "wasm32-unknown-unknown",
+  "wasm32-wasip1",
+  "wasm32-wasip2",
+  "wasm32v1-none",
+  "x86_64-apple-darwin",
+]

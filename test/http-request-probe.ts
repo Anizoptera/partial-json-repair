@@ -23,7 +23,7 @@ export async function httpRequestProbe(
   const streamEnds: Promise<Error | undefined>[] = [];
   const server = await listen(framework, async (request) => {
     if (new URL(request.url).pathname === "/whole") {
-      // Keep encoding markers for core validation; request.json() also rejects damage and rounds digits.
+      // Pass raw bytes: the core decodes a UTF-16/32 mark, while request.json() rejects damage and rounds digits.
       const bytes = new Uint8Array(await request.arrayBuffer());
       const result = await parseAsync(bytes, { execution: cooperative });
       if (!result.ok) return new Response(result.failure.kind, { status: 422 });
@@ -136,10 +136,10 @@ export async function httpRequestProbe(
       headers: { "content-type": "application/json" },
       body: new Uint8Array([0xff, 0xfe, 0x7b, 0, 0x7d, 0]),
     });
-    const encodingFailure = await encodedBody.text();
-    if (encodedBody.status !== 422 || encodingFailure !== "unsupported-encoding")
+    const decoded = await encodedBody.text();
+    if (encodedBody.status !== 200 || decoded !== "{}")
       throw new Error(
-        `${framework}: whole-body decoding hid the unsupported encoding: ${encodingFailure}`,
+        `${framework}: a UTF-16 body was not decoded: ${encodedBody.status} ${decoded}`,
       );
 
     const received = Promise.withResolvers<import("node:http").IncomingMessage>();

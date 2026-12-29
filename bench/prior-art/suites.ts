@@ -2,8 +2,9 @@
 
 /** Read test inputs from verified upstream revisions, never from an unversioned cache. */
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, rename } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { scratchDir } from "../../scripts/scratch";
 const cache = join(import.meta.dirname, ".rival-tests");
 
 /** Revisions identify the inputs studied; update them deliberately when widening coverage. */
@@ -43,8 +44,11 @@ export const acquireSuite = async (suite: Suite): Promise<AcquiredSuite> => {
   const name = suite.repo.slice(suite.repo.indexOf("/") + 1);
   const root = join(cache, `${name}-${suite.revision}`);
   if (!existsSync(root)) {
-    const temporary = await mkdtemp(join(cache, ".fetch-"));
-    try {
+    // Fetched beside the cache and renamed into place, so a concurrent run never reads half a
+    // checkout; after the rename the disposal finds nothing left to remove.
+    using fetch = scratchDir(".fetch-", cache);
+    const temporary = fetch.path;
+    {
       await git(temporary, ["init", "--quiet"]);
       await git(temporary, [
         "fetch",
@@ -56,8 +60,6 @@ export const acquireSuite = async (suite: Suite): Promise<AcquiredSuite> => {
       ]);
       await git(temporary, ["checkout", "--quiet", "--detach", "FETCH_HEAD"]);
       await rename(temporary, root);
-    } finally {
-      await rm(temporary, { recursive: true, force: true });
     }
   }
   // Git otherwise walks upward and reports THIS project's HEAD for an archive with no .git.

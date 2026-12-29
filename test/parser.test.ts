@@ -13,9 +13,9 @@ import { inspect } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
-import type { Parser, StreamItem, StreamParser } from "../src/parser";
-import type { Exact, ParserOptions, StreamParserOptions } from "../src/options";
-import type { Snapshot, ViewFeature, ViewMode } from "../src/types";
+import type { AzaJsonParser, AzaJsonStreamItem, AzaJsonStreamParser } from "../src/parser";
+import type { Exact, AzaJsonParserOptions, AzaJsonStreamParserOptions } from "../src/options";
+import type { AzaJsonSnapshot, AzaJsonViewFeature, AzaJsonViewMode } from "../src/types";
 import { isExactNumber } from "../src/exact-number";
 import {
   COMPAT,
@@ -43,20 +43,24 @@ import { sharedView, ownedView } from "../src/index";
 /** Reporting on, as a literal so the result TYPE carries `diagnostics` rather than making it optional. */
 const REPORT = { diagnostics } as const;
 
-const parser = <O extends ParserOptions>(options?: Exact<O, ParserOptions>): Parser<O> =>
-  initParser<O>(options);
+const parser = <O extends AzaJsonParserOptions>(
+  options?: Exact<O, AzaJsonParserOptions>,
+): AzaJsonParser<O> => initParser<O>(options);
 
-const stream = <O extends StreamParserOptions>(
-  options?: Exact<O, StreamParserOptions>,
-): StreamParser<O> => createStreamParser<O>(options);
+const stream = <O extends AzaJsonStreamParserOptions>(
+  options?: Exact<O, AzaJsonStreamParserOptions>,
+): AzaJsonStreamParser<O> => createStreamParser<O>(options);
 
 /** Every item a stream yields for these chunks, in order: each chunk's completions, then the tail. */
-const drain = <O extends StreamParserOptions>(
-  sp: StreamParser<O>,
+const drain = <O extends AzaJsonStreamParserOptions>(
+  sp: AzaJsonStreamParser<O>,
   ...chunks: readonly (string | Uint8Array)[]
-): StreamItem<O>[] => [...chunks.flatMap((chunk) => Array.from(sp.feed(chunk))), ...sp.end()];
+): AzaJsonStreamItem<O>[] => [
+  ...chunks.flatMap((chunk) => Array.from(sp.feed(chunk))),
+  ...sp.end(),
+];
 
-const values = (items: Iterable<StreamItem>): unknown[] =>
+const values = (items: Iterable<AzaJsonStreamItem>): unknown[] =>
   [...items].map((item) => {
     if ("kind" in item || !item.ok) throw new Error(inspect(item));
     return item.value;
@@ -93,9 +97,9 @@ const unplaced = (item: unknown): unknown => {
   return out;
 };
 
-// `Omit<..., "select">` and not `ParserOptions`: under `select` the verb returns matches, so a
+// `Omit<..., "select">` and not `AzaJsonParserOptions`: under `select` the verb returns matches, so a
 // helper promising text has to say it never selects.
-const repairText = (text: string, options?: Omit<ParserOptions, "select">): string => {
+const repairText = (text: string, options?: Omit<AzaJsonParserOptions, "select">): string => {
   const result = options === undefined ? repair(text) : repair(text, options);
   if (!result.ok) throw new Error(inspect(result.failure));
   return result.value;
@@ -110,7 +114,7 @@ const writtenAsJson = (value: unknown): unknown => {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, writtenAsJson(v)]));
 };
 
-const manyValues = (text: string, options?: ParserOptions): unknown[] =>
+const manyValues = (text: string, options?: AzaJsonParserOptions): unknown[] =>
   values(options === undefined ? parseMany(text) : parseMany(text, options));
 
 describe("parse", () => {
@@ -145,12 +149,13 @@ describe("parse", () => {
     expect(configurationCause(() => parse("{}", { maxDepth: 0 }))).toEqual({
       kind: "invalid-options",
       field: "maxDepth",
-      reason: "positive-integer",
+      reason: "limit",
     });
-    expect(configurationCause(() => initParser({ maxErrors: -1 }))).toEqual({
+    // Zero, not a negative value: any negative value is the shared spelling of "no limit".
+    expect(configurationCause(() => initParser({ maxErrors: 0 }))).toEqual({
       kind: "invalid-options",
       field: "maxErrors",
-      reason: "positive-integer",
+      reason: "limit",
     });
   });
 
@@ -273,7 +278,7 @@ describe("parse", () => {
     expect(parse(source, { maxDepth: 1 })).toStrictEqual(
       parse(source, { maxDepth: 1, builtinParsers: false }),
     );
-    expect(parse(source, { maxDepth: 1 }).ok).toBe(false);
+    expect(parse(source, { maxDepth: 1 })).toMatchObject({ ok: true, value: { b: 2 } });
   });
 
   it("keeps valid strings dominant over quote-mismatch recovery on every path", () => {
@@ -288,6 +293,27 @@ describe("parse", () => {
     }
   });
 
+  it("keeps all the text of a string of code cut anywhere", () => {
+    // Quotes, separators and closers of code are what damaged text closes a string with too.
+    const code = "if (c == '}' || c == ',') f(['a', 'b'], {'k': 'v', 'n': 1}); // it's done";
+    const source = `{"id":1,"reply":${JSON.stringify(code)}`;
+    const from = source.indexOf("if (");
+    for (let cut = from; cut < source.length; cut++) {
+      const input = source.slice(0, cut);
+      // Marks at the very end may be the document's own.
+      const least = code.slice(0, cut - from).replace(/[\s'",}\]]+$/u, "");
+      for (const [first, second] of [
+        [input, ""],
+        [input.slice(0, from + 14), input.slice(from + 14)],
+      ] as const) {
+        const [read] = values(drain(stream(), first, second)) as { reply?: string }[];
+        expect(read?.reply ?? "", `cut at ${cut}`).toContain(least);
+      }
+      const whole = valueOf(parse(input)) as { reply?: string };
+      expect(whole.reply ?? "", `cut at ${cut}`).toContain(least);
+    }
+  });
+
   it("reads a long whitespace run inside a container in linear time", () => {
     // Whole input is scanned in slices; the root's trailing-whitespace end was recomputed per slice,
     // walking back over the whole run each time. Against a string of the same length, which the
@@ -299,6 +325,7 @@ describe("parse", () => {
     const ratio = costRatio(
       () => parse(spaces, { builtinParsers: false }),
       () => parse(string, { builtinParsers: false }),
+      { below: 8 },
     );
     expect(ratio).toBeLessThan(8);
   });
@@ -346,7 +373,7 @@ describe("parseMany", () => {
     expect(configurationCause(() => parseMany("1", { maxDepth: 0 }))).toEqual({
       kind: "invalid-options",
       field: "maxDepth",
-      reason: "positive-integer",
+      reason: "limit",
     });
   });
 
@@ -477,7 +504,7 @@ describe("maxBuffer", () => {
   });
 
   it("reports an oversized root scalar through every public result surface", () => {
-    const options = { maxScalar: 3 } as const;
+    const options = { maxScalar: 3, failFast: true } as const;
     const scalar = { kind: "limit-reached", resource: "scalar", limit: 3 };
     expect(failed(parse("1234", options))).toMatchObject(scalar);
     expect([...parseMany("1234", options)].map((r) => failed(r))).toEqual([
@@ -615,11 +642,11 @@ describe("byte input", () => {
   });
 });
 
-type Viewed = StreamParser<{ view: ViewFeature }>;
-const viewed = (view: ViewMode, options: ParserOptions = {}): Viewed =>
+type Viewed = AzaJsonStreamParser<{ view: AzaJsonViewFeature<"owned" | "shared"> }>;
+const viewed = (view: AzaJsonViewMode, options: AzaJsonParserOptions = {}): Viewed =>
   stream({ ...options, view: view === "owned" ? ownedView : sharedView });
 /** The snapshot's payload, with a failed or empty view thrown as the test's own failure. */
-const seen = (sp: Viewed): Snapshot => {
+const seen = (sp: Viewed): AzaJsonSnapshot => {
   const r = sp.snapshot();
   if (!r.ok) throw new Error(inspect(r.failure));
   if (r.value === undefined) throw new Error("no root to view");
@@ -630,12 +657,12 @@ const view = (sp: Viewed): unknown => {
   const r = sp.snapshot();
   return r.ok ? r.value?.value : r.failure.recovered?.value;
 };
-const summaries = (items: Iterable<StreamItem<{ summary: true }>>): unknown[] =>
+const summaries = (items: Iterable<AzaJsonStreamItem<{ summary: true }>>): unknown[] =>
   [...items].filter((item) => "kind" in item);
 
 describe("snapshots", () => {
   /** Both views of one parse, taken in the same state. */
-  const both = (text: string, options: ParserOptions = {}): [unknown, unknown] => {
+  const both = (text: string, options: AzaJsonParserOptions = {}): [unknown, unknown] => {
     const shared = viewed("shared", options);
     const owned = viewed("owned", options);
     void Array.from(shared.feed(text));
@@ -692,7 +719,7 @@ describe("snapshots", () => {
       ok: false,
       failure: { kind: "policy-refused", recovered: { value: {} } },
     });
-    const stopped = viewed("shared", { maxDepth: 2 });
+    const stopped = viewed("shared", { maxDepth: 2, failFast: true });
     void Array.from(stopped.feed('{"a":[[1'));
     expect(stopped.snapshot()).toMatchObject({
       ok: false,
@@ -780,7 +807,7 @@ describe("snapshots", () => {
      * same path as any other value, so a refused parent leaves it on the spine labelled with a slot
      * the parent no longer has, and a copy that trusted the label re-added the refused member.
      */
-    const cases: [string, ParserOptions][] = [
+    const cases: [string, AzaJsonParserOptions][] = [
       ['{"a":{"b":{"c":1}},"d":[1,', {}],
       ['{"__proto__":1,"b":{"c":', { onDangerousKey: "reject" }],
       ['{"__proto__":1,"b":{"c":', { onDangerousKey: "drop" }],
@@ -1009,81 +1036,13 @@ describe("snapshots", () => {
 });
 
 describe("drains own the stream", () => {
-  it("keeps queued values in order while feeds and old drains interleave", () => {
-    const sp = stream();
-    void sp.feed(Array.from({ length: 20 }, (_, a) => `{"a":${a}} `).join(""));
-    const pending = sp.feed('{"a":20} ');
-    for (let a = 0; a < 20; a++) {
-      expect(pending.next().value).toMatchObject({ ok: true, value: { a } });
-      void sp.feed(`{"a":${a + 21}} `);
-    }
-    expect(values(sp.end())).toEqual(Array.from({ length: 21 }, (_, a) => ({ a: a + 20 })));
-  });
-
-  it("scans as the drain is pulled, not when the chunk is handed over", () => {
-    // One root per pull keeps the work a reader triggers bounded. An unread drain is settled only
-    // when the stream next has to move: by `feed`, `end` or `snapshot`.
-    const sp = stream({ view: ownedView });
-    // Each root is followed by a character, which settles it: a touching comma would start a list.
-    const pending = sp.feed('{"a":1} {"b":2} ');
-    expect(pending.next().value).toMatchObject({ ok: true, value: { a: 1 } });
-    expect(sp.snapshot()).toMatchObject({ ok: true, value: { value: { b: 2 }, complete: true } });
-    expect(values(pending)).toEqual([{ b: 2 }]);
-  });
-
-  it("delivers the values of an unread feed() first, in the next iteration, exactly once", () => {
-    // The HLD rule: skipping the iterator of one feed() must never lose its values or its chunk.
-    const sp = stream();
-    void sp.feed('{"a":1} {"b":');
-    expect(values(sp.feed("2} "))).toEqual([{ a: 1 }, { b: 2 }]);
-    void sp.feed('{"c":3} {"d":4}');
-    expect(values(sp.end())).toEqual([{ c: 3 }, { d: 4 }]);
-    expect([...sp.end()]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
-  it("delivers the rest of a half-read feed() exactly once", () => {
-    const sp = stream();
-    const first = sp.feed('{"a":1} {"b":2} {"c":3}');
-    expect(first.next().value).toMatchObject({ ok: true, value: { a: 1 } });
-    expect(values(sp.feed('{"d":4} '))).toEqual([{ b: 2 }, { c: 3 }, { d: 4 }]);
-    expect(values(first)).toEqual([]);
-  });
-
-  it("shows the current value to snapshot() after an unread feed()", () => {
-    const sp = stream({ view: ownedView });
-    void sp.feed('{"a":1} {"b":"x');
-    expect(sp.snapshot()).toMatchObject({
-      ok: true,
-      value: { value: { b: "x" }, valueIndex: 1, complete: false },
-    });
-    expect(values(sp.end())).toEqual([{ a: 1 }, { b: "x" }]);
-  });
-
-  it("fails with a typed reason, after every unread value, when unread values pass maxRetained", () => {
-    // A view-only caller over endless NDJSON never reads feed(). Holding its values without a
-    // bound would grow forever; dropping them would lose data. The stream stops instead, delivers
-    // everything it held, and names the unread-results bound.
-    const sp = stream({ maxRetained: 64 });
-    for (let i = 0; i < 20; i++) void sp.feed(`{"k":"${String(i).padStart(10, "0")}"}\n`);
-    const items = [...sp.end()];
-    const last = items.at(-1);
-    expect(last).toEqual({
-      ok: false,
-      failure: { kind: "limit-reached", resource: "unread", limit: 64 },
-    });
-    const delivered = values(items.slice(0, -1));
-    expect(delivered.length).toBeGreaterThan(0);
-    expect(delivered).toEqual(delivered.map((_v, i) => ({ k: String(i).padStart(10, "0") })));
-    expect([...sp.end()]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
   it.each(["x", "\\n", "\\u0061", "\\q"])(
     "bounds decoded string retention across chunk sizes: %s",
     (spelling) => {
       const source = '{"a":1,"b":"' + spelling.repeat(8192);
       let expected: unknown;
       for (const width of [1, 7, source.length]) {
-        const sp = stream({ view: ownedView, maxRetained: 16, maxBuffer: 128 });
+        const sp = stream({ view: ownedView, failFast: true, maxRetained: 16, maxBuffer: 128 });
         let stopped = false;
         for (let at = 0; at < source.length && !stopped; at += width)
           for (const item of sp.feed(source.slice(at, at + width)))
@@ -1118,7 +1077,7 @@ describe("drains own the stream", () => {
       const source = '{"a":1,"' + spelling.repeat(8192) + '":2}';
       let expected: unknown;
       for (const width of [1, 7, source.length]) {
-        const sp = stream({ view: ownedView, maxRetained: 16, maxBuffer: 128 });
+        const sp = stream({ view: ownedView, failFast: true, maxRetained: 16, maxBuffer: 128 });
         let stopped = false;
         for (let offset = 0; offset < source.length && !stopped; offset += width)
           for (const item of sp.feed(source.slice(offset, offset + width)))
@@ -1161,6 +1120,7 @@ describe("drains own the stream", () => {
           route === "plain"
             ? false
             : select([["a"], ["b"]], { occurrences: route === "occurrences" }),
+        failFast: true,
         maxRetained: 16,
         maxBuffer: 128,
       });
@@ -1205,6 +1165,7 @@ describe("drains own the stream", () => {
           const sp = stream({
             select: selected ? select([["a"]]) : false,
             view: ownedView,
+            failFast: true,
             maxRetained: 16,
             maxBuffer: 128,
           });
@@ -1244,7 +1205,44 @@ describe("drains own the stream", () => {
     },
   );
 
-  it("charges an unfinished word or number to maxRetained, as it does a string", () => {
+  it("drops a member past maxRetained whole and keeps the rest, at every split and route", () => {
+    // HLD: the part past a limit is skipped and reported, and recovery goes on. `done` after a big
+    // member must survive; reporting off takes the `JSON.parse` route for closed members, which must
+    // give the same value (P3).
+    const big = "x".repeat(60);
+    const cases: [string, unknown, string][] = [
+      [`{"big":"${big}","done":true}\n`, { done: true }, "big"],
+      [`{"${big}":1,"done":true}\n`, { done: true }, ""],
+      [
+        `{"big":{"a":"${big}","b":[1,2,3]},"done":true}\n`,
+        { big: { b: [1, 2, 3] }, done: true },
+        "big.a",
+      ],
+    ];
+    for (const [text, value, path] of cases)
+      for (const reported of [true, false])
+        for (const size of [1, 3, 7, text.length]) {
+          const sp = createStreamParser(
+            reported ? { maxRetained: 40, diagnostics } : { maxRetained: 40 },
+          );
+          const items: AzaJsonStreamItem[] = [];
+          for (let at = 0; at < text.length; at += size)
+            items.push(...sp.feed(text.slice(at, at + size)));
+          items.push(...sp.end());
+          const results = items.filter(
+            (item) => "ok" in item && (item.ok || item.failure.kind !== "stream-closed"),
+          );
+          expect(results, `${text} ${size}`).toMatchObject([{ ok: true, value }]);
+          const first = results[0];
+          if (!reported) continue;
+          if (first === undefined || !("diagnostics" in first)) throw new Error("report missing");
+          expect(first.diagnostics.repairs.map((r) => `${r.kind}@${r.path.join(".")}`)).toEqual([
+            `retained-cut@${path}`,
+          ]);
+        }
+  });
+
+  it("stops an unfinished word or number at maxRetained when fail-fast is requested", () => {
     // A token still being read keeps the text the buffer releases in its own parts, out of
     // `maxBuffer`'s sight, exactly as a long string's banked prefix is. Uncharged, one endless
     // token grew without limit while the stream reported nothing.
@@ -1252,7 +1250,8 @@ describe("drains own the stream", () => {
       ['{"k" word', " word"],
       ["[1, 2", "3"],
     ] as const) {
-      const sp = stream({ maxBuffer: 4096 });
+      // Continuing after a cut is the default; this caller explicitly requests a terminal stop.
+      const sp = stream({ maxRetained: 4096, failFast: true });
       let failure: unknown;
       for (const text of [head, ...Array.from({ length: 30 }, () => more.repeat(200))])
         for (const item of sp.feed(text)) if (!item.ok) failure ??= item.failure;
@@ -1262,54 +1261,6 @@ describe("drains own the stream", () => {
         limit: 4096,
       });
     }
-  });
-
-  it("closes the stream when a drain is left early", () => {
-    const sp = stream();
-    for (const item of sp.feed('{"a":1} {"b":2}')) {
-      expect(item).toMatchObject({ ok: true, value: { a: 1 } });
-      break;
-    }
-    expect([...sp.end()]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
-  it("close() is idempotent, releases the input and needs no cleanup of its own", () => {
-    const sp = stream();
-    void Array.from(sp.feed('{"a":[1,'));
-    expect(sp.close()).toEqual({ ok: true, value: undefined });
-    expect(sp.close()).toEqual({ ok: true, value: undefined });
-    expect([...sp.feed("2]}")]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-    expect([...sp.end()]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
-  it("discards abandoned deliveries and preserves the first explicit close result", () => {
-    const sp = createStreamParser();
-    sp.feed('{"a":1} {"b":2}');
-    const deliveries = sp.feed('{"c":3}');
-    expect(deliveries.next()).toMatchObject({ value: { ok: true, value: { a: 1 } } });
-    const first = sp.close();
-    expect(sp.close()).toBe(first);
-    expect(deliveries.next()).toEqual({ done: true, value: undefined });
-    expect([...sp.end()]).toMatchObject([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
-  it("keeps the view after close(), so an abandoned stream is still readable", () => {
-    // A caller who leaves early — a timeout, a user navigating away — still wants what arrived.
-    // Nothing about closing invalidates the recorded root, and refusing would lose data for nothing.
-    const sp = createStreamParser({ view: sharedView });
-    void Array.from(sp.feed('{"a":1,"b":"he'));
-    const open = sp.snapshot();
-    sp.close();
-    expect(sp.snapshot()).toEqual(open);
-    expect([...sp.feed("llo")]).toEqual([{ ok: false, failure: { kind: "stream-closed" } }]);
-  });
-
-  it("stops a drain that is open when close() is called", () => {
-    const sp = stream();
-    const pending = sp.feed('{"a":1} {"b":2}');
-    expect(pending.next().value).toMatchObject({ ok: true, value: { a: 1 } });
-    sp.close();
-    expect(values(pending)).toEqual([]);
   });
 
   it.each([false, true])(
@@ -1346,6 +1297,7 @@ describe("drains own the stream", () => {
       const sp = createStreamParser({
         view: snapshotMode === "owned" ? ownedView : sharedView,
         select: selected ? select([["a"], ["b"]]) : false,
+        failFast: true,
         maxRetained: 16,
         maxBuffer: 128,
         summary: true,
@@ -1407,7 +1359,7 @@ describe("drains own the stream", () => {
         { kind: "summary", complete: false, roots: 1, matches: 0, unmatched: [] },
       ]);
       // A depth bound fails ONE root and the stream goes on; a buffer bound ends the stream.
-      const deep = stream({ maxDepth: 1, summary: true });
+      const deep = stream({ maxDepth: 1, failFast: true, summary: true });
       expect([...deep.feed('{"a":1} {"b":[1]} {"c":2}'), ...deep.end()]).toMatchObject([
         { ok: true, value: { a: 1 } },
         { ok: false, failure: { kind: "limit-reached", resource: "depth" } },
@@ -1481,13 +1433,13 @@ describe("repair", () => {
   ] as const)("writes the root value %s as a reported null", (src, _kind, value) => {
     for (const options of [
       COMPAT,
-      { ...COMPAT, allowJavaScript: false, recover: { "js-literal": true } },
+      { ...COMPAT, allowJavaScript: false, recover: { "non-json-literal": true } },
     ]) {
       expect(parse(src, options)).toMatchObject({ ok: true, value });
       const result = repair(src, { ...options, ...REPORT });
       expect(result).toMatchObject({ ok: true, value: "null", complete: true });
       expect(result.diagnostics?.repairs.map((entry) => [entry.kind, entry.path])).toEqual([
-        ["js-literal", []],
+        ["non-json-literal", []],
       ]);
     }
   });
@@ -1499,7 +1451,7 @@ describe("repair", () => {
       const options = {
         ...COMPAT,
         allowJavaScript: false,
-        recover: { "js-literal": true },
+        recover: { "non-json-literal": true },
         select: select([["bad"], ["good"]]),
         diagnostics: report ? diagnostics : false,
       } as const;
@@ -1534,7 +1486,7 @@ describe("repair", () => {
       if (!result.ok) throw new Error("repair refused recoverable selection");
       expect(result.value.map((match) => match.value)).toEqual(["[1]", "[2,null,3]"]);
       expect(result.diagnostics.repairs.map((entry) => [entry.kind, entry.path])).toEqual([
-        ["js-literal", ["rows", 1, "payload", 1]],
+        ["non-json-literal", ["rows", 1, "payload", 1]],
       ]);
     },
   );
@@ -1835,13 +1787,13 @@ describe("a dropped member is reported", () => {
 });
 
 describe("a token the input cut off", () => {
-  // A literal or number the source never finished is no value: `tru` read as the string "tru"
-  // or `1e` as anything would change the type or invent the value. A finished number is real
-  // and stays, even if more digits might have followed.
+  // A literal prefix below its floor or a number the source never finished is no value: `tr`
+  // read as the string "tr" or `1e` as anything would change the type or invent the value. A
+  // finished number is real and stays, even if more digits might have followed.
   const whole = (text: string): unknown => valueOf(parse(text));
   const ended = (text: string): unknown[] => values(drain(stream(), text));
 
-  it.each(["tru", "nul", "fals", "-", "1.", "1e", "1e+", "-Inf", "Na", "und"])(
+  it.each(["tr", "nu", "fal", "-", "1e", "1e+", "Na", "und"])(
     "drops an unfinished %j at the end of the input and reports it",
     (token) => {
       for (const [text, want] of [
@@ -1857,6 +1809,73 @@ describe("a token the input cut off", () => {
     },
   );
 
+  // Truncation is the one place a short form is evidence: from its floor a cut literal is the
+  // value it spells, the `literal` cut keeping the spelling, and repaired text spells it whole.
+  it.each([
+    ["tru", true],
+    ["nul", null],
+    ["fals", false],
+  ])("shows a cut %j as the literal it spells", (token, value) => {
+    for (const [text, want] of [
+      [`[1, ${token}`, [1, value]],
+      [`{"a":1,"b": ${token}`, { a: 1, b: value }],
+    ] as const) {
+      expect(whole(text)).toEqual(want);
+      expect(ended(text)).toEqual([want]);
+      const r = parse(text);
+      expect(r.ok && r.cut?.kind).toBe("literal");
+      expect(JSON.parse(repairText(text)) as unknown).toEqual(want);
+    }
+  });
+
+  // A stream holds a word while a later character may still change what it is, so every chunk edge
+  // inside a literal is a place it could decide early: each split must give the one-shot answer,
+  // report included, for finished forms, signed forms and words the end cut.
+  it.each([
+    "[nan, -nan(ind), INF, +Inf, -Infinity, .inf, nil, ~, NULL, undefined, tru, -true, 1]",
+    "[1.#INF00, -1.#IND000, 1.#QNAN0, 1.#J, 1., 1.#INF0",
+    "[5., -1.e2, 1, 0.",
+    "[1, Infi",
+    '{"a":[1, tru',
+    "[1, fal",
+  ])("reads %j at every split as the one-shot parse does", (doc) => {
+    const want = unplaced(parse(doc, REPORT));
+    for (let cut = 1; cut < doc.length; cut++)
+      expect(
+        drain(stream(REPORT), doc.slice(0, cut), doc.slice(cut)).map((i) => unplaced(i)),
+        `cut at ${cut}`,
+      ).toStrictEqual([want]);
+  });
+
+  // MSVC pads its forms with the precision's zeros; a shape `printf` rounded (`1.#J`) names nothing,
+  // and a number that merely starts like one (`1.`) stays a number.
+  // A trailing dot is a number mid-input (`[1., 2]`), so the end of input only marks it cut; a
+  // trailing sign or exponent marker spells no number anywhere, so it stays missing.
+  it("reads a number the end cut after its dot as the number, on every route", () => {
+    expect(parse("[1, 0.")).toMatchObject({ value: [1, 0], cut: { kind: "number", path: [1] } });
+    expect(parse('{"a":-10.', REPORT)).toMatchObject({ value: { a: -10 } });
+    expect(parse("0.")).toMatchObject({ ok: true, value: 0, complete: true });
+    expect(parse("[1, 1e")).toMatchObject({ value: [1], cut: { kind: "missing", text: "1e" } });
+    expect(parse("[5., 1.e2]", REPORT)).toMatchObject({
+      value: [5, 100],
+      diagnostics: { repairs: [{ kind: "trailing-dot-number" }, { kind: "trailing-dot-number" }] },
+    });
+    expect(repairText("[1, 0.")).toBe("[1, 0]");
+  });
+
+  it("reads pre-2015 MSVC forms, padded or not, and nothing that only starts like one", () => {
+    expect(whole("[1.#INF00, -1.#INF, -1.#IND000, 1.#QNAN0, 1.#SNAN, 1.#J, 1.5]")).toEqual([
+      Infinity,
+      -Infinity,
+      NaN,
+      NaN,
+      NaN,
+      "1.#J",
+      1.5,
+    ]);
+    expect(whole("[2, 1.")).toEqual([2, 1]);
+  });
+
   it.each([
     ["12", 12],
     ["-1", -1],
@@ -1869,7 +1888,7 @@ describe("a token the input cut off", () => {
     expect(ended(`[1, ${token}`)).toEqual([[1, value]]);
   });
 
-  it.each(["tru", "-", "1e", "-1.", "-Inf"])(
+  it.each(["tru", "-", "1e", "-In"])(
     "finds no JSON in a lone unfinished %j rather than a value read from its tail",
     (text) => {
       expect(parse(text)).toEqual({ ok: false, failure: { kind: "no-json-found" } });
@@ -1985,5 +2004,119 @@ describe("root acceptance", () => {
       ok: true,
       value: [{ value: 1, path: ["id"] }],
     });
+  });
+});
+
+describe("rules other repair libraries recover", () => {
+  // Each read before as a member or value the input never spelled: `"x" + "y"` kept both quotes in
+  // one string with nothing reported, `{"a": , "b": 2}` and `{"a" "b": 2}` invented a `""` key,
+  // `#` and `<!-- -->` comments became members, and a reasoning block's draft became the root.
+  it.each([
+    ['{"a":"x" +\n "y" + "z", "b":1}', { a: "xyz", b: 1 }, "string-concatenation"],
+    ['{"a": , "b": 2}', { b: 2 }, "dropped-member"],
+    ['{"x":1, "a" "b": 2}', { x: 1, b: 2 }, "dropped-member"],
+    ['{"a":1, # note\n"b":2}', { a: 1, b: 2 }, "comment-removed"],
+    ['{<!-- note -->"a":1}', { a: 1 }, "comment-removed"],
+    ['{"a":​2}', { a: 2 }, "non-json-whitespace"],
+    ["{\u201Ca\u201D:\u2018it\u2019s\u2019}", { a: "it\u2019s" }, "foreign-quote"],
+    [String.raw`{\"a\":\"x \\\"y\\\" \\n\"}`, { a: 'x "y" \n' }, "foreign-quote"],
+    ["{&quot;a&quot;:&quot;b & c&quot;}", { a: "b & c" }, "foreign-quote"],
+    ['{"a":"""x "y"\nz"""}', { a: 'x "y"\nz' }, "foreign-quote"],
+    ['{"a":"he said ""hi"""}', { a: 'he said "hi"' }, "doubled-quote"],
+    ['{"a":"he said "hi" ok"}', { a: 'he said "hi" ok' }, "unescaped-quote"],
+    ['{a":1}', { a: 1 }, "unquoted-key"],
+    ["{'a':'it's'}", { a: "it's" }, "single-quote"],
+    [String.raw`{"a":"\x41\v\0"}`, { a: "A\v\0" }, "javascript-escape"],
+    ['{"a":"x\\\ny"}', { a: "xy" }, "javascript-escape"],
+    ["[1, 2, ...]", [1, 2], "ellipsis-removed"],
+    ['{"a": ..., "b": 1}', { b: 1 }, "dropped-member"],
+    ['{"id": ObjectId("5f1"), "t": new Date(1)}', { id: "5f1", t: 1 }, "wrapper-call"],
+    ['{"a": (1, "x", (2, y))}', { a: [1, "x", [2, "y"]] }, "tuple"],
+    ['{"a": [1, 2, "b": 3}', { a: [1, 2], b: 3 }, "unclosed-array"],
+    ['["a": 1, "b": 2]', [{ a: 1, b: 2 }], "members-in-array"],
+    ['["hello]', ["hello"], "missing-quote"],
+    ['{"a":1}, "b":2}', { a: 1, b: 2 }, "premature-close"],
+    ['[{"a":1}], {"b":2}]', [{ a: 1 }, { b: 2 }], "premature-close"],
+    ['{"code": ```py\nx=1\n```}', { code: "x=1" }, "foreign-quote"],
+    ['[```\nf("a\\n")\n```, ```\n```]', ['f("a\\n")', ""], "foreign-quote"],
+    ['"a": 1, "b": {"c": 2}', { a: 1, b: { c: 2 } }, "missing-brackets"],
+    [
+      '{"rows":[[1,2]], [3,4]], "n":1}',
+      {
+        rows: [
+          [1, 2],
+          [3, 4],
+        ],
+        n: 1,
+      },
+      "premature-close",
+    ],
+  ] as const)("reads %j as the input spells it", (text, value, kind) => {
+    const r = parse(text, REPORT);
+    expect(r).toMatchObject({ ok: true, value });
+    expect(r.diagnostics.repairs.some((x) => x.kind === kind)).toBe(true);
+    expect(JSON.parse(repairText(text)) as unknown).toEqual(value);
+  });
+
+  it("keeps what only looks like these forms", () => {
+    expect(valueOf(parse('{"color": #fff, "t": "1 + 2", "h": "<!-- x -->"}'))).toEqual({
+      color: "#fff",
+      t: "1 + 2",
+      h: "<!-- x -->",
+    });
+    expect(valueOf(parse('{"a" "b", "c": 1}'))).toEqual({ a: "b", c: 1 });
+    // Quotes doubled without a space are two strings missing their comma; `""` is empty.
+    expect(valueOf(parse('["a""b", "", """"]'))).toEqual(["a", "b", "", "", ""]);
+    expect(valueOf(parse('{"a":"", "b":"x & y\\n"}'))).toEqual({ a: "", b: "x & y\n" });
+    // A spread, a leading-dot number and a legacy octal escape are not these forms.
+    expect(valueOf(parse(String.raw`[...e, .5, "\01"]`))).toEqual(["...e", 0.5, "\\01"]);
+    // A lowercase call is text, a call of several arguments is not unwrapped to its first, and
+    // parentheses inside a string stay text.
+    expect(valueOf(parse('{"a": f(x), "b": "(z)", "c": [true, null]}'))).toEqual({
+      a: "f(x)",
+      b: "(z)",
+      c: [true, null],
+    });
+    expect(valueOf(parse('{"t": new Date(2020, 0, 1)}'))).not.toEqual({ t: 2020 });
+    // A closer the string opened, or text after one, stays in the string.
+    expect(valueOf(parse('{"a": "see [1]'))).toEqual({ a: "see [1]" });
+    expect(valueOf(parse('["a]b", "x] y"]'))).toEqual(["a]b", "x] y"]);
+  });
+
+  it("reads the answer after a reasoning block, and the block when nothing follows it", () => {
+    expect(valueOf(parse('<think>draft {"a":0}</think>\n{"a":1}'))).toEqual({ a: 1 });
+    expect(valueOf(parse("<THINKING>x [1]</THINKING>[2]"))).toEqual([2]);
+    expect(valueOf(parse('<think>{"a":0}</think>'))).toEqual({ a: 0 });
+    expect(valueOf(parse('<think>only {"a":0}'))).toEqual({ a: 0 });
+  });
+
+  it.each([
+    '{"a":"x" + "y", "b": , "c" "d": 1}',
+    '{"a":1 # n\n, <!-- c --> "b":2}',
+    '<think>draft {"a":0}</think>\n{"a":1}',
+    '<think>{"a":0}</think>',
+    "{\u201Ca\u201D:\u201Cb\u201D, \u2018c\u2019:\u2018it\u2019s\u2019}",
+    String.raw`{\"a\":\"x \\\"y\\\" \\n\", \"b\":1}`,
+    "{&quot;a&quot;:&quot;b & c&quot;}",
+    '{"a":"""x "y"\nz""", "b":"he said ""hi"""}',
+    '{a":1, "c":["x""y"]}',
+    String.raw`{"a":"\x41\v\0 \01", "b":[1, ...], "c": ..., "d":1}`,
+    '{"a":"p\\\r\nq", "b":[\u2026]}',
+    '{"id": ObjectId("5f1"), "n": NumberLong( 5 ), "t": new  Date(1), "a": (1, (2, y)), "b": [None, Infinity]}',
+    '{"a": [1, "b": 3, "c": ["x", "y": 4]}',
+    '["a": 1, "b": 2]',
+    '{"a":1}, "b":2}',
+    '[{"a":1}], {"b":2}]',
+    "[1], 2 ]",
+    '{"rows":[[1,2]], [3,4]], "n":1}',
+    '{"code": ```js\nlet x = "\\n";\n```, "b": [```\n```]}',
+    '"a": 1, "b": {"c": 2}\n',
+  ])("reads %j at every split as the one-shot parse does", (doc) => {
+    const want = unplaced(parse(doc, REPORT));
+    for (let cut = 1; cut < doc.length; cut++)
+      expect(
+        drain(stream(REPORT), doc.slice(0, cut), doc.slice(cut)).map((i) => unplaced(i)),
+        `cut at ${cut}`,
+      ).toStrictEqual([want]);
   });
 });

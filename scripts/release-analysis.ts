@@ -1,5 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { extractApi, apiSnapshot, typedEntries } from "./api-extraction";
@@ -17,6 +16,7 @@ import type { ApiSections, ReleaseLevel } from "./release-comparison";
 import { npmReleaseSurface, npmSurfaceDifference } from "./release-surface";
 import { unpackDeclarations } from "./registry-integrity";
 import { declaredRenames } from "./release-notes";
+import { scratchDir } from "./scratch";
 import type { PackageArchive } from "./package-artifacts";
 import type { ComparisonInput } from "./release-history";
 
@@ -141,8 +141,9 @@ export async function analyzeHistory(
   // No invented predecessor and no compatibility work on the first publication. The populated
   // branch remains the same release path for later versions, including deliberate breaking 0.x.
   if (comparisons.length === 0) return { notes: prose, comparisons: [] };
-  const work = await mkdtemp(path.join(tmpdir(), "pjr-release-analysis-"));
-  try {
+  using scratch = scratchDir("pjr-release-analysis-");
+  const work = scratch.path;
+  {
     const loaded = await Promise.allSettled(
       packages.map(async (item, index) => {
         const directory = await unpackDeclarations(
@@ -242,7 +243,5 @@ export async function analyzeHistory(
       if (blocks.length > 0) notes = appendApiSection(notes, heading, blocks.join("\n\n"));
     }
     return { notes, comparisons: reports };
-  } finally {
-    await rm(work, { recursive: true, force: true });
   }
 }

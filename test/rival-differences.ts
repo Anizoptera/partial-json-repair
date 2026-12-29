@@ -107,7 +107,7 @@ export const CLUSTERS: readonly Cluster[] = [
     reason:
       "A double cannot hold the token exactly, so it stays an ExactNumber; a safe integer stays a number rather than a BigNumber (HLD Impact: unrepresentable numbers are exact, never rounded).",
     match: (p) =>
-      p.ours?.startsWith("ExactNumber") === true || p.rival?.startsWith("BigNumber") === true,
+      /^(?:AzaJson)?ExactNumber\b/u.test(p.ours ?? "") || p.rival?.startsWith("BigNumber") === true,
     cases: [["9007199254740991", { value: 9007199254740991 }]],
   },
   {

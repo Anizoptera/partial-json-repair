@@ -27,6 +27,7 @@
     "src/**/*.ts",
     "test/**/*.ts",
     "scripts/**/*.ts",
+    "rust/bench/*.ts",
     "tsdown.config.ts",
     "vitest*.config.ts"
   ]

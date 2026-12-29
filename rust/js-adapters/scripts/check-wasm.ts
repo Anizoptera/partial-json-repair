@@ -3,12 +3,12 @@
 /** Drive the scalar WASM boundary through its real linear memory, including growth and teardown. */
 
 import { file } from "bun";
-import { decodeEngineResponse } from "../../src/engine-wire";
-import { isExactNumber } from "../../src/exact-number";
-import { WasmEngine } from "../../src/wasm-engine";
-import { initialize } from "../../src/wasm-init";
-import type { EngineStreamItem, EngineStreamOutcome } from "../../src/engine-wire";
-import type { Match } from "../../src/types";
+import { decodeEngineResponse } from "../src/engine-wire";
+import { isExactNumber } from "../../../src/exact-number";
+import { WasmEngine } from "../src/wasm-engine";
+import { initialize } from "../src/wasm-init";
+import type { EngineStreamItem, EngineStreamOutcome } from "../src/engine-wire";
+import type { Match } from "../../../src/types";
 
 const isMatch = (value: unknown): value is Match =>
   typeof value === "object" &&

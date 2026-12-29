@@ -11,21 +11,29 @@
  * module that both imported would be a cycle.
  */
 
-import type { Exact, StreamParserOptions } from "./options";
-import type { StreamBuild, StreamItem, Viewed } from "./parser";
+import type { Exact, AzaJsonStreamParserOptions } from "./options";
+import type { StreamBuild, AzaJsonStreamItem, Viewed } from "./parser";
+import type { TransportDriver } from "./transport-driver";
 import type { OptionOf } from "./types";
 import type {
-  CleanupFailure,
-  CloseFailure,
-  Result,
-  SchedulingFailure,
-  SignalFailure,
-  StreamFailure,
+  AzaJsonCleanupFailure,
+  AzaJsonCloseFailure,
+  AzaJsonResult,
+  AzaJsonSchedulingFailure,
+  AzaJsonSignalFailure,
+  AzaJsonStreamFailure,
 } from "./types";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop, signalFailures } from "./stop-signal";
 import { Stopper } from "./stopper";
 import { checkHelperOptions, resolveSignal } from "./configuration-error";
+import {
+  chargeWork,
+  DELIVERY_QUANTUM,
+  holdWorkBudget,
+  hostTurnDue,
+  waitForHostTurn,
+} from "./cooperative-budget";
 
 /** How the caller's input is described in `invalid-input`; `typeof` alone calls `null` an object. */
 export const describeInput = (input: unknown): string => {
@@ -104,7 +112,7 @@ export const byteSlice = (input: Uint8Array, from = 0, end?: number): Uint8Array
  * would pull a DOM lib into an entry that must type-check and build for every runtime, and the
  * reader protocol is the whole of what is used.
  */
-export type ChunkSource =
+export type AzaJsonChunkSource =
   | AsyncIterable<string | Uint8Array>
   | Iterable<string | Uint8Array>
   | {
@@ -125,19 +133,19 @@ export type ChunkSource =
  * call, and answers with its outcome — observable there even after the iteration itself has ended.
  * `close({ signal })` bounds that wait; abandoning the wait says nothing about the source.
  */
-export type ParsedStream<O extends StreamParserOptions = StreamParserOptions> =
-  AsyncIterableIterator<StreamItem<O>> & {
-    close<Options extends TransportOptions | undefined>(
+export type AzaJsonParsedStream<O extends AzaJsonStreamParserOptions = AzaJsonStreamParserOptions> =
+  AsyncIterableIterator<AzaJsonStreamItem<O>> & {
+    close<Options extends TransportOptions | undefined | null>(
       options: Exact<Options, TransportOptions>,
-    ): Promise<Result<undefined, CloseFailure>>;
+    ): Promise<AzaJsonResult<undefined, AzaJsonCloseFailure>>;
     // eslint-disable-next-line typescript/no-unnecessary-type-parameters -- Explicit generic forwarding needs this non-inferred overload; optional inference hides union typos.
     close<Options extends TransportOptions = never>(
-      options?: Exact<NoInfer<Options>, TransportOptions>,
-    ): Promise<Result<undefined, CloseFailure>>;
+      options?: Exact<NoInfer<Options>, TransportOptions> | null,
+    ): Promise<AzaJsonResult<undefined, AzaJsonCloseFailure>>;
   } & Viewed<OptionOf<O, "view">, O>;
 
 /** What the transport itself takes, as opposed to what shapes the parser behind it. */
-export type TransportOptions = { signal?: StopSignal };
+export type TransportOptions = { signal?: AzaJsonStopSignal | null };
 
 const sourceKind = (source: unknown): string => {
   if (source === null) return "null";
@@ -149,7 +157,7 @@ const sourceKind = (source: unknown): string => {
 };
 
 /** A string is its own single chunk; anything else must expose one of the three protocols. */
-const isChunkSource = (source: unknown): source is ChunkSource =>
+const isChunkSource = (source: unknown): source is AzaJsonChunkSource =>
   typeof source === "string" ||
   ((typeof source === "object" || typeof source === "function") &&
     source !== null &&
@@ -157,17 +165,17 @@ const isChunkSource = (source: unknown): source is ChunkSource =>
 
 const STOPPED = /* @__PURE__ */ Symbol("stopped");
 const DONE: IteratorResult<string | Uint8Array, undefined> = { done: true, value: undefined };
-type InvalidSource = Extract<StreamFailure, { kind: "invalid-source" }>;
-/** A small deterministic quantum keeps scanner work below one host turn without runtime clocks. */
+type InvalidSource = Extract<AzaJsonStreamFailure, { kind: "invalid-source" }>;
+/** Bound scanner checkpoints independently of host yields and consumer publication. */
 const WORK_SLICE = 512;
 
-const schedulingFailure = (cause: unknown): SchedulingFailure => ({
+const schedulingFailure = (cause: unknown): AzaJsonSchedulingFailure => ({
   kind: "scheduling-failed",
   cause,
 });
 
 /** Yield to a host task so cancellation and unrelated work can run between scanner slices. */
-export const yieldToHost = (): Promise<SchedulingFailure | undefined> => {
+export const yieldToHost = (): Promise<AzaJsonSchedulingFailure | undefined> => {
   const immediate = (globalThis as { setImmediate?: (callback: () => void) => unknown })
     .setImmediate;
   if (immediate !== undefined)
@@ -198,10 +206,10 @@ export const yieldToHost = (): Promise<SchedulingFailure | undefined> => {
       resolve(schedulingFailure(cause));
       return;
     }
-    let failure: SchedulingFailure | undefined;
+    let failure: AzaJsonSchedulingFailure | undefined;
     // The delivery callback runs outside the Promise executor; cleanup errors must settle its wait.
     const finish = () => {
-      let cleanupFailure: CleanupFailure | undefined;
+      let cleanupFailure: AzaJsonCleanupFailure | undefined;
       try {
         channel.port1.close();
       } catch (cause) {
@@ -246,7 +254,9 @@ export const yieldToHost = (): Promise<SchedulingFailure | undefined> => {
  */
 class Chunks {
   private iterator: Iterator<string | Uint8Array> | AsyncIterator<string | Uint8Array> | undefined;
-  private reader: ReturnType<Extract<ChunkSource, { getReader: unknown }>["getReader"]> | undefined;
+  private reader:
+    | ReturnType<Extract<AzaJsonChunkSource, { getReader: unknown }>["getReader"]>
+    | undefined;
   /** Settles the read in flight with `STOPPED`; one abort listener serves every read. */
   private wake: ((stopped: typeof STOPPED) => void) | undefined;
   /**
@@ -263,7 +273,7 @@ class Chunks {
   private cleanup: Promise<void> | undefined;
 
   constructor(
-    source: ChunkSource,
+    source: AzaJsonChunkSource,
     private readonly stopper: Stopper,
   ) {
     if (typeof source === "string") this.iterator = [source][Symbol.iterator]();
@@ -329,12 +339,12 @@ class Chunks {
   }
 
   /** Reuse the read's wake slot so close or abort can interrupt upstream cleanup too. */
-  waitForCleanup(cleanup: Promise<void>): Promise<CleanupFailure | undefined> {
+  waitForCleanup(cleanup: Promise<void>): Promise<AzaJsonCleanupFailure | undefined> {
     if (this.stopper.aborted) {
       cleanup.catch(() => undefined);
       return Promise.resolve(undefined);
     }
-    return new Promise<CleanupFailure | undefined>((resolve) => {
+    return new Promise<AzaJsonCleanupFailure | undefined>((resolve) => {
       const complete = () => {
         this.wake = undefined;
         resolve(undefined);
@@ -395,18 +405,37 @@ class Chunks {
   }
 }
 
-type CloseResult = Result<undefined, CloseFailure>;
+type CloseResult = AzaJsonResult<undefined, AzaJsonCloseFailure>;
 type CloseWaiter = (result: CloseResult) => void;
 // A retained generator can retain its original arguments; clear the source through shared state.
 type TransportState = {
   chunks: Chunks | undefined;
-  source: ChunkSource | undefined;
-  startupFailure: SignalFailure | undefined;
-  removalFailure: CleanupFailure | undefined;
+  source: AzaJsonChunkSource | undefined;
+  startupFailure: AzaJsonSignalFailure | undefined;
+  removalFailure: AzaJsonCleanupFailure | undefined;
+  parserReleased: boolean;
+  parserFailure: AzaJsonCleanupFailure | undefined;
+};
+
+// Parser disposal is one owned attempt, shared by terminal iteration and explicit close.
+const releaseParser = <Item extends object>(
+  driver: TransportDriver<Item>,
+  state: TransportState,
+): AzaJsonCleanupFailure | undefined => {
+  if (!state.parserReleased) {
+    state.parserReleased = true;
+    try {
+      const result = driver.parser.close();
+      if (result !== undefined && !result.ok) state.parserFailure = result.failure;
+    } catch (cause) {
+      state.parserFailure = { kind: "cleanup-failed", cause };
+    }
+  }
+  return state.parserFailure;
 };
 
 // Iteration and close share the same removal result; a refused removal is never retried.
-const detach = (stopper: Stopper, state: TransportState): CleanupFailure | undefined => {
+const detach = (stopper: Stopper, state: TransportState): AzaJsonCleanupFailure | undefined => {
   try {
     stopper.detach();
   } catch (cause) {
@@ -416,10 +445,10 @@ const detach = (stopper: Stopper, state: TransportState): CleanupFailure | undef
 };
 
 const cleanupFailures = (
-  first: CleanupFailure | undefined,
-  second: CleanupFailure | undefined,
+  first: AzaJsonCleanupFailure | undefined,
+  second: AzaJsonCleanupFailure | undefined,
   message = "Stream cleanup failed",
-): CleanupFailure | undefined =>
+): AzaJsonCleanupFailure | undefined =>
   first === undefined
     ? second
     : second === undefined
@@ -430,7 +459,10 @@ const cleanupFailures = (
         };
 
 /** Abandoned waits leave the shared waiter set even when source cleanup never settles. */
-const boundedClose = (waiters: Set<CloseWaiter>, signal: StopSignal): Promise<CloseResult> => {
+const boundedClose = (
+  waiters: Set<CloseWaiter>,
+  signal: AzaJsonStopSignal,
+): Promise<CloseResult> => {
   const stopped = readStop(signal);
   if (stopped !== undefined) return Promise.resolve({ ok: false, failure: stopped });
   return new Promise<CloseResult>((resolve) => {
@@ -445,7 +477,7 @@ const boundedClose = (waiters: Set<CloseWaiter>, signal: StopSignal): Promise<Cl
         resolve(result);
       } catch (cause) {
         // One wait's listener cleanup must neither strand it nor interrupt sibling notification.
-        const cleanupFailure: CleanupFailure = { kind: "cleanup-failed", cause };
+        const cleanupFailure: AzaJsonCleanupFailure = { kind: "cleanup-failed", cause };
         resolve({
           ok: false,
           failure: result.ok ? cleanupFailure : { ...result.failure, cleanupFailure },
@@ -478,13 +510,25 @@ const boundedClose = (waiters: Set<CloseWaiter>, signal: StopSignal): Promise<Cl
  * `close()` is for the caller who needs the acknowledgement, sharing one cleanup attempt across
  * every call.
  */
-export const drive = <O extends StreamParserOptions>(
+export const drive = <O extends AzaJsonStreamParserOptions>(
   driver: StreamBuild<O>,
-  source: ChunkSource,
-  signal?: StopSignal,
-): ParsedStream<O> => {
+  source: AzaJsonChunkSource,
+  signal?: AzaJsonStopSignal,
+): AzaJsonParsedStream<O> =>
+  // The builder settles the conditional Viewed type and actual accessor from the same option;
+  // TypeScript cannot relate that option to Object.assign's runtime member set.
+  driveItems(driver, source, signal) as AzaJsonParsedStream<O>;
+
+export type DrivenStream<Item extends object> = AsyncIterableIterator<Item> &
+  Pick<AzaJsonParsedStream<Record<never, never>>, "close">;
+
+export const driveItems = <Item extends object>(
+  driver: TransportDriver<Item>,
+  source: AzaJsonChunkSource,
+  signal?: AzaJsonStopSignal,
+): DrivenStream<Item> => {
   let stopper: Stopper;
-  let startupFailure: SignalFailure | undefined;
+  let startupFailure: AzaJsonSignalFailure | undefined;
   try {
     stopper = new Stopper(signal);
   } catch (cause) {
@@ -497,15 +541,19 @@ export const drive = <O extends StreamParserOptions>(
     source,
     startupFailure,
     removalFailure: undefined,
+    parserReleased: false,
+    parserFailure: undefined,
   };
-  const items = run<O>(driver, stopper, state);
-  const nativeReturn = items.return.bind(items);
+  // The public handle must not keep a completed native generator's awaited chunk alive.
+  let items: AsyncGenerator<Item, void, undefined> | undefined = run(driver, stopper, state);
   const leave = (value?: void) => {
+    const ending = items;
+    items = undefined;
     stopper.closing = true;
     stopper.stop(undefined);
     // Native return can queue behind a pending pull; owned state must not wait on the producer.
     // An unstarted generator also skips its body and finally entirely.
-    const removalFailure = detach(stopper, state);
+    const removalFailure = cleanupFailures(detach(stopper, state), releaseParser(driver, state));
     state.source = undefined;
     state.startupFailure = undefined;
     // Without an acquired source, no cleanup request needs the reason.
@@ -513,11 +561,11 @@ export const drive = <O extends StreamParserOptions>(
       stopper.reason = undefined;
       signalFailures.delete(stopper);
     }
-    driver.parser.close();
+    const returning = ending?.return(value) ?? Promise.resolve({ done: true as const, value });
     // A refused listener removal cannot prevent the generator from releasing its producer.
     if (removalFailure !== undefined) {
       const { cause } = removalFailure;
-      return nativeReturn(value).then(
+      return returning.then(
         () => {
           throw cause;
         },
@@ -526,7 +574,7 @@ export const drive = <O extends StreamParserOptions>(
         },
       );
     }
-    return nativeReturn(value);
+    return returning;
   };
   const throwing = async (cause: unknown) => {
     try {
@@ -540,15 +588,19 @@ export const drive = <O extends StreamParserOptions>(
     // The iterator protocol rejects consumer throws; they are not producer failures.
     throw cause;
   };
-  let attempt: Promise<Result<undefined, CloseFailure>> | undefined;
+  let attempt: Promise<AzaJsonResult<undefined, AzaJsonCloseFailure>> | undefined;
   let settled: CloseResult | undefined;
   let waiters: Set<CloseWaiter> | undefined;
-  const close = (wait?: { signal?: StopSignal }): Promise<Result<undefined, CloseFailure>> => {
+  const close = (
+    wait?: TransportOptions | null,
+  ): Promise<AzaJsonResult<undefined, AzaJsonCloseFailure>> => {
     // Validate before stopping: a misspelling must not silently cancel useful work.
     const bound =
-      wait === undefined ? undefined : resolveSignal(checkHelperOptions(wait, ["signal"]).signal);
+      wait == null
+        ? undefined
+        : resolveSignal(checkHelperOptions(wait, ["signal"]).signal ?? undefined);
     attempt ??= (async (): Promise<CloseResult> => {
-      let result: Result<undefined, CleanupFailure> = { ok: true, value: undefined };
+      let result: AzaJsonResult<undefined, AzaJsonCleanupFailure> = { ok: true, value: undefined };
       try {
         await leave();
       } catch (cause) {
@@ -582,34 +634,73 @@ export const drive = <O extends StreamParserOptions>(
   };
   // The view rides on the stream itself: a caller rendering partial JSON while it arrives needs
   // both, and making them hold the parser separately is what forced them to re-drive the transport.
-  // `snapshot` is a closure on the build, so binding is not involved; absent when no view was asked
+  // View accessors close over the build, so binding is not involved; absent when no view was asked
   // for, which is exactly what `Viewed` promises on the type.
-  const { snapshot } = driver.parser as { snapshot?: () => unknown };
-  // Asserted because `Viewed` is a conditional over the `view` OPTION while the member's presence is
-  // decided here at run time, and no narrowing relates the two. The builder settles both from that
-  // one option, so the branch and the conditional cannot disagree; a test asks for a snapshot
-  // through the transport under each view rather than trusting this line.
-  return Object.assign(
-    items,
-    { close, return: leave, throw: throwing },
-    snapshot === undefined ? {} : { snapshot },
-  ) as ParsedStream<O>;
+  const handle: DrivenStream<Item> = Object.assign(
+    {
+      async next(): Promise<IteratorResult<Item, void>> {
+        const current = items;
+        if (current === undefined) return { done: true, value: undefined };
+        const step = await current.next();
+        if (step.done === true && items === current) items = undefined;
+        return step;
+      },
+      [Symbol.asyncIterator]() {
+        return handle;
+      },
+      close,
+      return: leave,
+      throw: throwing,
+      // Preserve native async-iterator disposal: request return; close() owns acknowledgement.
+      [Symbol.asyncDispose]: () => leave().then(() => undefined),
+    },
+    driver.view,
+  );
+  return handle;
 };
 
-/** The loop itself; `drive` only wraps it with `close()`. */
-async function* run<O extends StreamParserOptions>(
-  driver: StreamBuild<O>,
+/** The internal iteration loop; the public handle owns its lifetime and cleanup. */
+async function* run<Item extends object>(
+  driver: TransportDriver<Item>,
   stopper: Stopper,
   state: TransportState,
-): AsyncGenerator<StreamItem<O>, void, undefined> {
+): AsyncGenerator<Item, void, undefined> {
   const { parser: stream, summary, summarise, closed, failed } = driver;
+  const terminal = (
+    failure: AzaJsonStreamFailure,
+    diagnostics?: Parameters<typeof failed>[1],
+  ): Item => {
+    // Failure projection may consume driver-owned recovery; capture it before releasing that state.
+    const outcome = failed(failure, diagnostics);
+    const release = releaseParser(driver, state);
+    if (
+      release === undefined ||
+      !("failure" in outcome) ||
+      typeof outcome.failure !== "object" ||
+      outcome.failure === null
+    )
+      return outcome;
+    return {
+      ...outcome,
+      failure: {
+        ...outcome.failure,
+        cleanupFailure: cleanupFailures(
+          "cleanupFailure" in failure ? failure.cleanupFailure : undefined,
+          release,
+        ),
+      },
+    };
+  };
+  // Host prototype properties must not switch a parser into forwarding caller-owned chunks.
+  const wholeChunks = Object.hasOwn(driver, "wholeChunks") && driver.wholeChunks === true;
+  const releaseBudget = holdWorkBudget(driver.workMilliseconds);
   try {
     const aborted = stopper.aborted;
     if (aborted && stopper.closing) return;
     let chunks:
       | Chunks
-      | SignalFailure
-      | Extract<StreamFailure, { kind: "aborted" | "invalid-source" | "source-failed" }>;
+      | AzaJsonSignalFailure
+      | Extract<AzaJsonStreamFailure, { kind: "aborted" | "invalid-source" | "source-failed" }>;
     try {
       chunks =
         state.startupFailure ??
@@ -627,13 +718,16 @@ async function* run<O extends StreamParserOptions>(
     state.startupFailure = undefined;
     if ("kind" in chunks) {
       const cleanupFailure = detach(stopper, state);
-      yield failed({ ...chunks, ...(cleanupFailure === undefined ? {} : { cleanupFailure }) });
+      yield terminal({ ...chunks, ...(cleanupFailure === undefined ? {} : { cleanupFailure }) });
       if (summary) yield summarise(false);
       return;
     }
     state.chunks = chunks;
     let processingFailure:
-      | Extract<StreamFailure, { kind: "invalid-source" | "source-failed" | "scheduling-failed" }>
+      | Extract<
+          AzaJsonStreamFailure,
+          { kind: "invalid-source" | "source-failed" | "scheduling-failed" }
+        >
       | undefined;
     /** A terminal item was delivered by a drain; there is no tail to close. */
     let ended = false;
@@ -641,18 +735,22 @@ async function* run<O extends StreamParserOptions>(
     // consumer return cannot wait for a live producer; close() keeps that acknowledgement.
     // Iterator cleanup may also queue behind a pending read (Chunks.cleanupQueued).
     let finished = false;
-    let cleanupFailure: CleanupFailure | undefined;
-    // Ready reads and deliveries may only yield microtasks. Count actual work across chunks;
-    // consumer suspension is not parser work and must not spend this budget.
-    let work = 0;
+    let cleanupFailure: AzaJsonCleanupFailure | undefined;
+    let stoppedRecovery: ReturnType<TransportDriver<Item>["recovery"]> | undefined;
+    // Ready reads and deliveries may only yield microtasks. Share actual parser work with other
+    // cooperative calls; consumer suspension must not spend that host budget.
+    let deliveries = 0;
     try {
       for (;;) {
         // Checked before `next()`: a `for await` loop requests the next chunk before entering its
         // body, so a body-only check prevents parsing but cannot keep the source from being read.
         if (stopper.aborted) break;
         // Iterators are sequential and the parser's backpressure forbids requesting the next chunk early.
-        // oxlint-disable-next-line no-await-in-loop
-        const step = await chunks.next();
+        const step =
+          driver.previewWait === undefined
+            ? // oxlint-disable-next-line no-await-in-loop
+              await chunks.next()
+            : yield* driver.previewWait(chunks.next());
         if ("kind" in step) {
           processingFailure = step;
           break;
@@ -670,37 +768,60 @@ async function* run<O extends StreamParserOptions>(
             processingFailure = { kind: "invalid-source", sourceKind: "chunk:resized" };
             break;
           }
-          const end = Math.min(chunkLength, offset + WORK_SLICE);
-          // feedSlice decodes bytes synchronously; retaining a copied slice buys no ownership.
-          const slice =
-            typeof chunk === "string" ? chunk.slice(offset, end) : byteSlice(chunk, offset, end);
-          work += Math.max(1, end - offset);
+          const end = wholeChunks ? chunkLength : Math.min(chunkLength, offset + WORK_SLICE);
+          // Parsers borrow native windows; forwarders already own their materialized chunks.
+          const slice = wholeChunks
+            ? chunk
+            : typeof chunk === "string"
+              ? chunk.slice(offset, end)
+              : byteSlice(chunk, offset, end);
+          let started = performance.now();
           for (const item of driver.feedSlice(slice, offset, end === chunkLength)) {
+            const scannedAt = performance.now();
+            chargeWork(scannedAt - started);
+            started = scannedAt;
             // Checked before each buffered result: an abort while the consumer held the previous
             // one must stop the rest of this chunk's results, not only the next chunk.
-            if (stopper.aborted) break;
+            if (stopper.aborted) {
+              stoppedRecovery = driver.recovery(item);
+              break;
+            }
             // Deliver the completed item before yielding to the host: stopping at that yield must
             // not discard a result already removed from the parser's recovery state.
             yield item;
-            if (++work >= WORK_SLICE) {
+            started = performance.now();
+            if (stopper.aborted) {
+              // Leaving this loop closes its drain; detach the open prefix before that release.
+              stoppedRecovery = driver.recovery();
+              break;
+            }
+            if (++deliveries >= DELIVERY_QUANTUM || hostTurnDue()) {
               // oxlint-disable-next-line no-await-in-loop
-              processingFailure = await yieldToHost();
-              if (processingFailure !== undefined) break;
-              work = 0;
-              if (stopper.aborted) break;
+              processingFailure = await waitForHostTurn(yieldToHost);
+              started = performance.now();
+              if (processingFailure !== undefined) {
+                stoppedRecovery = driver.recovery();
+                break;
+              }
+              deliveries = 0;
+              if (stopper.aborted) {
+                stoppedRecovery = driver.recovery();
+                break;
+              }
             }
           }
+          chargeWork(performance.now() - started);
           if (stopper.aborted || processingFailure !== undefined) break;
           if (closed()) {
             ended = true;
             break;
           }
-          // Delivery may already have yielded and reset the budget; remaining input is not work.
-          if (work >= WORK_SLICE) {
+          // A cheap scanner slice is a checkpoint, not a reason to schedule another host task.
+          if (hostTurnDue()) {
             // oxlint-disable-next-line no-await-in-loop
-            processingFailure = await yieldToHost();
+            processingFailure = await waitForHostTurn(yieldToHost);
             if (processingFailure !== undefined) break;
-            work = 0;
+            deliveries = 0;
             if (stopper.aborted) break;
           }
           offset = (typeof chunk === "string" ? chunk.length : byteLength(chunk)) === 0 ? 1 : end;
@@ -725,11 +846,13 @@ async function* run<O extends StreamParserOptions>(
     if (processingFailure !== undefined || ended || closed() || stopper.aborted)
       cleanupFailure = cleanupFailures(cleanupFailure, detach(stopper, state));
     if (processingFailure !== undefined) {
-      // Finish only the received open prefix; already delivered roots are never repeated.
-      // Host-port and source cleanup failures must both survive the stopped operation.
+      // A failed source ends its received prefix; a failed scheduler leaves tokens unfinished.
+      // Already delivered roots are never repeated; preserve independent cleanup failures too.
       cleanupFailure = cleanupFailures(processingFailure.cleanupFailure, cleanupFailure);
-      const { recovered, diagnostics } = driver.recoverOpen();
-      yield failed(
+      const { recovered, diagnostics } =
+        stoppedRecovery ??
+        (processingFailure.kind === "scheduling-failed" ? driver.recovery() : driver.recoverOpen());
+      yield terminal(
         {
           ...processingFailure,
           ...(recovered === undefined ? {} : { recovered }),
@@ -742,15 +865,17 @@ async function* run<O extends StreamParserOptions>(
     }
     // A parser's terminal cause wins cancellation observed after that cause was delivered.
     if (ended || (closed() && !driver.abandoned())) {
+      cleanupFailure = cleanupFailures(cleanupFailure, releaseParser(driver, state));
       if (cleanupFailure !== undefined) yield failed(cleanupFailure);
       if (summary) yield summarise(false);
       return;
     }
     // Cancellation preserves built recovery without running EOF repair or finalizing pending tokens.
     if (stopper.aborted) {
-      const { recovered, diagnostics } = driver.recovery();
-      stream.close();
-      yield failed(
+      const { recovered, diagnostics } = stoppedRecovery ?? driver.recovery();
+      // Project the captured recovery before close releases driver-owned reading state;
+      // disposal still finishes before the consumer observes the failed item.
+      const outcome = terminal(
         {
           ...(signalFailures.get(stopper) ?? { kind: "aborted", reason: stopper.reason }),
           ...(recovered === undefined ? {} : { recovered }),
@@ -758,18 +883,23 @@ async function* run<O extends StreamParserOptions>(
         },
         diagnostics,
       );
+      yield outcome;
       if (summary) yield summarise(false);
       return;
     }
     // The summary is the last word, so a cleanup failure after normal exhaustion goes before it.
-    let held: StreamItem<O> | undefined;
+    let held: Item | undefined;
+    let started = performance.now();
     for (const item of stream.end()) {
+      const scannedAt = performance.now();
+      chargeWork(scannedAt - started);
+      started = scannedAt;
       if (stopper.aborted || processingFailure !== undefined) {
         // EOF may have built several matches; retain the unread suffix, not delivered matches.
         const { recovered, diagnostics } = driver.recovery(item);
         cleanupFailure = cleanupFailures(cleanupFailure, detach(stopper, state));
         cleanupFailure = cleanupFailures(processingFailure?.cleanupFailure, cleanupFailure);
-        yield failed(
+        yield terminal(
           {
             ...(processingFailure ??
               signalFailures.get(stopper) ?? { kind: "aborted", reason: stopper.reason }),
@@ -781,18 +911,22 @@ async function* run<O extends StreamParserOptions>(
         if (summary) yield summarise(false);
         return;
       }
-      if ("kind" in item) held = item;
+      if ("kind" in item && item.kind === "summary") held = item;
       else {
         yield item;
+        started = performance.now();
         // EOF can release many held matches; consumer microtasks do not service host cancellation.
-        if (++work >= WORK_SLICE) {
+        if (++deliveries >= DELIVERY_QUANTUM || hostTurnDue()) {
           // oxlint-disable-next-line no-await-in-loop
-          processingFailure = await yieldToHost();
-          work = 0;
+          processingFailure = await waitForHostTurn(yieldToHost);
+          started = performance.now();
+          deliveries = 0;
         }
       }
     }
+    chargeWork(performance.now() - started);
     cleanupFailure = cleanupFailures(cleanupFailure, detach(stopper, state));
+    cleanupFailure = cleanupFailures(cleanupFailure, releaseParser(driver, state));
     if (processingFailure !== undefined) {
       // A yield after the final delivery can fail with no unread value left to attach.
       cleanupFailure = cleanupFailures(processingFailure.cleanupFailure, cleanupFailure);
@@ -807,10 +941,11 @@ async function* run<O extends StreamParserOptions>(
     if (held !== undefined) yield cleanupFailure === undefined ? held : summarise(false);
   } finally {
     state.source = undefined;
+    releaseBudget();
     detach(stopper, state);
     // Detachment records host failures instead of interrupting local release.
     stopper.reason = undefined;
     signalFailures.delete(stopper);
-    stream.close();
+    releaseParser(driver, state);
   }
 }

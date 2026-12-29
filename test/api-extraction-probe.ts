@@ -1,13 +1,14 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import ts from "typescript-6";
 import assert from "node:assert/strict";
 import { extractApi } from "../scripts/api-extraction";
+import { scratchDir } from "../scripts/scratch";
 
 export async function verifyExtractedVisibility(): Promise<void> {
-  const work = await mkdtemp(path.join(tmpdir(), "pjr-api-visibility-"));
-  try {
+  using scratch = scratchDir("pjr-api-visibility-");
+  const work = scratch.path;
+  {
     await Promise.all([
       writeFile(
         path.join(work, "package.json"),
@@ -71,7 +72,5 @@ TypeOnlyFunction();
         })),
       ),
     );
-  } finally {
-    await rm(work, { recursive: true });
   }
 }

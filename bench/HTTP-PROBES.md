@@ -1,0 +1,10 @@
+# HTTP probes (`bench/prior-art/http.ts`)
+
+Read before running, changing or citing `bench/prior-art/http.ts`; `bench/AGENTS.md` points here.
+
+- Use `bench/prior-art/http.ts` for SDK decoding and parsing under real HTTP traffic: Elysia/Hono on Bun and Node, Hono on Deno, Fastify through its Fetch bridge on Node. Explicit --server fastify also probes experimental Bun compatibility. Its separate process measures the service loop while the producer and competing client run outside it. Keep idle/blocking controls, packed imports, complete-outcome oracles, delta identities and acknowledged source/parser/server cleanup. Use --concurrency for simultaneous jobs; keep one sampler and one health probe, prove overlap, and stop one source without stopping siblings. Shared timer readings are one event, not independent stalls. Model fixtures must say they are modeled; they are not live captures. Imports and startup load only the selected framework. --gap-cpu adds diagnostic process counters, not caller-frame attribution; --fault-oracle must reject a corrupted outcome digest. These observations do not rank throughput.
+  Keep the usual SDK response decoder as the default and use --cooperative-response to measure raw-response envelope parsing; compare identical inputs, loads and complete-call costs before recommending either path. Streaming always uses the SDK's SSE decoder.
+
+For raw damaged-JSON request bodies, bypass framework JSON parsing before dispatch: Hono passes context.req.raw, Elysia uses parse: "none", and Fastify dispatches in onRequest before its content-type parser. A malformed application/json POST must reach recovery unchanged; a GET-only SDK response replay cannot prove ingress.
+
+Close all owned connections when a loopback probe listener shuts down; idle-only shutdown can leave an unfinished response blocking cleanup after a failed assertion. A producer-cancellation probe must acknowledge that event before normal teardown: forced listener closure is cleanup, never evidence of that acknowledgement.

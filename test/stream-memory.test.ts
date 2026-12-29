@@ -30,8 +30,10 @@ const stoppedQuoteOwner = (
   const input = '{"a":"body\',' + "x".repeat(width);
   const parser = createStreamParser({
     select: select([["a"]], { fragments: decodedFragments }),
-    maxBuffer: 128,
-    maxRetained: 16,
+    // A doubtful quote's suffix is buffer carry: `failFast` stops on `maxBuffer` (64, below the
+    // small cohort's input, so both sizes stop); without it the suffix is read as content.
+    maxBuffer: 64,
+    failFast: true,
     summary,
   });
   let failed = false;
@@ -42,8 +44,8 @@ const stoppedQuoteOwner = (
     if ("ok" in item && !item.ok) {
       expect(item.failure).toMatchObject({
         kind: "limit-reached",
-        resource: "retained",
-        limit: 16,
+        resource: "buffer",
+        limit: 64,
       });
       failed = true;
       if (paused) break;
@@ -124,8 +126,10 @@ it.each([
     const retained = await heldStoppedQuotes(1048576, true, true, paused, summary);
     // The control compares held readings: JavaScriptCore scans stacks conservatively, so a stale
     // stack slot can keep the inputs past release and shrink a held-minus-released control below
-    // the bound under a parallel run, while it can only add to a held reading.
-    expect(retained.held - stopped.held).toBeGreaterThan(3000000);
+    // the bound under a parallel run, while it can only add to a held reading. It measures from the
+    // same `small` baseline as the subject, never from the subject's reading: a stale slot that
+    // keeps some subject inputs raises `stopped.held` and shrank an 8 MB control to 2.85 MB.
+    expect(retained.held - small.held).toBeGreaterThan(3000000);
   },
 );
 

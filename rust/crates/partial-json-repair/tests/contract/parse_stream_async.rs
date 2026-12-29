@@ -12,7 +12,9 @@ use core::task::{Context, Poll, Waker};
 use std::collections::VecDeque;
 
 use futures_core::Stream;
-use partial_json_repair::{OwnedStreamItem, StreamFailure, canonical_of, parse_stream_async};
+use partial_json_repair::{
+    AzaJsonOwnedStreamItem, AzaJsonParser, AzaJsonStreamFailure, canonical_of, parse_stream_async,
+};
 
 /// A source that hands back one scripted answer per poll, `Pending` included, and reports its end
 /// once the script runs out. A real `Stream` implementation, not a stand-in: the trait IS the seam
@@ -22,7 +24,7 @@ struct Scripted<C = &'static str>(VecDeque<Poll<Option<Result<C, &'static str>>>
 /// Pending preserves the source; failure emits its result before the single incomplete summary.
 #[test]
 fn summary_waits_for_a_terminal_poll_and_preserves_cleanup_access() {
-    use partial_json_repair::StreamEvent;
+    use partial_json_repair::AzaJsonStreamEvent;
     let source = Scripted::new([
         Poll::Ready(Some(Ok("{\"a\":1"))),
         Poll::Pending,
@@ -34,10 +36,10 @@ fn summary_waits_for_a_terminal_poll_and_preserves_cleanup_access() {
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
     assert!(matches!(
         Pin::new(&mut stream).poll_next(&mut cx),
-        Poll::Ready(Some(StreamEvent::Item(Err(_))))
+        Poll::Ready(Some(AzaJsonStreamEvent::Item(Err(_))))
     ));
     assert!(matches!(Pin::new(&mut stream).poll_next(&mut cx),
-        Poll::Ready(Some(StreamEvent::Summary(summary))) if !summary.complete && summary.roots == 1));
+        Poll::Ready(Some(AzaJsonStreamEvent::Summary(summary))) if !summary.complete && summary.roots == 1));
     assert!(matches!(
         Pin::new(&mut stream).poll_next(&mut cx),
         Poll::Ready(None)
@@ -55,6 +57,99 @@ impl<C> Scripted<C> {
     }
 }
 
+/// Input past one step of work yields before it is read on, a number in it included, and never pulls
+/// another chunk before that.
+#[test]
+fn retained_numeric_work_yields_without_reading_ahead() {
+    let room = f64::MAX_EXP as usize;
+    let parser = AzaJsonParser {
+        max_retained: core::num::NonZeroUsize::new(room).expect("binary64 exponent range"),
+        diagnostics: partial_json_repair::AzaJsonDiagnosticsMode::All,
+        ..AzaJsonParser::default()
+    };
+    let input = format!(
+        "{{\"kept\":true,\"n\":0x{}{}}} []",
+        "0".repeat(room * 8),
+        "f".repeat(room / 2)
+    );
+    let expected = parser.parse(input.as_str()).expect("direct recovery");
+    for cancel in [false, true] {
+        let source = Scripted::new([
+            Poll::Ready(Some(Ok(input.clone()))),
+            Poll::Ready(Some(Ok("unread".to_owned()))),
+        ]);
+        let mut stream = parser.parse_stream_async(source);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
+            "numeric conversion must yield within the active chunk"
+        );
+        if !cancel {
+            loop {
+                match Pin::new(&mut stream).poll_next(&mut cx) {
+                    Poll::Pending => {}
+                    Poll::Ready(Some(Ok(actual))) => {
+                        assert_eq!(actual.value, expected.value);
+                        assert_eq!(actual.completion, expected.completion);
+                        break;
+                    }
+                    other => panic!("numeric recovery was lost: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(
+            Pin::new(&mut stream.into_source()).poll_next(&mut cx),
+            Poll::Ready(Some(Ok("unread".to_owned())))
+        );
+    }
+}
+
+/// A producer failure still owes interruptible recovery of a token that was waiting for EOF.
+#[test]
+fn source_failure_yields_while_recovering_its_numeric_tail() {
+    // Longer than one poll may read, so a poll that reads it all shows.
+    let input = format!(
+        "{{\"kept\":[{}true],\"n\":0x{}",
+        "true,".repeat(4096),
+        "f".repeat(f64::MAX_EXP as usize / 2)
+    );
+    let expected = AzaJsonParser::default()
+        .parse(input.as_str())
+        .expect("EOF recovery")
+        .into_owned();
+    let source = Scripted::new([
+        Poll::Ready(Some(Ok(input))),
+        Poll::Pending,
+        Poll::Ready(Some(Err("offline"))),
+        Poll::Ready(Some(Ok("unread".to_owned()))),
+    ]);
+    let mut stream = parse_stream_async(source);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    assert!(
+        Pin::new(&mut stream).poll_next(&mut cx).is_pending(),
+        "source failure must not bypass conversion checkpoints"
+    );
+    loop {
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Pending => {}
+            Poll::Ready(Some(Err(failed))) => {
+                let AzaJsonStreamFailure::SourceFailed { cause, recovered } = failed.failure else {
+                    panic!("original source failure");
+                };
+                assert_eq!(cause, "offline");
+                assert_eq!(recovered.expect("available recovery").value, expected.value);
+                break;
+            }
+            other => panic!("source failure was lost: {other:?}"),
+        }
+    }
+    assert_eq!(
+        Pin::new(&mut stream.into_source()).poll_next(&mut cx),
+        Poll::Ready(Some(Ok("unread".to_owned())))
+    );
+}
+
 impl<C: Unpin> Stream for Scripted<C> {
     type Item = Result<C, &'static str>;
 
@@ -63,17 +158,78 @@ impl<C: Unpin> Stream for Scripted<C> {
     }
 }
 
+/// A source wait must publish received progress without turning it into completion.
+#[cfg(feature = "preview")]
+#[test]
+fn previews_flush_before_more_input_and_preserve_source_failure() {
+    use partial_json_repair::AzaJsonPreviewEvent;
+    let source = Scripted::new([
+        Poll::Ready(Some(Ok("{\"body\":\"Hel"))),
+        Poll::Ready(Some(Ok("lo"))),
+        Poll::Pending,
+        Poll::Ready(Some(Err("offline"))),
+    ]);
+    let mut stream = partial_json_repair::STREAMING_PREVIEW
+        .parse_stream_async(source)
+        .with_summary();
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Some(AzaJsonPreviewEvent::Preview { outcome, .. })) =
+        Pin::new(&mut stream).poll_next(&mut cx)
+    else {
+        panic!("the first prefix must be visible");
+    };
+    let held = outcome.expect("prefix");
+    assert_eq!(canonical_of(&held.value), "{\"body\":\"Hel…\"}");
+    loop {
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Pending => continue,
+            Poll::Ready(Some(AzaJsonPreviewEvent::Preview { outcome, .. })) => {
+                assert_eq!(
+                    canonical_of(&outcome.expect("latest prefix").value),
+                    "{\"body\":\"Hello…\"}"
+                );
+                break;
+            }
+            other => panic!("progress was lost before the source wait: {other:?}"),
+        }
+    }
+    let mut failure = None;
+    while failure.is_none() {
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(AzaJsonPreviewEvent::Item(Err(failed)))) => failure = Some(failed),
+            Poll::Pending => {}
+            other => panic!("expected source failure: {other:?}"),
+        }
+    }
+    let AzaJsonStreamFailure::SourceFailed { cause, recovered } = failure.expect("failure").failure
+    else {
+        panic!("source cause");
+    };
+    assert_eq!(cause, "offline");
+    let recovered = recovered.expect("available prefix");
+    assert!(!recovered.completion.is_complete());
+    assert_eq!(canonical_of(&recovered.value), "{\"body\":\"Hello…\"}");
+    assert_eq!(canonical_of(&held.value), "{\"body\":\"Hel…\"}");
+    assert!(matches!(Pin::new(&mut stream).poll_next(&mut cx),
+        Poll::Ready(Some(AzaJsonPreviewEvent::Summary(summary))) if !summary.complete && summary.roots == 1));
+    assert!(matches!(
+        Pin::new(&mut stream).poll_next(&mut cx),
+        Poll::Ready(None)
+    ));
+    assert!(stream.into_source().0.is_empty());
+}
+
 /// One poll of a stream, so a test reads as the sequence of answers it expects.
 fn poll(
-    stream: &mut Pin<&mut impl Stream<Item = OwnedStreamItem<&'static str>>>,
-) -> Poll<Option<OwnedStreamItem<&'static str>>> {
+    stream: &mut Pin<&mut impl Stream<Item = AzaJsonOwnedStreamItem<&'static str>>>,
+) -> Poll<Option<AzaJsonOwnedStreamItem<&'static str>>> {
     stream
         .as_mut()
         .poll_next(&mut Context::from_waker(Waker::noop()))
 }
 
 /// The canonical form of a delivered value, so a case names the answer rather than its shape.
-fn delivered(polled: Poll<Option<OwnedStreamItem<&'static str>>>) -> String {
+fn delivered(polled: Poll<Option<AzaJsonOwnedStreamItem<&'static str>>>) -> String {
     let Poll::Ready(Some(item)) = polled else {
         panic!("expected a value to have been delivered");
     };
@@ -114,22 +270,36 @@ fn a_pending_source_is_not_an_ended_one() {
 #[test]
 fn a_failed_source_exposes_its_prefix() {
     let source = Scripted::new([
-        Poll::Ready(Some(Ok("{\"a\":1,\"b\":"))),
+        Poll::Ready(Some(Ok("{'a':1,'b':"))),
         Poll::Ready(Some(Err("socket closed"))),
     ]);
-    let mut stream = core::pin::pin!(parse_stream_async(source));
+    let parser = AzaJsonParser {
+        diagnostics: partial_json_repair::AzaJsonDiagnosticsMode::All,
+        ..AzaJsonParser::default()
+    };
+    let mut stream = core::pin::pin!(parser.parse_stream_async(source));
 
     let Poll::Ready(Some(Err(failed))) = poll(&mut stream) else {
         panic!("the source failed, so the stream must say so");
     };
-    let StreamFailure::SourceFailed { cause, recovered } = failed.failure else {
-        panic!("the JSON was fine; the transport was not");
+    let AzaJsonStreamFailure::SourceFailed { cause, recovered } = failed.failure else {
+        panic!("transport failure must remain separate from JSON repairs");
     };
     assert_eq!(cause, "socket closed");
+    let recovered = recovered.expect("the prefix built a root");
+    assert!(!recovered.completion.is_complete());
     assert_eq!(
-        canonical_of(&recovered.expect("the prefix built a root")),
-        "{\"a\":1}"
+        recovered.completion.cut.as_ref().expect("cut field").kind,
+        partial_json_repair::AzaJsonCutKind::Missing
     );
+    assert!(
+        !failed
+            .diagnostics
+            .expect("requested report")
+            .repairs
+            .is_empty()
+    );
+    assert_eq!(canonical_of(&recovered.value), "{\"a\":1}");
     assert!(
         matches!(poll(&mut stream), Poll::Ready(None)),
         "a failed source owes nothing further and must not be polled again"
@@ -138,11 +308,12 @@ fn a_failed_source_exposes_its_prefix() {
 
 #[test]
 fn parser_refusal_preserves_the_unpolled_source_for_cleanup() {
+    // `strict()` stops at the first policy error, so the first chunk ends the stream unread.
     let source = Scripted::new([
-        Poll::Ready(Some(Ok(vec![0xfeu8, 0xff]))),
+        Poll::Ready(Some(Ok(b"{a:1}".to_vec()))),
         Poll::Ready(Some(Ok(vec![b'0']))),
     ]);
-    let mut stream = parse_stream_async(source);
+    let mut stream = AzaJsonParser::strict().parse_stream_async(source);
     assert!(matches!(
         poll(&mut Pin::new(&mut stream)),
         Poll::Ready(Some(Err(_)))
@@ -175,7 +346,7 @@ fn owned_native_chunks_preserve_lone_units() {
     let Poll::Ready(Some(Ok(item))) = poll(&mut stream) else {
         panic!("native value")
     };
-    let partial_json_repair::Value::String(text) = item.value else {
+    let partial_json_repair::AzaJson::String(text) = item.value.root() else {
         panic!("string")
     };
     assert_eq!(

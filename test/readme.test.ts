@@ -21,7 +21,6 @@ import { compileFunction } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 import { ScriptTarget, transpile } from "typescript-6";
-import { DEFAULT_OPTIONS } from "../src/options";
 
 import {
   ANY,
@@ -37,6 +36,7 @@ import {
   parseStream,
   repair,
   STRICT,
+  STREAMING_PREVIEW,
   stringify,
   diagnostics,
   select,
@@ -46,11 +46,15 @@ import { ownedView, sharedView } from "../src/index";
 
 const REPORT = { diagnostics } as const;
 
-function compilePreviewRecipe(recipe: "sdk" | "generic" = "sdk") {
+function compilePreviewRecipe(recipe: "sdk" | "generic" | "automatic" = "sdk") {
   // Execute the printed recipe so documentation changes cannot escape runtime checks.
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   const start = readme.indexOf(
-    recipe === "sdk" ? "export async function showReply(" : "const stop = new AbortController();",
+    recipe === "sdk"
+      ? "export async function showReply("
+      : recipe === "automatic"
+        ? "for await (const item of parseStream(chunks, STREAMING_PREVIEW))"
+        : "const stop = new AbortController();",
   );
   expect(start).toBeGreaterThan(0);
   const end = readme.indexOf("\n```", start);
@@ -63,6 +67,7 @@ function compilePreviewRecipe(recipe: "sdk" | "generic" = "sdk") {
   const run = compileFunction(
     `${transpile(printed, { target: ScriptTarget.ES2022 })}\nreturn showReply;`,
     [
+      "STREAMING_PREVIEW",
       "sharedView",
       "parseStream",
       "render",
@@ -71,6 +76,7 @@ function compilePreviewRecipe(recipe: "sdk" | "generic" = "sdk") {
       "cancelAnimationFrame",
     ],
   ) as (
+    preview: typeof STREAMING_PREVIEW,
     view: typeof sharedView,
     parse: typeof parseStream,
     render: (value: unknown) => void,
@@ -78,8 +84,40 @@ function compilePreviewRecipe(recipe: "sdk" | "generic" = "sdk") {
     request: (draw: () => void) => number,
     cancel: (frame: number) => void,
   ) => (result: { textStream: AsyncIterable<string> }) => Promise<unknown>;
-  return run.bind(undefined, sharedView);
+  return run.bind(undefined, STREAMING_PREVIEW, sharedView);
 }
+
+it("the automatic README recipe renders failed recovery before notifying failure", async () => {
+  const cause = new Error("source failed");
+  const events: unknown[] = [];
+  let released = false;
+  async function* chunks() {
+    try {
+      yield '{"body":"Hel';
+      throw cause;
+    } finally {
+      released = true;
+    }
+  }
+  const showReply = compilePreviewRecipe("automatic")(
+    parseStream,
+    (value) => {
+      events.push(value);
+    },
+    (failure) => {
+      events.push(failure);
+    },
+    () => {
+      throw new Error("automatic previews require no animation-frame polling");
+    },
+    () => undefined,
+  );
+  await showReply({ textStream: chunks() });
+  expect(events[0]).toEqual({ body: "Hel…" });
+  expect(events.at(-2)).toEqual({ body: "Hel…" });
+  expect(events.at(-1)).toMatchObject({ kind: "source-failed", cause });
+  expect(released).toBe(true);
+});
 
 it("renders the README preview's completed value before another animation frame", async () => {
   // Frames need not run before EOF.
@@ -108,49 +146,40 @@ it("renders the README preview's completed value before another animation frame"
   expect(cancelled).toEqual([1]);
 });
 
-it.each(["source", "limit"] as const)(
-  "does not return an earlier README preview value after a later %s failure",
-  async (fault) => {
-    // A completed root remains visible, but cannot stand for successful source completion.
-    const cause = new Error("source failed after a completed root");
-    const renders: unknown[] = [];
-    const failures: unknown[] = [];
-    const cancelled: number[] = [];
-    let released = false;
-    const showReply = compilePreviewRecipe()(
-      parseStream,
-      (value) => {
-        renders.push(value);
-      },
-      (failure) => {
-        failures.push(failure);
-      },
-      () => 1,
-      (frame) => {
-        cancelled.push(frame);
-      },
-    );
-    async function* chunks() {
-      try {
-        yield '{"done":true}\n';
-        if (fault === "source") throw cause;
-        const depth = DEFAULT_OPTIONS.maxDepth + 1;
-        yield '{"deep":' + "[".repeat(depth) + "0" + "]".repeat(depth) + "}";
-      } finally {
-        released = true;
-      }
+it("does not return an earlier README preview value after a later source failure", async () => {
+  // A completed root remains visible, but cannot stand for successful source completion.
+  const cause = new Error("source failed after a completed root");
+  const renders: unknown[] = [];
+  const failures: unknown[] = [];
+  const cancelled: number[] = [];
+  let released = false;
+  const showReply = compilePreviewRecipe()(
+    parseStream,
+    (value) => {
+      renders.push(value);
+    },
+    (failure) => {
+      failures.push(failure);
+    },
+    () => 1,
+    (frame) => {
+      cancelled.push(frame);
+    },
+  );
+  async function* chunks() {
+    try {
+      yield '{"done":true}\n';
+      throw cause;
+    } finally {
+      released = true;
     }
-    expect(await showReply({ textStream: chunks() })).toBeUndefined();
-    expect(renders[0]).toEqual({ done: true });
-    expect(failures).toMatchObject([
-      fault === "source"
-        ? { kind: "source-failed", cause }
-        : { kind: "limit-reached", resource: "depth" },
-    ]);
-    expect(cancelled).toEqual([1]);
-    expect(released).toBe(true);
-  },
-);
+  }
+  expect(await showReply({ textStream: chunks() })).toBeUndefined();
+  expect(renders[0]).toEqual({ done: true });
+  expect(failures).toMatchObject([{ kind: "source-failed", cause }]);
+  expect(cancelled).toEqual([1]);
+  expect(released).toBe(true);
+});
 
 it.each(["source", "render", "failure handler"] as const)(
   "releases the README preview's source and latest frame after %s failure",
@@ -513,7 +542,7 @@ describe("README: per-kind recovery", () => {
   });
 
   it("switching one on reaches past a preset that leaves it off", () => {
-    expect(parse('{"a": NaN}', { recover: { "js-literal": true } })).toEqual({
+    expect(parse('{"a": NaN}', { recover: { "non-json-literal": true } })).toEqual({
       ok: true,
       complete: true,
       value: { a: NaN },
@@ -615,8 +644,9 @@ describe("README: limitations", () => {
     expect(parse('{"a":1,"a":2}')).toEqual({ ok: true, complete: true, value: { a: 2 } });
   });
 
-  it("nesting past the budget fails the value and keeps what was read", () => {
-    const r = parse("[[[1]]]", { maxDepth: 2 });
+  it("nesting past the depth cap is cut, not fatal; failFast fails instead", () => {
+    expect(parse("[[[1]]]", { maxDepth: 2 })).toMatchObject({ ok: true, value: [[]] });
+    const r = parse("[[[1]]]", { maxDepth: 2, failFast: true });
     expect(r.ok ? undefined : r.failure).toMatchObject({
       kind: "limit-reached",
       resource: "depth",

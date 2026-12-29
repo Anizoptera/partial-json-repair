@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { dlopen } from "bun:ffi";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Miniflare } from "miniflare";
 import { openBrowser } from "../../scripts/browser";
+import { scratchDir } from "../../scripts/scratch";
 import { LANE_DEADLINE_MS } from "../../scripts/run-script";
+import { requestWorker, workerdOptions } from "../../scripts/workerd";
 import { captureHostContext } from "../async-host";
-import { MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method";
+import { memoryBatches, MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method";
 
 const host = process.argv[2];
 if (host !== "chromium" && host !== "workerd")
@@ -28,7 +28,9 @@ type Driver = {
   version: string;
   close(): void | Promise<void>;
 };
-const work = await mkdtemp(join(tmpdir(), "pjr-host-memory-"));
+// Disposed at the end of this module, after the `finally` below has stopped the server and sampler.
+using folder = scratchDir("pjr-host-memory-");
+const work = folder.path;
 let server: ReturnType<typeof Bun.serve> | undefined;
 let sampler:
   | ReturnType<typeof dlopen<{ resident_bytes: { args: ["i32"]; returns: "u64" } }>>
@@ -116,18 +118,15 @@ try {
         throw error;
       }
     }
-    const mf = new Miniflare({
-      modules: [
-        {
-          type: "ESModule",
-          path: "worker.mjs",
-          contents:
-            'import * as subject from "./entry.mjs"; export default { async fetch(request) { const call = await request.json(); return Response.json(subject[call.operation](call.argument)); } };',
-        },
-        { type: "ESModule", path: "entry.mjs", contents: code },
-      ],
-      compatibilityDate: "2026-07-01",
-    });
+    const mf = new Miniflare(
+      workerdOptions([
+        [
+          "worker.mjs",
+          'import * as subject from "./entry.mjs"; export default { async fetch(request) { const call = await request.json(); return Response.json(subject[call.operation](call.argument)); } };',
+        ],
+        ["entry.mjs", code],
+      ]),
+    );
     try {
       await mf.ready;
       // Only the directly owned workerd child is eligible; another project's runtime is not ours.
@@ -150,7 +149,7 @@ try {
         pids: [child.pid],
         version: workerdVersion,
         async invoke(request) {
-          const response = await mf.dispatchFetch("http://localhost/memory", {
+          const response = await requestWorker(mf, "/memory", {
             method: "POST",
             body: JSON.stringify(request),
           });
@@ -189,12 +188,9 @@ try {
         if (peakBytes <= baselineBytes) throw new Error("RSS missed the held control");
       } else {
         await driver.invoke({ operation: "select", argument: library });
-        for (let completed = 0; completed < MEMORY_CALLS;) {
-          const count =
-            completed === 0 ? 1 : Math.min(MEMORY_SAMPLE_INTERVAL, MEMORY_CALLS - completed);
+        for (const count of memoryBatches()) {
           // eslint-disable-next-line no-await-in-loop -- Native sampling uses the same sequential parse batches.
           await driver.invoke({ operation: "advance", argument: count });
-          completed += count;
           peakBytes = Math.max(peakBytes, rss());
         }
         if ((await driver.invoke({ operation: "validate", argument: MEMORY_CALLS })) !== true)
@@ -229,10 +225,6 @@ try {
   try {
     await server?.stop(true);
   } finally {
-    try {
-      sampler?.close();
-    } finally {
-      await rm(work, { recursive: true });
-    }
+    sampler?.close();
   }
 }

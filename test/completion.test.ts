@@ -25,7 +25,7 @@ import { describe, expect, it } from "vitest";
 
 import { inspect } from "node:util";
 
-import type { ParserOptions } from "../src/options";
+import type { AzaJsonParserOptions } from "../src/options";
 import { COMPAT, createStreamParser, initParser, LLM_FULL, STRICT, select } from "../src/index";
 import { differentialInputs, same, slices } from "./corpus-population";
 import { parse as configuredParse, repair as configuredRepair } from "../src/index";
@@ -72,7 +72,7 @@ const factsOf = (outcome: AnyOutcome): Facts => {
  * legacy readings (`COMPAT`), every repair on (`LLM_FULL`). The pre-scan differential covers the
  * narrower option switches against the same population.
  */
-const PROFILES: readonly (readonly [string, ParserOptions])[] = [
+const PROFILES: readonly (readonly [string, AzaJsonParserOptions])[] = [
   ["default", {}],
   ["STRICT", STRICT],
   ["COMPAT", COMPAT],

@@ -4,12 +4,12 @@ import { decodedFragments } from "../src/index";
 
 import { describe, expect, it } from "vitest";
 import { createStreamParser, select, sourceFragments, parseStream } from "../src/index";
-import type { Result, SourceFragment, StreamFailure } from "../src/index";
+import type { AzaJsonResult, AzaJsonSourceFragment, AzaJsonStreamFailure } from "../src/index";
 
 const selection = select([["x"]], { fragments: sourceFragments });
 
 const piecesOf = <Piece>(
-  items: Iterable<Result<Piece, StreamFailure>>,
+  items: Iterable<AzaJsonResult<Piece, AzaJsonStreamFailure>>,
   context = "fragment delivery",
 ): Piece[] => {
   // Filtering to successes hides a failure emitted beside otherwise correct text and end markers.
@@ -229,7 +229,7 @@ describe("source fragments", () => {
       new Uint8Array([0xac]),
       '💩\\uD800"}',
     ];
-    const pieces: SourceFragment[] = [];
+    const pieces: AzaJsonSourceFragment[] = [];
     for (const chunk of chunks)
       for (const item of parser.feed(chunk)) {
         expect(item.ok).toBe(true);
@@ -277,13 +277,17 @@ describe("source fragments", () => {
     parser.close();
   });
 
-  it("retains delivered pieces on producer failure without an end", async () => {
+  it.each([
+    { label: "short number", token: "123" },
+    { label: "continued number", token: "7".repeat(1024) },
+    { label: "continued word", token: "token" + "a".repeat(1024) },
+  ])("retains delivered $label pieces on producer failure without an end", async ({ token }) => {
     const cause = new Error("source stopped");
     async function* source() {
-      yield '{"x":123';
+      yield '{"x":' + token;
       throw cause;
     }
-    const pieces: SourceFragment[] = [];
+    const pieces: AzaJsonSourceFragment[] = [];
     const failures = [];
     for await (const item of parseStream(source(), { select: selection })) {
       if ("ok" in item) {
@@ -297,7 +301,7 @@ describe("source fragments", () => {
         .filter((piece) => piece.kind === "data")
         .map((piece) => piece.text)
         .join(""),
-    ).toBe("123");
+    ).toBe(token);
     expect(pieces.some((piece) => piece.kind === "end")).toBe(false);
   });
 });

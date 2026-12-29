@@ -69,7 +69,12 @@ for (const enabled of [[], ...features.map((feature) => [feature])] as readonly 
   );
   // Every isolated row is reported, never just the first: one broken feature must not hide the
   // next, or fixing them costs a full lane each.
-  if (run.status !== 0) {
+  // A warning fails the row too: code gated by a feature is dead or unused in the other rows, and the
+  // all-features lane cannot see that, so this is the only run that can. Read from Cargo's own summary
+  // line (replayed from cache on fresh builds) rather than `RUSTFLAGS=-D warnings`, which would change
+  // every fingerprint and rebuild the shared `target/` against the other lanes on each run.
+  const warned = run.stderr.includes(`warning: \`${PACKAGE}\` (lib) generated`);
+  if (run.status !== 0 || warned) {
     failures.push(label);
     console.error(`--- ${label}`);
     console.error(run.stderr.trimEnd());

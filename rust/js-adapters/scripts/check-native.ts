@@ -8,26 +8,24 @@
 
 import {
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import {
   runtimeIsConfigured,
   supportedBunRuntimes,
   supportedDenoRuntime,
   supportedNodeRuntimes,
-} from "../../bench/prior-art/runtimes";
-import { installedNativePackages } from "../../src/native-route";
-import { NATIVE_TARGETS } from "../../src/native-targets";
-import { contract as recordedContract } from "../../scripts/corpus/record";
+} from "../../../bench/prior-art/runtimes";
+import { installedNativePackages } from "../src/native-route";
+import { NATIVE_TARGETS } from "../src/native-targets";
+import { contract as recordedContract } from "../../../scripts/corpus/record";
+import { scratchDir } from "../../../scripts/scratch";
 
 const argument = (name: string): string | undefined => {
   const index = process.argv.indexOf(name);
@@ -49,11 +47,12 @@ if (targetId !== undefined && target === undefined)
   throw new Error(`unsupported native target: ${targetId}`);
 const passedRoutes: string[] = [];
 
-const packageWork = mkdtempSync(join(tmpdir(), "partial-json-repair-native-package-"));
+using scratch = scratchDir("partial-json-repair-native-package-");
+const packageWork = scratch.path;
 const packaged = Bun.spawnSync({
   cmd: [
     process.execPath,
-    "scripts/rust/package-native.ts",
+    "rust/js-adapters/scripts/package-native.ts",
     packageWork,
     ...(target === undefined ? [] : [target.id]),
   ],
@@ -102,11 +101,11 @@ const corpusPath = realpathSync(corpus);
 const addon = resolve(installed, "partial-json-repair.node");
 const bundled = await Bun.build({
   entrypoints: [
-    "src/native-engine.ts",
-    "src/native-route.ts",
-    "src/bun-ffi.ts",
-    "src/node-ffi.ts",
-    "src/deno-ffi.ts",
+    "rust/js-adapters/src/native-engine.ts",
+    "rust/js-adapters/src/native-route.ts",
+    "rust/js-adapters/src/bun-ffi.ts",
+    "rust/js-adapters/src/node-ffi.ts",
+    "rust/js-adapters/src/deno-ffi.ts",
     "src/async.ts",
     "scripts/corpus/canonical.ts",
     "scripts/corpus/selectors.ts",
@@ -460,7 +459,7 @@ if (
   );
 `;
 
-try {
+{
   const node = supportedNodeRuntimes("Node");
   const bun = supportedBunRuntimes("Bun");
   if (node.length === 0 || bun.length === 0)
@@ -645,8 +644,6 @@ try {
         .join("\n"),
     );
   passedRoutes.push(...routeResults.map((result) => result.label));
-} finally {
-  rmSync(packageWork, { recursive: true, force: true });
 }
 
 if (target !== undefined && recordPath !== undefined) {

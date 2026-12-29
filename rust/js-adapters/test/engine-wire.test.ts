@@ -8,7 +8,7 @@ import {
   decodeEngineSpanResponse,
 } from "../src/engine-wire";
 import { encodeEngineChunk, encodeEngineRequest } from "../src/engine-request";
-import { isExactNumber } from "../src/exact-number";
+import { isExactNumber } from "../../../src/exact-number";
 
 const length = (value: number): number[] => {
   const bytes = new Uint8Array(8);
@@ -24,6 +24,9 @@ const text = (value: string): number[] => {
   const bytes = new TextEncoder().encode(value);
   return [6, ...length(bytes.length), ...bytes];
 };
+
+// An intact value still needs explicit completion; absence is reserved for span/fragment verbs.
+const complete = [1, 0, ...length(0), 0, 0, 0];
 
 describe("engine response decoding", () => {
   it("frames byte and UTF-16 input without transcoding source units", () => {
@@ -51,8 +54,7 @@ describe("engine response decoding", () => {
       ...length(1),
       ...text("__proto__"),
       0,
-      0,
-      0,
+      ...complete,
     ]);
     const outcome = decodeEngineResponse(response);
     expect(outcome.ok).toBe(true);
@@ -83,27 +85,32 @@ describe("engine response decoding", () => {
 
   it("decodes every parseMany outcome from one response", () => {
     expect(
-      decodeEngineManyResponse(new Uint8Array([1, 6, ...length(2), 0, 2, 0, 0, 0, 0, 0, 0])),
+      decodeEngineManyResponse(
+        new Uint8Array([1, 6, ...length(2), 0, 2, ...complete, 0, 0, ...complete]),
+      ),
     ).toEqual([
-      { ok: true, value: true },
-      { ok: true, value: null },
+      { ok: true, value: true, complete: true },
+      { ok: true, value: null, complete: true },
     ]);
   });
 
-  it("keeps repaired text, non-JSON refusal paths and source spans typed", () => {
-    expect(decodeEngineRepairResponse(new Uint8Array([1, 0, ...text('{"a":1}'), 0, 0]))).toEqual({
+  it("keeps repaired text and source spans typed and rejects obsolete refusal tags", () => {
+    expect(
+      decodeEngineRepairResponse(new Uint8Array([1, 0, ...text('{"a":1}'), ...complete])),
+    ).toEqual({
       ok: true,
       value: '{"a":1}',
+      complete: true,
     });
     expect(
       decodeEngineRepairResponse(new Uint8Array([1, 7, 0, ...length(1), 0, ...text("value"), 0])),
     ).toEqual({
       ok: false,
-      failure: { kind: "non-json-value", valueKind: "undefined", path: ["value"] },
+      failure: { kind: "engine-protocol-failed", reason: "malformed-response" },
     });
     expect(
       decodeEngineSpanResponse(
-        new Uint8Array([1, 8, ...length(2), 0, 0, ...length(9), 0, 0, 0, 0]),
+        new Uint8Array([1, 8, ...length(2), 0, 0, ...length(9), 0, 0, 0, 0, 0, 0]),
       ),
     ).toEqual({
       ok: true,

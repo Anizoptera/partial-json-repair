@@ -5,7 +5,7 @@
  * same documents, adapters and estimator as `compare.ts`, so a browser row compares with a Node or
  * Bun row; only the host differs (HLD P7: each runtime is measured on its own).
  */
-import type { Emitted } from "./speed-docs.ts";
+import type { Emitted } from "./inspection-scope.ts";
 import { PORTABLE_LIBS } from "./libs.ts";
 import { speed } from "./speed-docs.ts";
 

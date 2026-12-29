@@ -94,14 +94,15 @@ globalThis.__usePendingTokenMemory = () => {
 // Share the same storage refusals across native callers and browser/edge consumers.
 export const completedScalarLimitProgram = (): string => `
 function completedLimits() {
-  // Stop before insertion; a readable bounded prefix must never become a successful value.
+  // Stop before insertion; a readable bounded prefix must never become a successful value. Under
+  // failFast: by default a member past the bound is dropped as retained-cut instead.
   for (const kind of ['word', 'number', 'number-word']) {
     const token = (kind === 'word' ? 'w' : '2').repeat(8192);
     const source = '{"a":1,"b":' + token + (kind === 'number-word' ? 'oops' : '') + '}';
     for (const view of [undefined, 'shared', 'owned']) for (const route of ['plain', 'final', 'occurrences']) {
       const parser = createStreamParser({view: view === undefined ? undefined : view === 'owned' ? ownedView : sharedView,
         select: route === 'plain' ? false : select([['a'],['b']], {occurrences: route === 'occurrences'}),
-        maxRetained: 16,
+        maxRetained: 16, failFast: true,
       });
       try {
         const items = [...parser.feed(source)];
@@ -126,7 +127,7 @@ function completedLimits() {
       } finally {parser.close();}
     }
   }
-  const key = createStreamParser({view:ownedView,maxRetained:16});
+  const key = createStreamParser({view:ownedView,maxRetained:16,failFast:true});
   try {
     const items = [...key.feed('{"a":1,'+'w'.repeat(8192)+':2}')];
     assert.equal(items.length, 1);

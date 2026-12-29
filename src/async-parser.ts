@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Exact } from "./options";
-import type { CleanupFailure, Input, Result } from "./types";
-import type { AsyncParser } from "./async-configuration";
+import type { AzaJsonCleanupFailure, AzaJsonInput, AzaJsonResult } from "./types";
+import type { AzaJsonAsyncParser } from "./async-configuration";
 import { AsyncConfiguration } from "./async-configuration";
-export type { AsyncParser } from "./async-configuration";
-import type { StopSignal } from "./stop-signal";
+export type { AzaJsonAsyncParser } from "./async-configuration";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop } from "./stop-signal";
 import type { JoinedStopper } from "./joined-stop-signal";
 import { JoinedStopperConstructor } from "./joined-stop-signal";
@@ -14,8 +14,8 @@ import { bareFailure, RELEASED, shaped } from "./parser-outcome";
 import type { WholeRequest } from "./whole-operation";
 import { cleanupOutcome, executePlanned, plan } from "./async-operation";
 import type {
-  AsyncOptions,
-  AsyncOverrides,
+  AzaJsonAsyncOptions,
+  AzaJsonAsyncOverrides,
   Planned,
   PlannedSuccess,
   OperationOutcome,
@@ -23,9 +23,9 @@ import type {
 
 async function* execute(
   operation: WholeRequest,
-  input: Input,
+  input: AzaJsonInput,
   planned: Planned,
-  task?: StopSignal,
+  task?: AzaJsonStopSignal,
   release?: () => void,
 ): AsyncGenerator<unknown, void, undefined> {
   // Subscribe only while the iterator runs; an unstarted call owns no listeners.
@@ -70,7 +70,7 @@ async function* execute(
       yield terminal;
     }
     // Natural exhaustion owes a typed cleanup failure; consumer return/throw skip this path.
-    let cleanup: CleanupFailure | undefined;
+    let cleanup: AzaJsonCleanupFailure | undefined;
     try {
       joined?.detach();
     } catch (cause) {
@@ -99,11 +99,11 @@ async function* execute(
  * Binds options once. Invalid options throw the `configurationError` here, before any input exists
  * (HLD); per-call overrides are validated at each call the same way.
  */
-export function initAsyncParser<O extends AsyncOptions>(
-  options: Exact<O, AsyncOptions>,
-): AsyncParser<O>;
-export function initAsyncParser(options: AsyncOptions): AsyncParser {
-  let inherited: AsyncOverrides = {};
+export function initAsyncParser<O extends AzaJsonAsyncOptions>(
+  options: Exact<O, AzaJsonAsyncOptions>,
+): AzaJsonAsyncParser<O>;
+export function initAsyncParser(options: AzaJsonAsyncOptions): AzaJsonAsyncParser {
+  let inherited: AzaJsonAsyncOverrides = {};
   const planned = plan(options, (settings) => {
     inherited = settings;
   });
@@ -117,13 +117,13 @@ export function initAsyncParser(options: AsyncOptions): AsyncParser {
 // Closures own a mutable record rather than a constructor signal argument; close clears its edge.
 const buildAsyncParser = (
   basePlan: PlannedSuccess,
-  inherited: AsyncOverrides,
-  state: { closed: boolean; signal: StopSignal | undefined },
-): AsyncParser => {
+  inherited: AzaJsonAsyncOverrides,
+  state: { closed: boolean; signal: AzaJsonStopSignal | undefined },
+): AzaJsonAsyncParser => {
   // Validated before the closed check, like the synchronous parser: a bad override is a bug at its
   // call site, and answering `parser-closed` would hide it until the call reaches an open parser.
   // A signal-only call reuses the bound plan; anything else is planned whole against `inherited`.
-  const planFor = (call?: AsyncOverrides): PlannedSuccess => {
+  const planFor = (call?: AzaJsonAsyncOverrides): PlannedSuccess => {
     if (call === undefined) return basePlan;
     if (!isPlainObject(call)) return plan(call); // refused as `object`; a spread would hide it
     const names = Object.getOwnPropertyNames(call);
@@ -141,7 +141,7 @@ const buildAsyncParser = (
     const signal = resolveSignal(ownOption(call, "signal"));
     return signal === undefined ? basePlan : { ...basePlan, signal };
   };
-  const prepare = (call?: AsyncOverrides): Planned => {
+  const prepare = (call?: AzaJsonAsyncOverrides): Planned => {
     const forCall = planFor(call);
     if (state.closed)
       return { ok: false, failure: { kind: "parser-closed" }, reported: forCall.reported };
@@ -157,7 +157,7 @@ const buildAsyncParser = (
           reported: forCall.reported,
         };
   };
-  const close = (): Result<undefined, never> => {
+  const close = (): AzaJsonResult<undefined, never> => {
     state.closed = true;
     // Calls already created own their task reference; closing only prevents new calls.
     state.signal = undefined;
@@ -168,8 +168,12 @@ const buildAsyncParser = (
     settings: inherited,
     prepare,
     close,
-    execute: (operation: WholeRequest, input: Input, planned: Planned, release?: () => void) =>
-      execute(operation, input, planned, state.signal, release),
+    execute: (
+      operation: WholeRequest,
+      input: AzaJsonInput,
+      planned: Planned,
+      release?: () => void,
+    ) => execute(operation, input, planned, state.signal, release),
   };
   return AsyncConfiguration.create(configuration);
 };

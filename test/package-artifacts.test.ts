@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { requireArchiveIdentity } from "../scripts/package-artifacts";
+import { scratchDir } from "../scripts/scratch";
 import { execFileSync } from "node:child_process";
 import { basename } from "node:path";
 import { packConsumer } from "../scripts/consumer-package";
@@ -10,7 +10,8 @@ import type { Packed } from "../scripts/consumer-package";
 
 it("reads the supplied archive without a workspace build and refuses a missing archive", () => {
   // Retained bytes are the subject; workspace output must neither gate nor replace them.
-  const work = mkdtempSync(join(tmpdir(), "pjr-retained-archive-"));
+  using scratch = scratchDir("pjr-retained-archive-");
+  const work = scratch.path;
   const previous = process.env.PJR_CONSUMER_ARCHIVE;
   let packed: Packed | undefined;
   try {
@@ -34,14 +35,14 @@ it("reads the supplied archive without a workspace build and refuses a missing a
     if (previous === undefined) delete process.env.PJR_CONSUMER_ARCHIVE;
     else process.env.PJR_CONSUMER_ARCHIVE = previous;
     if (packed !== undefined) rmSync(packed.work, { recursive: true });
-    rmSync(work, { recursive: true });
   }
 });
 
 it("rejects an archive substitution without changing the retained bytes", async () => {
   // Equal length and the same filename in another directory do not establish publication identity.
-  const work = mkdtempSync(join(tmpdir(), "pjr-archive-identity-"));
-  try {
+  using scratch = scratchDir("pjr-archive-identity-");
+  const work = scratch.path;
+  {
     const expected = join(work, "reviewed.tgz");
     const actual = join(work, "upload.tgz");
     writeFileSync(expected, new Uint8Array([0, 1, 255]));
@@ -53,7 +54,5 @@ it("rejects an archive substitution without changing the retained bytes", async 
     );
     expect([...readFileSync(expected)]).toEqual([0, 1, 255]);
     await expect(requireArchiveIdentity(actual, join(work, "missing.tgz"))).rejects.toThrow();
-  } finally {
-    rmSync(work, { recursive: true });
   }
 });

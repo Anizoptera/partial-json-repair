@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { BuildMode } from "./builder";
+import { IS_WS } from "./chars";
 
 export type Edit = { start: number; end: number; text: string };
 export type RecordedEdits = readonly Edit[];
+/** A match in the source, and which edits are its own among those at its two ends. */
+export type MatchRange = {
+  start: number;
+  end: number;
+  from?: number | undefined;
+  until: number;
+};
 
 /** Source rewrites belong only to repair calls; values and reports have separate rewind lifetimes. */
 export class EditLog {
   readonly edits: Edit[] = [];
   // A closer inserted at the match end may belong inside or outside it; the edit count decides.
-  private matches:
-    | { root: number; spans: { start: number; end: number; until: number }[] }
-    | undefined;
+  private matches: { root: number; spans: MatchRange[] } | undefined;
 
   record(start: number, end: number, text: string): void {
     this.edits.push({ start, end, text });
@@ -19,6 +25,41 @@ export class EditLog {
 
   rewind(held: number): void {
     this.edits.length = held;
+  }
+
+  /** Makes the latest one-character rewrite at `at` a deletion. Walks only the edits made since. */
+  blank(at: number): void {
+    for (let i = this.edits.length - 1; i >= 0; i--) {
+      const edit = this.edits[i] as Edit;
+      if (edit.start !== at || edit.end !== at + 1) continue;
+      edit.text = "";
+      return;
+    }
+  }
+
+  /** Takes back a comma just written at `at`, for one that has to follow a closer there. */
+  dropComma(at: number): void {
+    const last = this.edits.at(-1);
+    if (last?.text === "," && last.start === at && last.end === at) this.edits.pop();
+  }
+
+  rewindFrom(start: number): void {
+    while ((this.edits.at(-1)?.start ?? -1) >= start) this.edits.pop();
+  }
+
+  // Only for reopening a root. Skip deleted ranges, stop at the first surviving
+  // key. A skipped key still has source text even if the built object is empty.
+  emptyInterior(source: string, start: number, end: number, from: number): boolean {
+    let at = start;
+    while (at < end) {
+      const edit = this.edits[from];
+      if (edit && edit.start <= at) {
+        if (edit.text && edit.text !== " ") return false;
+        at = Math.max(at, edit.end);
+        from++;
+      } else if (IS_WS[source.charCodeAt(at++)] !== 1) return false;
+    }
+    return true;
   }
 
   /**
@@ -39,6 +80,7 @@ export class EditLog {
     valueIndex: number;
     start: number;
     end: number;
+    openEdit: number | undefined;
     closeEdit: number;
   }): void {
     // Whole-input repair stops at the first accepted root; eager occurrences forbid root filters.
@@ -48,11 +90,12 @@ export class EditLog {
     this.matches.spans.push({
       start: occurrence.start,
       end: occurrence.end,
+      from: occurrence.openEdit,
       until: occurrence.closeEdit,
     });
   }
 
-  takeMatchRanges(): { start: number; end: number; until: number }[] | undefined {
+  takeMatchRanges(): MatchRange[] | undefined {
     // Decoded ranges and closer cutoffs cannot be recovered from public byte/chunk positions.
     // Delivery order already matches projection order, so no per-match lookup or copy is needed.
     const spans = this.matches?.spans;

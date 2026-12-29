@@ -1,0 +1,20 @@
+[package]
+name = "partial-json-repair-derive"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "#[derive(AzaJsonRecover)] for partial-json-repair: a type's JSON Schema for typed recovery."
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+# The syn major serde_derive uses, so a caller compiles it once.
+[dependencies]
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = "3.0.10"

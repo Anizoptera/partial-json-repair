@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { Stopper } from "./stopper";
 
 export interface JoinedStopper extends Stopper {
@@ -8,14 +8,17 @@ export interface JoinedStopper extends Stopper {
 }
 
 // Unused configured parsers must not initialize the relay through subclass evaluation.
-const joinedStopperClass = (): new (task: StopSignal, second: StopSignal) => JoinedStopper => {
+const joinedStopperClass = (): new (
+  task: AzaJsonStopSignal,
+  second: AzaJsonStopSignal,
+) => JoinedStopper => {
   class JoinedSignal extends Stopper {
-    private second: StopSignal | undefined;
+    private second: AzaJsonStopSignal | undefined;
     private readonly secondRelay = (): void => {
       this.observeAbort(this.second);
     };
 
-    constructor(task: StopSignal, second: StopSignal) {
+    constructor(task: AzaJsonStopSignal, second: AzaJsonStopSignal) {
       // Capture a known stop without subscriptions; task wins an already-aborted tie.
       super(task.aborted ? task : second.aborted ? second : task);
       if (super.aborted) return;

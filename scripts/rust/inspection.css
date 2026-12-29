@@ -1,0 +1,1677 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  --ink: #15283a;
+  --faint: #526579;
+  --line: #d6dfe4;
+  --heading: #edf2f6;
+  --sea: #006e65;
+  --red: #af3725;
+  --blue: #245ad1;
+  --gold: #91530a;
+  --mono: ui-monospace, Menlo, monospace;
+  /* One categorical palette for every "colour by" axis (`colourOf`); the last slot is "every
+     other value". Seven hues, because seven is the largest set (of the dataviz reference hues and
+     the earlier slots) whose every pair passes the validator's normal-vision floor (ΔE 15,
+     `validate_palette.js --pairs all`): an eighth hue always sat below it beside one of these, so
+     two values read as one; the rest fold into grey, and every row prints its value's name. Every slot stays at least ΔE 15 (OKLab, the dataviz validator's normal-vision
+     floor) from ours-blue (`--ours-c`, `--ours-bar`), so no stripe or dot can be read as one of
+     ours; the slots that had been within ΔE 9.6–11.8 of it (two blues and a violet) were replaced
+     in place. The palette is NOT clear of the verdict colours (each slot falls below the normal or
+     colour-blind floor against at least one): a value that IS a verdict takes its tone instead
+     (`colourOf`), and every coloured value is also written in its row. */
+  --c0: #a855f7;
+  --c1: #d07a12;
+  --c2: #ee7fac;
+  --c3: #00b894;
+  --c4: #c2417d;
+  --c5: #008a17;
+  --c6: #bcbd22;
+  --c7: #9aa5b1;
+  --c-none: #c5ced6;
+  --ok-c: #0f8a5f;
+  --bad-c: #d0412b;
+  --warn-c: #c98a0b;
+  /* A row's side (`markRow`/`markName` in `inspection.html`, from `sideOf`): ours (every
+     implementation in this package, copies of rival engines included) in blue, a rival unmarked.
+     Ours has one text colour, one band behind its row and one bar fill, used on every surface, and
+     no other data mark uses them: selection, the matrix's current cell and hover are ink. */
+  --ours-c: #245ad1;
+  --ours-bg: #edf2ff;
+  --ours-bar: #3d6ef0;
+  --bar-c: #51bcaa;
+}
+body {
+  margin: 0;
+  background: #f2f5f6;
+  color: var(--ink);
+  font:
+    14px/1.45 system-ui,
+    sans-serif;
+}
+header,
+nav,
+.tools,
+.line,
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+header,
+nav {
+  background: #102438;
+  color: white;
+  padding: 0 1.2vw;
+  justify-content: flex-start;
+}
+/* Brand, tabs and capture source on ONE line at every width: the tabs scroll sideways inside it
+   and the source shrinks to an ellipsis (full text in its tooltip). Left to wrap, the three took
+   three lines (92 px) on a laptop. */
+header {
+  flex-wrap: nowrap;
+}
+header .brand {
+  flex: none;
+}
+header nav {
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+header nav button {
+  flex: none;
+}
+#source {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.brand {
+  font-size: 15px;
+  font-weight: 690;
+  letter-spacing: -0.3px;
+}
+.mark {
+  font: bold 22px var(--mono);
+  color: #64ebcd;
+}
+header small {
+  color: #c3d6e6;
+}
+nav {
+  padding: 0;
+  gap: 0;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+  background: white;
+  border: 1px solid #becbd4;
+  border-radius: 4px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+input {
+  cursor: text;
+  flex: 1;
+  min-width: 120px;
+}
+/* A menu is as wide as its longest option; capped, one long option cannot push the rest of the
+   toolbar onto another line at any width where the controls would otherwise fit. */
+.tools select {
+  max-width: 195px;
+}
+/* The search grows to a readable query length, not to the whole line: stretched across half the
+   page it pushed the view controls to the far edge and read as the page's main control. */
+.tools input[type="search"] {
+  min-width: 8ch;
+  /* Wrapping uses the 18ch basis, so the search gives way before the controls wrap; growth then
+     fills spare width up to 34ch before the right-hand group's auto margin takes the rest. */
+  flex: 1 1 18ch;
+  max-width: 34ch;
+}
+/* View and layout controls group at the right end, away from the row-narrowing ones. */
+.tools .segmented {
+  margin-left: auto;
+}
+.tools button:disabled {
+  color: var(--faint);
+  background: transparent;
+  cursor: default;
+}
+button:hover,
+select:hover {
+  background: #e2eef8;
+  color: #173c7b;
+}
+nav button {
+  background: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  color: #d0deec;
+  font-weight: 600;
+  padding: 5px 8px;
+}
+nav [aria-pressed="true"] {
+  color: #70edd5;
+  border-color: currentColor;
+  background: #1a364c;
+}
+/* No width cap: the tables are the content and use the window they get; a 1750 px cap left wide
+   windows with empty side bands while columns wrapped. */
+/* Dense by design: every pixel of chrome above the table is a row of figures the reader loses. */
+main {
+  padding: 6px 1.2vw;
+}
+/* `data-narrow-fold` (see the markup): the summary exists only where the block folds. */
+.fold-summary {
+  display: none;
+}
+/* Totals as one-line items (name, differ count, meter, breakdown) packed by their own width:
+   as cards they took 125 px above every table on a laptop window, and fixed columns still
+   wrapped each item onto a second line. */
+#stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+#stats article {
+  flex: 1 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+#stats .line {
+  display: contents;
+}
+#stats article strong {
+  font-size: 13px;
+}
+#stats article :is(p, small) {
+  margin: 0;
+}
+#stats .track {
+  flex: 0 0 60px;
+}
+article,
+section,
+aside {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  min-width: 0;
+}
+article,
+aside {
+  padding: 12px 16px;
+}
+article strong {
+  font-size: 18px;
+}
+.line {
+  justify-content: space-between;
+}
+.line b {
+  font-variant-numeric: tabular-nums;
+}
+.line + .line {
+  margin-top: 5px;
+}
+small,
+p,
+.muted,
+label {
+  color: var(--faint);
+}
+p {
+  margin: 7px 0 11px;
+}
+small {
+  font-size: 12px;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.2;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* The title and the guide share ONE line: the title is a label, not a banner, and the guide is
+   cut to the rest of that line (full text in its tooltip, a click opens it in place). Run to
+   three lines, the guide alone cost a laptop window more rows than the filters. */
+.guide {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 1px 0 4px;
+}
+h1 {
+  font-size: 15px;
+  flex: none;
+}
+#guide {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+/* The guide's copy of the capture source exists for the folded page only (`html.fold-controls`). */
+.guide .capture {
+  display: none;
+}
+#guide:not(.open) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.band {
+  margin-top: 8px;
+  font-variant-numeric: tabular-nums;
+}
+/* Listed beside the element rules whose own colour or background they must beat (a value button,
+   a matrix heading), so ours shows on every surface with one rule. */
+.side-ours,
+button.v.side-ours,
+table.matrix th .side-tag.side-ours {
+  font-weight: 700;
+  color: var(--ours-c);
+}
+[data-side="ours"],
+table.matrix th[data-side="ours"] {
+  background: var(--ours-bg);
+}
+h2 {
+  font-size: 18px;
+}
+h3 {
+  font-size: 14px;
+  margin: 17px 0 7px;
+}
+.tools {
+  margin-bottom: 4px;
+}
+/* Table and details pane side by side while both get the width their content needs (in
+   characters: the table's rows as blocks, the pane's field labels and values), stacked the
+   moment they do not, by flex wrapping: never a window breakpoint, which stacked a 960 px window
+   whose two panes fitted and left a narrower one side by side when a long name did not.
+   `fitChrome` reads whether they wrapped (`#work.stacked`) for the rules that depend on it. */
+.split {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-start;
+}
+.split > section {
+  flex: 1.18 1 0;
+  min-width: min(100%, 52ch);
+}
+.split > aside {
+  flex: 1 1 0;
+  min-width: min(100%, 38ch);
+}
+section {
+  position: relative;
+  overflow: auto;
+  max-height: calc(100dvh - 64px);
+  scroll-padding-top: 40px;
+}
+section thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+/* Native table layout revisits all prior rows on each append. Share column
+   tracks while letting the browser skip offscreen rows and still find text. */
+@supports (content-visibility: auto) {
+  table.progressive:not([hidden]),
+  table.progressive :is(caption, thead, tbody) {
+    display: block;
+  }
+  table.progressive tr {
+    display: grid;
+    grid-template-columns: var(--tracks);
+  }
+  table.progressive :is(th, td) {
+    display: block;
+    max-width: none;
+  }
+  /* Each row is its own grid, so every track is `minmax(0, …)`: a bare `fr` sizes from the row's
+     own content and put headings and values at different x. Cells wrap only between words: a
+     word wider than its track spills, and `fitTable` turns the rows into blocks, where breaking
+     "Materialized" mid-word only hid that the row did not fit. */
+  [data-view="Throughput"] #list.progressive {
+    --tracks: minmax(0, 1.25fr) 65px minmax(0, 1.3fr) minmax(0, 1.15fr) minmax(0, 1.12fr)
+      minmax(0, 1fr) minmax(0, 1.1fr);
+  }
+  [data-view="Rust costs"] #list.progressive {
+    --tracks: minmax(0, 1.3fr) minmax(0, 1.35fr) 82px 110px 110px 100px minmax(0, 1fr);
+  }
+  section[data-view] #list.progressive :is(td[data-axis], td:first-child) {
+    overflow-wrap: normal;
+    white-space: normal;
+    max-width: none;
+    min-width: 0;
+  }
+  table.matrix.progressive {
+    --tracks: 250px repeat(var(--columns), minmax(94px, 1fr));
+    min-width: calc(250px + var(--columns) * 94px);
+  }
+  table.matrix.progressive tbody th,
+  table.matrix.progressive button.v {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  table.progressive tbody tr {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 30px;
+  }
+}
+.tools {
+  position: sticky;
+  top: 0;
+  background: #f2f5f6;
+  padding-block: 2px;
+  z-index: 2;
+}
+/* The details pane's own close button: a zero-height sticky strip holds it at the pane's
+   top-right corner however far the pane's content scrolls, without taking a line of its own. */
+.pane-close {
+  position: sticky;
+  top: 0;
+  height: 0;
+  z-index: 2;
+}
+.pane-close button {
+  position: absolute;
+  top: -6px;
+  right: -10px;
+  padding: 0 8px;
+  font-size: 18px;
+  line-height: 26px;
+  color: var(--faint);
+  background: #fff;
+  border-color: transparent;
+}
+.pane-close button:hover {
+  color: var(--ink);
+  border-color: #becbd4;
+}
+aside {
+  position: sticky;
+  top: 52px;
+  max-height: calc(100dvh - 64px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+table {
+  width: 100%;
+  border-spacing: 0;
+  font: 12px/1.45 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+th,
+td {
+  text-align: right;
+  padding: 4px 5px;
+  border-bottom: 1px solid #e6ecef;
+  overflow-wrap: anywhere;
+}
+th {
+  background: var(--heading);
+  font: 600 12px system-ui;
+  color: #41546a;
+}
+th:first-child,
+td:first-child {
+  text-align: left;
+}
+td:first-child {
+  max-width: 22em;
+}
+/* Long toolchain labels can wrap without splitting API names on every row. */
+[data-view="History"] #list td:nth-child(2),
+[data-view="History"] #list td:nth-child(3),
+[data-view="History"] #list td:last-child {
+  white-space: nowrap;
+}
+/* Keep family and release together so the version cannot double every row's height. */
+[data-view="History"] #list td:first-child {
+  max-width: 14em;
+  white-space: nowrap;
+}
+/* Labels read left, ratios right, as on the Throughput tab. */
+[data-view="History"] #list :is(td, th):is(:nth-child(2), :nth-child(3), :last-child) {
+  text-align: left;
+}
+[data-view="History"] #list td:nth-child(4) {
+  color: var(--ours-c);
+  font-weight: 700;
+}
+/* Throughput columns move with the shared column list, so alignment follows meaning, never
+   position: labels read left, quantities right (`cell()` marks them `.quantity`). */
+[data-view="Throughput"] #list td:not(.quantity),
+.rates td:not(.quantity),
+[data-view="Throughput"] #list th:not([data-label="MB/s"]),
+.rates th:not([data-label="MB/s"]) {
+  text-align: left;
+}
+th button:not(.v),
+td button:not(.v) {
+  font: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  width: 100%;
+}
+/* Neutral grey, so a hovered rival row never reads as one of ours (the pale blue band below). */
+tbody tr:hover {
+  background: #eef1f4;
+}
+#rows tr {
+  cursor: pointer;
+}
+/* Selection is ink, never a side's hue: a selected row keeps its side's band, only darker. */
+tr[aria-selected="true"] {
+  background: #e4e8ec;
+  box-shadow: inset 4px 0 var(--ink);
+}
+tr[aria-selected="true"][data-side="ours"] {
+  background: #d9e3ff;
+}
+.scopes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin: 6px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.scopes select,
+.scopes button {
+  display: block;
+  width: 100%;
+  font-size: 13px;
+  padding: 5px;
+}
+/* One compact menu per field on every tab; an open list floats over the table so opening a menu
+   never reflows the rows under the reader's pointer. Picked values sit in the closed menu as
+   pills, each removable in one click. */
+/* The count follows the menus on their line, wrapping under them only when the line is full. */
+.filterbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0 0 4px;
+}
+.filterbar #range {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.filterbar #range:empty {
+  display: none;
+}
+.facets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+}
+.facets details {
+  position: relative;
+}
+.facets summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  padding: 2px 4px 2px 8px;
+  min-height: 22px;
+  border: 1px solid #c9d3de;
+  border-radius: 4px;
+  background: #fff;
+  white-space: nowrap;
+  max-width: 46ch;
+  /* Picked values wrap onto more lines instead of shrinking: squeezed, "stream-1m-c16" and
+     "stream-1m-c256" both read "stream-1m-c1…", hiding the very suffix that tells them apart. */
+  flex-wrap: wrap;
+  overflow: hidden;
+  list-style: none;
+}
+.facets summary::-webkit-details-marker {
+  display: none;
+}
+.facets summary::after {
+  content: "▾";
+  color: var(--faint);
+  padding-right: 3px;
+}
+.facets summary:hover {
+  border-color: #8fa9c4;
+  background: #f4f8fc;
+}
+.facets details[open] summary {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 2px #3d6ef033;
+}
+.facets .axis {
+  color: #41546a;
+  font-weight: 600;
+}
+.facets .all {
+  color: var(--faint);
+}
+.facets .chosen summary {
+  border-color: var(--blue);
+  background: #f2f6ff;
+}
+.facets .colour-axis {
+  color: var(--c0);
+  font-size: 10px;
+}
+.facets .pill {
+  font: 600 12px system-ui;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 0;
+  background: #dbe6ff;
+  color: #153e8c;
+  /* Whole names; only a name wider than the whole summary is cut. */
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.facets .pill::after {
+  content: " ×";
+  opacity: 0.55;
+}
+.facets .pill:hover {
+  background: #c3d4fb;
+}
+.facets .pill:hover::after {
+  opacity: 1;
+}
+.facets .pill.out {
+  background: #fde3df;
+  color: #9a2a1a;
+  text-decoration: line-through;
+}
+.facets .pop {
+  position: absolute;
+  z-index: 3;
+  top: calc(100% + 3px);
+  left: 0;
+  /* As wide as the longest value. Left to shrink-to-fit, the list took the width of its
+     containing block, the closed menu, and gave the names' minmax(0, 1fr) column 0 px: every
+     value showed only its checkbox and count. */
+  width: max-content;
+  min-width: 100%;
+  max-width: min(520px, 90vw);
+  background: #fff;
+  border: 1px solid #c9d3de;
+  border-radius: 5px;
+  box-shadow: 0 8px 24px #0003;
+}
+.facets .pop input[type="search"] {
+  display: block;
+  width: calc(100% - 12px);
+  margin: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.facets .list {
+  max-height: 55vh;
+  overflow: auto;
+  padding: 3px 0;
+}
+.facets .pop.leftward {
+  left: auto;
+  right: 0;
+}
+.facets .option {
+  position: relative;
+  display: grid;
+  /* The count column is as wide as "only" + "hide", which replace that row's count on hover. */
+  grid-template-columns: minmax(0, 1fr) 82px;
+  align-items: center;
+  gap: 8px;
+  padding: 1px 6px 1px 8px;
+}
+.facets .option:hover,
+.facets .option:focus-within {
+  background: #f1f7fc;
+}
+.facets .option label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+  color: var(--ink);
+}
+.facets .option .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.facets .option label[style]::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--c);
+}
+.facets .option.in .name {
+  font-weight: 650;
+  color: #153e8c;
+}
+.facets .option.out .name {
+  text-decoration: line-through;
+  color: #9a2a1a;
+}
+/* The count with a bar of its share, so the menu itself shows how the rows split. */
+.facets .count {
+  font: 11px var(--mono);
+  color: var(--faint);
+  text-align: right;
+  padding-right: 3px;
+  background: linear-gradient(#3d6ef022, #3d6ef022) right / calc(100% * var(--f)) 100% no-repeat;
+}
+/* The page's `input` rule sizes the search box; a checkbox keeps its own size beside its label. */
+.facets .option input {
+  width: auto;
+  min-width: 0;
+  flex: none;
+  cursor: pointer;
+  margin: 0;
+}
+.facets .act,
+#range .act,
+.matrix-tools .act {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-color: transparent;
+  background: none;
+  color: #2856a5;
+}
+/* "only" and "hide" replace the count of the row under the pointer or keyboard focus, and
+   nothing else. Laid over the name column instead, they hid most of a short name in a narrow
+   menu ("2 copies" against "2 copies · reused") exactly when the reader is choosing it; kept in
+   a column of their own, they left an empty strip beside every value. The count is still shown
+   on every other row and returns when the pointer leaves. */
+.facets .option .acts {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 6px;
+  width: 82px;
+  display: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  background: #f1f7fc;
+}
+.facets .option:hover .acts,
+.facets .option:focus-within .acts {
+  display: flex;
+}
+.facets .option .act {
+  background: #fff;
+  border-color: #c9d6e4;
+}
+.facets .act:hover:not(:disabled),
+.matrix-tools .act:hover {
+  background: #e2eef8;
+  border-color: #b9cde3;
+}
+.facets .act:active:not(:disabled) {
+  background: #cfe0f3;
+}
+.facets .act:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+.facets .foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-top: 1px solid #e6ecef;
+  background: #f7f9fb;
+}
+/* A value that filters the tab: the same look, hover, press and picked states everywhere it
+   appears (sidebar fields, matrix headings, the not-measured list). A coloured dot ties it to
+   its rows when its axis is the colour axis. */
+button.v {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  padding: 1px 7px;
+  margin: 1px 3px 1px 0;
+  border: 1px solid #d3dde6;
+  border-radius: 4px;
+  background: #f3f6f9;
+  color: var(--ink);
+  max-width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+button.v.dot::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--c);
+}
+button.v:hover {
+  background: #e1ecf8;
+  border-color: #8fb0d6;
+  color: #12386f;
+}
+button.v:active {
+  background: #c8dbf2;
+  transform: translateY(1px);
+}
+button.v[aria-pressed="true"] {
+  background: #d6e3ff;
+  border-color: var(--blue);
+  color: #123e9d;
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--blue);
+}
+button.v.out {
+  background: #fde9e6;
+  border-color: #e7a197;
+  color: #9a2a1a;
+  text-decoration: line-through;
+}
+#absent button.v {
+  font-size: 12px;
+  padding: 0 5px;
+  margin: 0;
+}
+.segmented {
+  display: inline-flex;
+}
+.segmented button {
+  border-radius: 0;
+}
+.segmented button:first-child {
+  border-radius: 5px 0 0 5px;
+}
+.segmented button + button {
+  border-left: 0;
+  border-radius: 0 5px 5px 0;
+}
+.segmented [aria-pressed="true"] {
+  background: #dbe6ff;
+  color: #123e9d;
+  font-weight: 650;
+  border-color: #9fb5e3;
+}
+.segmented button:disabled {
+  color: var(--faint);
+  cursor: default;
+}
+/* Rows carry the colour of their value on the colour axis as a stripe, so groups read at a glance
+   in a sorted list; the selected row's blue stripe wins. */
+#rows tr[style] > td:first-child {
+  box-shadow: inset 4px 0 var(--c);
+}
+#rows tr[aria-selected="true"] > td:first-child {
+  box-shadow: inset 4px 0 var(--ink);
+}
+/* The ours band stays visible under hover, a shade darker, so the pointer never hides whose row it is. */
+#rows tr[data-side="ours"]:not([aria-selected="true"]):hover {
+  background: #e3ebff;
+}
+/* A cell holding a field value filters by it from a funnel that appears on hover at its end. */
+#rows td[data-axis] {
+  position: relative;
+}
+/* A field value is one token (a path, a build, a runtime): broken mid-word it reads as two. The
+   first column and Work timed keep their own wrapping rules. */
+#rows td[data-axis]:not(:first-child, .timed, [data-axis="input"], [data-axis="delivery"]) {
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+/* A verdict is one phrase: wrapped, it doubles the row height and halves the rows in view. */
+td:is(.ok, .bad, .warn) {
+  white-space: nowrap;
+}
+#rows .cell-pick {
+  display: none;
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  translate: 0 -50%;
+  width: auto;
+  font: 11px system-ui;
+  line-height: 1.3;
+  color: #2856a5;
+  background: #e2eef8;
+  border: 1px solid #b9cde3;
+  border-radius: 3px;
+  padding: 0 3px;
+}
+#rows td[data-axis]:hover > .cell-pick {
+  display: block;
+}
+#rows .cell-pick:hover {
+  background: #c8dbf2;
+  border-color: #6f97c9;
+}
+#rows .cell-pick:active {
+  translate: 0 calc(-50% + 1px);
+}
+/* Figures carry a bar scaled to the column's largest figure among the filtered rows, in the
+   row's colour. */
+#rows td.bar {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--c, var(--bar-c)) 60%, transparent),
+    color-mix(in srgb, var(--c, var(--bar-c)) 60%, transparent)
+  );
+  background-position: bottom right;
+  background-repeat: no-repeat;
+}
+#list.no-bars td.bar {
+  background-image: none;
+}
+/* One table per job (`facets.blocks`), packed side by side where the window holds both and
+   stacked where it does not. */
+#matrix {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 16px;
+  padding: 0 10px 12px 0;
+}
+table.matrix caption {
+  caption-side: top;
+  text-align: left;
+  padding: 0 0 4px 2px;
+  font: 600 13px system-ui;
+  color: var(--ink, #1f2a33);
+}
+.matrix-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+.matrix-tools .pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.matrix-tools .pick:not(:first-child) {
+  margin-left: 8px;
+}
+/* The legend summary sits on the pickers' line; opened, its text takes the full width below. */
+.matrix-tools .hint {
+  margin: 0 0 0 8px;
+}
+.matrix-tools .hint[open] {
+  flex-basis: 100%;
+  margin: 0;
+}
+.matrix-tools .hint summary {
+  cursor: pointer;
+}
+.matrix-tools .hint p {
+  margin: 2px 0 0;
+}
+.matrix-tools label {
+  font-weight: 600;
+  color: #41546a;
+}
+.matrix-tools select {
+  padding: 3px 6px;
+}
+/* Each job's table grows to fill its line (two share one where they fit), with one fixed name
+   column and every figure column the same width: auto layout handed the slack out by content, so
+   on a wide window one input's column ran four times another's. The minimum keeps figures
+   readable; below it the box scrolls sideways, as a pivot may. */
+table.matrix {
+  /* Pixels, not em: the corner's smaller font would shrink an em width there. */
+  --label: 190px;
+  flex: 1 1 auto;
+  table-layout: fixed;
+  width: 100%;
+  min-width: calc(var(--label) + var(--columns, 1) * 66px);
+  line-height: 1.25;
+}
+table.matrix th.corner {
+  width: var(--label);
+}
+table.matrix tbody th:not(.comparison) {
+  white-space: normal;
+}
+table.matrix :is(th, td) {
+  padding: 2px 5px;
+}
+/* A band names the comparison its rows rank within (runtime, delivery), on one compact strip
+   across the job's shared columns. */
+table.matrix tr.comparison th.comparison {
+  position: static;
+  padding: 3px 8px 1px;
+  font: 600 11.5px system-ui;
+  color: #41546a;
+  background: #e4ebf1;
+  border-top: 2px solid #fff;
+}
+table.matrix th {
+  text-align: left;
+  font-weight: 500;
+  vertical-align: bottom;
+  background: #f4f7f9;
+}
+/* Names and headings in a matrix are plain text that filters on click: a bordered pill around
+   every one of thirty names and fourteen headings doubled each row's height and drew more ink than
+   the figures. The underline on hover says it is clickable. */
+table.matrix button.v {
+  white-space: nowrap;
+  overflow-wrap: normal;
+  margin: 0;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  font-size: 12.5px;
+}
+table.matrix button.v:hover {
+  text-decoration: underline;
+}
+/* Headings wrap rather than widen: a column is as wide as its figures (`td.heat` min-width). */
+table.matrix thead th:not(.corner) {
+  text-align: right;
+  white-space: normal;
+}
+/* Fixed-width columns: a name longer than its column breaks inside the column (after a hyphen
+   first), never runs over the next heading. The sort buttons are plain buttons, `nowrap` like
+   every heading button, hence the second selector. */
+table.matrix thead :is(button.v, th:not(.corner) > button) {
+  display: inline;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+/* A heading group ("3.6 KB document") spans the columns under it, centred over them, with a rule
+   under it so the eye reads which chunk lengths belong to which document. */
+table.matrix thead th.group {
+  text-align: center;
+  font: 600 12px system-ui;
+  border-bottom: 1px solid #c9d4dd;
+}
+table.matrix th.corner {
+  font: 600 11px system-ui;
+  color: var(--faint);
+  white-space: nowrap;
+}
+/* Row names stay at the left edge and headings at the top while the matrix scrolls either way;
+   the corner sits above both. */
+table.matrix tbody th,
+table.matrix th.corner {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+table.matrix th.corner {
+  z-index: 3;
+}
+table.matrix tbody th {
+  padding-left: 8px;
+  white-space: nowrap;
+  border-right: 1px solid var(--line);
+}
+/* Heat within the column: full shade is the column's best cell. */
+td.heat,
+td.gap,
+td.none,
+td.blank {
+  min-width: 4.2em;
+  border: 1px solid #fff;
+}
+td.heat {
+  text-align: right;
+  cursor: pointer;
+  background: color-mix(in srgb, var(--heat, #13998a) calc(var(--h, 0) * 62%), white);
+  border: 1px solid #fff;
+}
+td.heat-bad {
+  --heat: #d0412b;
+}
+td.heat-plain {
+  --heat: #5c6b78;
+}
+td.heat.top {
+  font-weight: 750;
+  outline: 2px solid #0b6e62;
+  outline-offset: -2px;
+}
+/* Which side a split heading's row holds (`facets.bySide`), under the name like a variant tag; a
+   rival's tag is grey, ours takes its blue from `.side-ours` (listed there: this rule is more
+   specific). A tag naming one of our implementations (`.unit`) is that row's name, so it reads at
+   body size, not as a footnote. */
+table.matrix th .side-tag {
+  margin: 0 0 0 6px;
+  font: 11px system-ui;
+  white-space: nowrap;
+  color: #5c6b78;
+}
+table.matrix th .side-tag.unit {
+  font-size: 13px;
+}
+/* The member's language follows its name on the same line, quieter than the name it qualifies. */
+table.matrix th .unit-kind {
+  margin-left: 6px;
+  font-size: 12px;
+  font-weight: normal;
+  color: var(--faint);
+}
+/* An open group's implementations sit indented under the group row whose best they make up, so
+   the eye reads row, then its parts; the line between them is lighter than between groups. */
+table.matrix tr.member th {
+  padding-left: 18px;
+}
+table.matrix tr.member > * {
+  border-top-color: #eef1f4;
+}
+/* The group row's "N variants" control: a text button on the name's line, quiet until hovered,
+   since every group row has one and it must not outweigh the name. */
+table.matrix th .group-toggle {
+  /* `th button` stretches header buttons to the cell; beside the name it overflowed onto the
+     first figure and took its clicks. */
+  width: auto;
+  margin: 0 0 0 6px;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  font: 12px system-ui;
+  color: #5c6b78;
+  cursor: pointer;
+}
+table.matrix th .group-toggle:hover,
+table.matrix th .group-toggle:focus-visible {
+  color: var(--ink, #1f2a33);
+  text-decoration: underline;
+}
+/* The implementation whose figure its group row shows. */
+td.heat.won {
+  text-decoration: underline 2px;
+  text-underline-offset: 3px;
+}
+/* The selected row's cells: a dashed ring, never bold. A solid 2px ring and bold type are the
+   leader mark (`.top`); a selection drawn the same way made every figure of the selected row read
+   as a column's best (28 beside a real best of 92.5). Shape, not tint, tells them apart. */
+td.heat.here {
+  position: relative;
+}
+/* Inside the cell, so a selected leader keeps its solid outline around the dashed ring. */
+td.heat.here::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border: 1.5px dashed var(--ink);
+  pointer-events: none;
+}
+td.heat:hover {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+/* A cell without a figure names its reason in the verdict tone (`verdicts.ts`): red for a wrong
+   answer a caller would receive, amber for a figure owed but missing, grey for a refusal by
+   design. Small italic type keeps a word from reading as a figure. */
+td.gap {
+  text-align: center;
+  font: italic 11px system-ui;
+  white-space: nowrap;
+  color: #6b7c8d;
+  background: #f1f4f6;
+  cursor: help;
+}
+td.gap.bad {
+  color: var(--red);
+  background: #fbe9e6;
+  font-weight: 600;
+}
+td.gap.warn {
+  color: var(--gold);
+  background: #fbf3e2;
+}
+/* Nothing owed: hatched, so it reads as "no such job" rather than as a cell left unfilled. */
+td.none {
+  background: repeating-linear-gradient(-45deg, #f7f9fa 0 4px, #eef2f5 4px 5px);
+}
+/* No figure, and the tab cannot say whether one was owed: a plain blank, never the hatch. */
+td.blank {
+  background: #f6f8fa;
+}
+p.hint {
+  font-size: 12px;
+  margin: 8px 0 0;
+}
+.headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin: 4px 0 2px;
+}
+.headline .figure {
+  font: 700 22px var(--mono);
+  letter-spacing: -0.5px;
+  margin-right: 4px;
+}
+dl.record.fields {
+  align-items: center;
+  margin: 10px 0;
+  padding: 8px 10px;
+  background: #f7f9fb;
+  border: 1px solid #e6ecef;
+  border-radius: 6px;
+}
+dl.record.fields dt {
+  font-size: 12px;
+}
+/* The selected row varied along one axis: a clickable bar list, the current row marked. */
+.across {
+  margin: 6px 0;
+}
+.across h3 {
+  margin-top: 12px;
+}
+button.line-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 6px;
+  margin: 0;
+  border: 0;
+  border-radius: 3px;
+  font: 12px var(--mono);
+  text-align: left;
+  --c: var(--bar-c);
+  background: linear-gradient(
+      color-mix(in srgb, var(--c) 30%, transparent),
+      color-mix(in srgb, var(--c) 30%, transparent)
+    )
+    left / calc(100% * var(--f)) 100% no-repeat;
+}
+button.line-bar[data-side="ours"] {
+  --c: var(--ours-bar);
+}
+button.line-bar:hover {
+  box-shadow: inset 0 0 0 1px #8fb0d6;
+  color: #12386f;
+}
+button.line-bar:active {
+  translate: 0 1px;
+}
+button.line-bar.current {
+  font-weight: 700;
+  box-shadow: inset 3px 0 var(--ink);
+}
+button.line-bar .figure {
+  font-variant-numeric: tabular-nums;
+}
+.rates tbody tr {
+  cursor: pointer;
+}
+.rates tr[style] > td:first-child {
+  box-shadow: inset 3px 0 var(--c);
+}
+p.code {
+  font: 12px var(--mono);
+  color: var(--ink);
+}
+/* Throughput values are short labels with full text on hover: wrapping them made one row six
+   lines tall. The table scrolls sideways instead. */
+section[data-view="Throughput"] #list td,
+.rates td {
+  white-space: nowrap;
+}
+/* Work timed, Input and Returns are plain phrases ("parse, copies input twice, parser reused",
+   "3.6 KB, 16-char chunks"): kept on one line they pushed Work timed and Returns past the pane's
+   right edge, so they wrap at their spaces, never inside a word. */
+section[data-view="Throughput"] #list td.timed,
+section[data-view="Throughput"]
+  #list
+  td:is([data-axis="input"], [data-axis="delivery"], [data-axis="representation"]) {
+  white-space: normal;
+  overflow-wrap: normal;
+  min-width: 6em;
+}
+/* Wrap long reader names between words to keep delivery and representation visible. */
+section[data-view="Throughput"] #list td:first-child {
+  white-space: normal;
+  max-width: 10em;
+}
+section[data-view="Throughput"] #list td:first-child button {
+  overflow-wrap: normal;
+}
+td button .part {
+  white-space: nowrap;
+}
+.rates tr[aria-selected="true"] td:first-child {
+  padding-left: 8px;
+}
+dl.record {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+dl.record dt {
+  color: #5b6b7c;
+}
+dl.record dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+dl.record dd.code {
+  font-family: ui-monospace, monospace;
+}
+/* Cells without a rate sit under the rate table, never in its sort; wrong answers stand out
+   because a caller would receive them as data. */
+#absent {
+  /* Keep the evidence searchable without laying it out above the fold. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 1px;
+  font-size: 13px;
+  padding: 4px 6px 12px;
+}
+#absent h3[data-kind="wrong answer"],
+#absent h3[data-kind="unexplained"] {
+  color: #a3271c;
+}
+#absent p.why {
+  color: #5b6b7c;
+  margin: 0 0 4px;
+}
+#absent p.absent {
+  margin: 2px 0;
+}
+#absent p.absent[data-kind="wrong answer"],
+#absent p.absent[data-kind="unexplained"] {
+  background: #fdeceb;
+  padding: 2px 4px;
+}
+/* The rate tables take the larger share: every figure and its reference must stay beside the
+   row; with an even split History's six unwrapped columns overflowed their half, while the
+   details pane wraps freely. */
+.split:has(section[data-view="Throughput"]) > section,
+.split:has(section[data-view="History"]) > section {
+  flex-grow: 1.6;
+}
+.rates thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.rates td {
+  padding: 3px;
+}
+.rates:not(.no-bars) td.rate {
+  background: linear-gradient(#51bcaa55, #51bcaa55) bottom left /
+    calc(100% * var(--speed) / var(--peak)) 4px no-repeat;
+}
+.rates:not(.no-bars) [data-side="ours"] td.rate {
+  background-image: linear-gradient(#3d6ef066, #3d6ef066);
+}
+.cost-comparison {
+  overflow: auto;
+}
+.cost-comparison table {
+  min-width: 650px;
+}
+.cost-comparison td:first-child {
+  white-space: nowrap;
+}
+/* Long case paths must leave the answer verdict visible beside the counters. */
+[data-view="Rust costs"] #rows :is(td:first-child, td:nth-child(2)) {
+  max-width: 17em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cost-comparison td:nth-child(2) {
+  text-align: left;
+  min-width: 9em;
+}
+.cost-explanation {
+  font-size: 12px;
+}
+/* No stacking below 1400 px for the rate tabs: the table and its details pane stay side by side
+   down to the general single-column point. Stacking with the table capped at 35dvh once left a
+   third of a laptop window of table over the pane; it guarded against a squeezed table hiding
+   fields, which the reflow (`section.reflow`, set by `fitTable`) now prevents by turning rows into blocks. */
+#rows td:first-child {
+  padding-left: 13px;
+}
+.quantity,
+th button:not(.v) {
+  white-space: nowrap;
+}
+th button:not(.v) {
+  text-align: inherit;
+  padding-block: 3px;
+}
+/* Sort controls only: a matrix row's group toggle is no sort. */
+th button:not(.v, .group-toggle)::after {
+  content: " ↕";
+  color: var(--faint);
+}
+th[aria-sort] {
+  background: #dbe8ff;
+  color: #123e9d;
+}
+th[aria-sort="ascending"] button::after {
+  content: " ↑";
+  color: inherit;
+}
+th[aria-sort="descending"] button::after {
+  content: " ↓";
+  color: inherit;
+}
+th button:focus-visible {
+  outline-offset: -1px;
+}
+.ok {
+  color: var(--sea);
+}
+.bad {
+  color: var(--red);
+  font-weight: 650;
+}
+.warn {
+  color: var(--gold);
+}
+.track {
+  background: #e7edf1;
+  height: 6px;
+  border-radius: 2px;
+  overflow: hidden;
+  margin: 6px 0;
+  display: flex;
+}
+.track b {
+  background: #13998a;
+}
+.track b.loss {
+  background: #e75f40;
+}
+.track b.side-ours {
+  background: var(--ours-bar);
+}
+pre {
+  font: 12px/1.55 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #f1f5f8;
+  border-radius: 5px;
+  padding: 9px;
+  margin: 5px 0;
+  max-height: 260px;
+  overflow: auto;
+}
+pre.source {
+  background: #122c41;
+  color: #b1fae3;
+  font-size: 14px;
+}
+details {
+  margin-top: 10px;
+}
+summary {
+  cursor: pointer;
+  color: #2856a5;
+}
+#pick {
+  max-width: 100%;
+  width: 100%;
+}
+.wide {
+  display: block;
+}
+.wide aside,
+[hidden] {
+  display: none !important;
+}
+:focus-visible {
+  outline: 3px solid #bb7900;
+  outline-offset: 1px;
+}
+/* Stacked (`fitChrome` saw the details pane wrap under the table): each takes the full width. */
+#work.stacked {
+  & > * {
+    flex-basis: 100%;
+  }
+  /* Below the table, short. Above it (`order: -1`), the details of the row selected on load, one
+     the reader never picked, pushed the first figure off the first screen of every tab on a
+     phone; at 48vh it once left the table one row. A picked row's details sit right under the
+     capped table. */
+  aside {
+    position: static;
+    max-height: 30vh;
+  }
+  section {
+    scroll-padding-top: 70px;
+  }
+}
+/* Stacked, the page scrolls past the controls to the details, so they stop sticking. */
+main:has(#work.stacked) .tools {
+  position: static;
+}
+/* `html.fold-controls`: set by `fitChrome` (inspection.html) exactly when the blocks above the
+   table, unfolded, would push it below a third of the window. Decided by measuring the content,
+   never by a window threshold: `max-height: 700px` left a 760 px tall window unfolded with a third
+   of it spent on controls, the defect this exists to prevent. `!important` because folding
+   overrides a part's own display (`#stats` is an id selector), the way `[hidden]` does. */
+html.fold-controls {
+  .fold-summary:not([hidden]) {
+    display: inline-block;
+    margin-bottom: 4px;
+  }
+  [data-narrow-fold]:not(.unfolded) .fold-body {
+    display: none !important;
+  }
+  /* Folded, a block is one small button: it flows inline beside the title instead of taking a
+     line of its own, and the folded controls row (search, summary, Rows/Matrix) stays one line. */
+  /* Folded blocks flow together like words, each line filled before the next starts: one line
+     each still spent a short window's third on five rows of a few buttons. */
+  #stats-fold:not(.unfolded),
+  .guide:not(.unfolded) {
+    display: inline;
+  }
+  /* The capture source folds into "About this view" with the title and guide. */
+  #source {
+    display: none;
+  }
+  .guide.unfolded .capture {
+    display: block;
+  }
+  .tools:not(.unfolded),
+  .filterbar:not(.unfolded),
+  #matrix-tools:not(.unfolded) {
+    display: inline-flex;
+    vertical-align: middle;
+    max-width: 100%;
+    margin: 0 6px 4px 0;
+  }
+  .fold-summary:not([hidden]) {
+    margin-right: 6px;
+  }
+  .tools:not(.unfolded),
+  #matrix-tools:not(.unfolded) {
+    flex-wrap: nowrap;
+  }
+  .fold-summary {
+    white-space: nowrap;
+  }
+  /* The legend's closed summary shares the axis button's line, cut to an ellipsis; opened, it
+     takes the full width as everywhere. */
+  #matrix-tools:not(.unfolded) .hint:not([open]) {
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  #matrix-tools:not(.unfolded) .hint:not([open]) summary {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+/* `header.crowded`: set by `fitChrome` when the brand and every tab leave the capture source too
+   little room to say which capture is open; it then takes its own truncated line under the bar
+   and the tabs share the brand's line, scrolling there if they must. Measured, never a width
+   threshold. */
+header.crowded {
+  & {
+    flex-wrap: wrap;
+  }
+  nav {
+    flex: 1 1 0;
+  }
+  #source {
+    flex-basis: 100%;
+    text-align: left;
+    padding-bottom: 2px;
+  }
+}
+/* `section.reflow`: set by `fitTable` (inspection.html) exactly when the row table's natural
+   width exceeds its box, so no row table ever scrolls sideways, at any window, pane state or
+   data. Neither the window (the details pane narrows a wide window's table) nor any fixed width
+   can decide it: a 925 px minimum once scrolled every table sideways up to 1440 px desktops, and
+   a 640 px box threshold still let History's 730 px of unwrappable columns overflow a 694 px box.
+   Each row becomes a block: its name on its own line, the other cells in equal wrapping tracks,
+   the header row in the same tracks so each label sits over its value. Throughput's tuned block
+   layout follows and overrides it. */
+section.reflow {
+  #list:not([hidden]),
+  #list :is(thead, tbody) {
+    display: block;
+  }
+  #list tr {
+    /* A wrapping flex row, never a grid: a name spanning `1 / -1` occupies every grid track, so
+       `auto-fill`/`auto-fit` kept unused tracks and left a blank strip (116 px in History at a
+       1200 px window). Equal bases and growth give the header row the same widths as each
+       value row, so each label stays over its value. */
+    display: flex;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--line);
+  }
+  /* Each column's basis is its OWN widest unbreakable content (`--b1`…, measured over every row
+     by `fitTable`), the same at that position in every row, so labels stay over values: one shared
+     basis (the widest of all columns) gave a `false` the width of "Effect differs · incomplete"
+     and put every short value on a line of its own. */
+  #list tr > * {
+    flex: 1 1 min(var(--b, 100px), 100%);
+  }
+  #list tr > :nth-child(2) {
+    --b: var(--b1);
+  }
+  #list tr > :nth-child(3) {
+    --b: var(--b2);
+  }
+  #list tr > :nth-child(4) {
+    --b: var(--b3);
+  }
+  #list tr > :nth-child(5) {
+    --b: var(--b4);
+  }
+  #list tr > :nth-child(6) {
+    --b: var(--b5);
+  }
+  #list tr > :nth-child(7) {
+    --b: var(--b6);
+  }
+  #list tr > :nth-child(8) {
+    --b: var(--b7);
+  }
+  #list tr > :nth-child(9) {
+    --b: var(--b8);
+  }
+  #list :is(th, td) {
+    border: 0;
+    padding: 3px 4px;
+    min-width: 0;
+  }
+  /* Every cell wraps and takes its flex width here, `nowrap` labels and width caps included: a
+     block exists because a row did not fit. `!important` because per-view rules outrank this
+     selector: History's `nowrap` input printed over its neighbour inside the block, and its
+     `td:first-child` 14em cap kept each value row's name inline under a header on its own line. */
+  #list :is(th, td) {
+    max-width: none !important;
+  }
+  #list :is(th, td),
+  #list :is(th, td) * {
+    white-space: normal !important;
+    overflow-wrap: anywhere !important;
+  }
+  #list tr > :first-child {
+    flex-basis: 100%;
+  }
+  &[data-view="Throughput"] #list:not([hidden]),
+  &[data-view="Throughput"] #list :is(thead, tbody) {
+    display: block;
+  }
+  &[data-view="Throughput"] #list tr {
+    display: grid;
+    contain-intrinsic-block-size: auto 67px;
+    grid-template-columns: 31% 39% 30%;
+    align-items: center;
+    border-bottom: 1px solid var(--line);
+  }
+  &[data-view="Throughput"] #list :is(th, td) {
+    border: 0;
+    padding: 3px 4px;
+    font-size: 11px;
+  }
+  &[data-view="Throughput"] #list tr > :first-child {
+    grid-column: span 2;
+  }
+  /* The three-track block leaves grid areas no heading fills; without a header background they
+     show the box's white as a hole in the header band. */
+  &[data-view="Throughput"] #list thead {
+    background: var(--heading);
+  }
+  &[data-view="Throughput"] #list tr > .rate {
+    grid-area: 1 / 3;
+    font-weight: 700;
+  }
+}
+/* Field names inside the count sentence read as words in it: the shared 6 px button padding spread
+   the sentence apart. Commas stay beside their names because the names share one inline span. */
+#range .act {
+  padding: 1px 2px;
+}

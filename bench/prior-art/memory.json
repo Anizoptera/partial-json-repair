@@ -1,0 +1,357 @@
+{
+  "bun 1.5.0": {
+    "partial-json-repair": {
+      "median": 45,
+      "low": 44,
+      "high": 46
+    },
+    "JSON.parse": {
+      "median": 33,
+      "low": 27,
+      "high": 36
+    },
+    "jsonrepair": {
+      "median": 58,
+      "low": 56,
+      "high": 61
+    },
+    "partial-json": {
+      "median": 39,
+      "low": 38,
+      "high": 40
+    },
+    "best-effort-json-parser": {
+      "median": 43,
+      "low": 42,
+      "high": 45
+    },
+    "json-repair-js": {
+      "median": 34,
+      "low": 32,
+      "high": 36
+    },
+    "untruncate-json": {
+      "median": 39,
+      "low": 37,
+      "high": 42
+    },
+    "repair-json-stream": {
+      "median": 52,
+      "low": 51,
+      "high": 54
+    },
+    "simdjson": {
+      "median": 32,
+      "low": 31,
+      "high": 34
+    },
+    "json5": {
+      "median": 53,
+      "low": 52,
+      "high": 54
+    },
+    "jsonc-parser": {
+      "median": 45,
+      "low": 43,
+      "high": 47
+    },
+    "secure-json-parse": {
+      "median": 33,
+      "low": 29,
+      "high": 34
+    },
+    "json-bigint": {
+      "median": 44,
+      "low": 43,
+      "high": 45
+    },
+    "Bun.JSON5": {
+      "median": 47,
+      "low": 45,
+      "high": 47
+    },
+    "Bun.JSONL": {
+      "median": 32,
+      "low": 31,
+      "high": 34
+    }
+  },
+  "bun 1.4.5": {
+    "partial-json-repair": {
+      "median": 40,
+      "low": 37,
+      "high": 47
+    },
+    "JSON.parse": {
+      "median": 30,
+      "low": 29,
+      "high": 31
+    },
+    "jsonrepair": {
+      "median": 55,
+      "low": 52,
+      "high": 58
+    },
+    "partial-json": {
+      "median": 35,
+      "low": 33,
+      "high": 37
+    },
+    "best-effort-json-parser": {
+      "median": 41,
+      "low": 40,
+      "high": 42
+    },
+    "json-repair-js": {
+      "median": 29,
+      "low": 27,
+      "high": 30
+    },
+    "untruncate-json": {
+      "median": 35,
+      "low": 34,
+      "high": 38
+    },
+    "repair-json-stream": {
+      "median": 57,
+      "low": 52,
+      "high": 59
+    },
+    "simdjson": {
+      "median": 29,
+      "low": 26,
+      "high": 30
+    },
+    "json5": {
+      "median": 50,
+      "low": 49,
+      "high": 53
+    },
+    "jsonc-parser": {
+      "median": 41,
+      "low": 40,
+      "high": 42
+    },
+    "secure-json-parse": {
+      "median": 29,
+      "low": 27,
+      "high": 30
+    },
+    "json-bigint": {
+      "median": 43,
+      "low": 43,
+      "high": 45
+    },
+    "Bun.JSON5": {
+      "median": 45,
+      "low": 42,
+      "high": 47
+    },
+    "Bun.JSONL": {
+      "median": 30,
+      "low": 29,
+      "high": 30
+    }
+  },
+  "node 24.24.0": {
+    "partial-json-repair": {
+      "median": 116,
+      "low": 115,
+      "high": 118
+    },
+    "JSON.parse": {
+      "median": 117,
+      "low": 114,
+      "high": 118
+    },
+    "jsonrepair": {
+      "median": 137,
+      "low": 134,
+      "high": 138
+    },
+    "partial-json": {
+      "median": 118,
+      "low": 115,
+      "high": 119
+    },
+    "best-effort-json-parser": {
+      "median": 148,
+      "low": 143,
+      "high": 150
+    },
+    "json-repair-js": {
+      "median": 117,
+      "low": 114,
+      "high": 118
+    },
+    "untruncate-json": {
+      "median": 118,
+      "low": 115,
+      "high": 119
+    },
+    "repair-json-stream": {
+      "median": 138,
+      "low": 134,
+      "high": 139
+    },
+    "simdjson": {
+      "median": 117,
+      "low": 113,
+      "high": 118
+    },
+    "json5": {
+      "median": 136,
+      "low": 131,
+      "high": 137
+    },
+    "jsonc-parser": {
+      "median": 121,
+      "low": 119,
+      "high": 123
+    },
+    "secure-json-parse": {
+      "median": 116,
+      "low": 113,
+      "high": 118
+    },
+    "json-bigint": {
+      "median": 135,
+      "low": 131,
+      "high": 135
+    }
+  },
+  "node 26.15.1": {
+    "partial-json-repair": {
+      "median": 112,
+      "low": 109,
+      "high": 113
+    },
+    "JSON.parse": {
+      "median": 112,
+      "low": 108,
+      "high": 113
+    },
+    "jsonrepair": {
+      "median": 129,
+      "low": 128,
+      "high": 131
+    },
+    "partial-json": {
+      "median": 111,
+      "low": 111,
+      "high": 113
+    },
+    "best-effort-json-parser": {
+      "median": 142,
+      "low": 139,
+      "high": 144
+    },
+    "json-repair-js": {
+      "median": 112,
+      "low": 111,
+      "high": 113
+    },
+    "untruncate-json": {
+      "median": 112,
+      "low": 110,
+      "high": 113
+    },
+    "repair-json-stream": {
+      "median": 146,
+      "low": 144,
+      "high": 150
+    },
+    "simdjson": {
+      "median": 110,
+      "low": 107,
+      "high": 113
+    },
+    "json5": {
+      "median": 129,
+      "low": 128,
+      "high": 130
+    },
+    "jsonc-parser": {
+      "median": 113,
+      "low": 112,
+      "high": 115
+    },
+    "secure-json-parse": {
+      "median": 112,
+      "low": 107,
+      "high": 113
+    },
+    "json-bigint": {
+      "median": 128,
+      "low": 127,
+      "high": 129
+    }
+  },
+  "deno 2.9.9": {
+    "partial-json-repair": {
+      "median": 57,
+      "low": 56,
+      "high": 57
+    },
+    "JSON.parse": {
+      "median": 54,
+      "low": 53,
+      "high": 54
+    },
+    "jsonrepair": {
+      "median": 91,
+      "low": 89,
+      "high": 91
+    },
+    "partial-json": {
+      "median": 68,
+      "low": 67,
+      "high": 69
+    },
+    "best-effort-json-parser": {
+      "median": 96,
+      "low": 95,
+      "high": 97
+    },
+    "json-repair-js": {
+      "median": 54,
+      "low": 54,
+      "high": 55
+    },
+    "untruncate-json": {
+      "median": 60,
+      "low": 59,
+      "high": 63
+    },
+    "repair-json-stream": {
+      "median": 101,
+      "low": 98,
+      "high": 104
+    },
+    "simdjson": {
+      "median": 54,
+      "low": 53,
+      "high": 55
+    },
+    "json5": {
+      "median": 88,
+      "low": 87,
+      "high": 88
+    },
+    "jsonc-parser": {
+      "median": 68,
+      "low": 67,
+      "high": 69
+    },
+    "secure-json-parse": {
+      "median": 54,
+      "low": 53,
+      "high": 55
+    },
+    "json-bigint": {
+      "median": 83,
+      "low": 82,
+      "high": 83
+    }
+  }
+}

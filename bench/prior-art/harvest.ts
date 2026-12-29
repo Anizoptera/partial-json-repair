@@ -41,7 +41,7 @@ import ts from "typescript-6";
 
 import { canonical } from "../../scripts/corpus/canonical";
 import { initParser, isExactNumber, LLM_FULL, repair, STRICT } from "../../src/index";
-import type { Parser } from "../../src/index";
+import type { AzaJsonParser } from "../../src/index";
 import { acquireSuite, REPAIR_SUITES } from "./suites";
 import {
   createStreamParser as configuredCreateStreamParser,
@@ -99,7 +99,7 @@ const note = (check: string, text: string, from: string, detail: string): void =
  * library and wrong to propagate here: these are the package's own literal presets, so a failure is
  * a defect in this script and has to stop it instead of surfacing as a union at every call site.
  */
-const parserFor = (options: Parameters<typeof initParser>[0]): Parser => {
+const parserFor = (options: Parameters<typeof initParser>[0]): AzaJsonParser => {
   return initParser(options);
 };
 
@@ -147,7 +147,7 @@ for (const [text, from] of inputs) {
   try {
     // Drained, not merely constructed: `parseMany` is a generator, so nothing runs until it is
     // consumed and an unconsumed one would prove only that calling it does not throw.
-    void [...configuredParseMany(text, full)].length;
+    void Array.from(configuredParseMany(text, full));
   } catch (e) {
     note("throws:parseMany", text, from, String(e));
   }

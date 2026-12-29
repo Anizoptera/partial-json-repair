@@ -1,6 +1,12 @@
 import { expect, it } from "vitest";
-import { incompatibleExports } from "../scripts/api-compatibility";
+import { incompatibleExports as incompatibleUnder } from "../scripts/api-compatibility";
+import { bunChecker } from "../scripts/typescript-compilers";
 import { normalizeDeclarations, reachable, records } from "../scripts/api-declarations";
+
+// Unit cases judge the rules with Bun's checker, which starts in a fraction of a second; release
+// analysis runs the same rules under every supported `tsc` (`typeScriptCheckers`).
+const incompatibleExports = (before: string, after: string) =>
+  incompatibleUnder(before, after, [bunChecker]);
 
 it("follows bound declaration references rather than member names and shadowed parameters", () => {
   const source = `

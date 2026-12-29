@@ -23,7 +23,7 @@ const stoppedViews = async () => {
   // A limit ends input ownership; detached recovery must still support reads and owned-copy edits.
   const out = [];
   for (const view of ["shared", "owned"]) for (const selected of [false, true]) {
-    const parser = createStreamParser({ view: view === "owned" ? ownedView : sharedView, select: selected ? select([["a"], ["b"]]) : false, maxRetained: 16, maxBuffer: 128, summary: true });
+    const parser = createStreamParser({ view: view === "owned" ? ownedView : sharedView, select: selected ? select([["a"], ["b"]]) : false, maxRetained: 16, maxBuffer: 128, failFast: true, summary: true });
     const check = snapshot => {
       const recovered = !snapshot.ok && snapshot.failure.kind === "limit-reached" && snapshot.failure.recovered;
       if (!recovered || recovered.complete || recovered.cut.kind !== "string" || recovered.cut.path.length !== 1 || recovered.cut.path[0] !== "b") throw new Error("stopped snapshot lost failure or cut");
@@ -61,7 +61,7 @@ globalThis.__useStoppedViewMemory = () => {
   let owners = [];
   const owner = (width, retain, view, paused, summary, index) => {
     const input = '{"a":1,"b":"body' + String.fromCharCode(39) + ',' + "x".repeat(width * 8 + index);
-    const parser = createStreamParser({ view: view === "owned" ? ownedView : sharedView, select: select([["a"], ["b"]]), maxBuffer: 128, maxRetained: 16, summary });
+    const parser = createStreamParser({ view: view === "owned" ? ownedView : sharedView, select: select([["a"], ["b"]]), maxBuffer: 128, maxRetained: 16, failFast: true, summary });
     const drain = parser.feed(input);
     let failed = 0, summaries = 0;
     const read = item => {

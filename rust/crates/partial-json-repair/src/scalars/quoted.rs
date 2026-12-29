@@ -1,438 +1,450 @@
-//! Read quoted content with one escape, control-character and quote-ambiguity state.
+//! What ends a quoted text: the units after a quote, an apostrophe or a foreign quote mark.
 
-use alloc::borrow::Cow;
-use alloc::string::ToString;
+use crate::chars::unit;
 
-use crate::builder::FRAGMENT_UNITS;
-use crate::chars::{flip, is_separator, unit};
-use crate::report::SwitchableRepair;
-use crate::scan::{ScanError, Scanner};
-use crate::value::JsonString;
-
-/// A possible wrong closer keeps the value and policy state from before its suffix was read.
-/// The suffix may belong to subsequent members, so it cannot be delivered as scalar content yet.
-struct Suspect<'a> {
-    at: usize,
-    prefix: JsonString<'a>,
-    dirty: bool,
-    bad_escape: bool,
+/// Whether `byte`, the first non-space byte after a double quote inside a container's string, is
+/// prose: an ASCII letter, digit or sentence punctuation. Structure, another string's opener (a
+/// missing comma), a comment, a backslash (an escaped delimiter), controls and every non-ASCII
+/// unit (Unicode spaces included) let the quote close. Read only through `quote_follower`.
+fn prose_after_quote(byte: u8) -> bool {
+    byte.is_ascii_graphic()
+        && !matches!(
+            byte,
+            b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"' | b'\'' | b'/' | b'\\'
+        )
 }
 
-/// A decided prefix moves across chunks; only the next undecided source unit is read again.
-pub(crate) struct QuotedState<'a> {
-    pub(crate) open: usize,
-    /// Keep the delimiter after its source byte is consumed.
-    pub(crate) quote: u32,
-    pub(crate) issues_start: usize,
-    next: usize,
-    out: Option<JsonString<'a>>,
-    /// UTF-8 bytes and UTF-16 units already counted; recounting the prefix at each pause is quadratic.
-    counted: (usize, usize),
-    suspect: Option<Suspect<'a>>,
-    dirty: bool,
-    bad_escape: bool,
-    escaped: bool,
+/// What a double quote inside a value string is, judged by the code units after it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QuoteFollower {
+    /// Prose follows (`He said "no".`): the quote is text. Asked only inside a container value; a
+    /// root string may be followed by prose and ends at its quote.
+    Text,
+    /// Structure, a line break, non-ASCII or the end of input follows: the quote ends the string.
+    End,
+    /// `+` and another string follow (`"x" +⏎ "y"`, how JavaScript source writes a long text): the
+    /// strings are one text (`string-concatenation`), which goes on after the next string's opening
+    /// quote, this many units past this quote. Readers keep reading the SAME string, and decoders
+    /// that see the quote inside a finished string's source skip the same units, so no builder ever
+    /// extends a placed value. Rejected: joining at the separator after the first string (the
+    /// `MissingComma` arm), which needs the placed string extended; no builder can.
+    Join(usize),
+    /// `""` beside a space or tab (`"he said ""hi"""`, how CSV and SQL escape a quote), or any `""`
+    /// once the string has doubled one: the pair is ONE text quote (`doubled-quote`), and reading
+    /// goes on two units past this quote. Without a space (`["a""b"]`) it is two strings missing
+    /// their comma, which the closing path recovers.
+    Doubled,
 }
 
-impl QuotedState<'_> {
-    /// A possible wrong closer can replay its suffix; decided decoded content needs no source.
-    pub(crate) fn retained_from(&self) -> usize {
-        self.suspect
-            .as_ref()
-            .map_or(self.next, |suspect| suspect.at)
+/// The one verdict at a value string's unescaped `"`: `prev` is the unit before it (`None` when it
+/// follows the opener, an empty string: `"""` opens a triple-quoted string, row (a), never a pair),
+/// `doubled` whether this string already read a pair. A pair is checked first; in a string that
+/// doubles its quotes a lone quote is the end (TypeScript `quoted-reader.ts`), so prose and joins
+/// are not tried there; otherwise `quote_follower` answers. `None` while the deciding unit has not
+/// arrived. Every reader and every decoder of a joined or doubled string's source calls this.
+pub(crate) fn quote_verdict(
+    prev: Option<u32>,
+    doubled: bool,
+    rest: impl IntoIterator<Item = u32> + Clone,
+    ended: bool,
+) -> Option<QuoteFollower> {
+    let blank = |c: Option<u32>| matches!(c, Some(0x20 | 0x09));
+    let mut ahead = rest.clone().into_iter();
+    match ahead.next() {
+        Some(0x22) if prev.is_some() => match ahead.next() {
+            None if !ended => return None,
+            after if doubled || blank(prev) || blank(after) => {
+                return Some(QuoteFollower::Doubled);
+            }
+            _ => {}
+        },
+        None if !ended && prev.is_some() => return None,
+        _ => {}
     }
-
-    /// Decoded content whose source interpretation is already settled.
-    pub(crate) fn snapshot_text(&self) -> JsonString<'static> {
-        self.out
-            .clone()
-            .map(JsonString::into_owned)
-            .unwrap_or(JsonString::Text(Cow::Borrowed("")))
+    if doubled {
+        return Some(QuoteFollower::End);
     }
-
-    fn into_owned(self) -> QuotedState<'static> {
-        let counted = match &self.out {
-            Some(JsonString::Text(text)) => (
-                text.len(),
-                self.counted.1 + text[self.counted.0..].encode_utf16().count(),
-            ),
-            _ => (0, 0),
-        };
-        QuotedState {
-            open: self.open,
-            quote: self.quote,
-            issues_start: self.issues_start,
-            next: self.next,
-            out: self.out.map(JsonString::into_owned),
-            counted,
-            suspect: self.suspect.map(|suspect| Suspect {
-                at: suspect.at,
-                prefix: suspect.prefix.into_owned(),
-                dirty: suspect.dirty,
-                bad_escape: suspect.bad_escape,
-            }),
-            dirty: self.dirty,
-            bad_escape: self.bad_escape,
-            escaped: self.escaped,
-        }
-    }
+    quote_follower::<true>(rest, ended)
 }
 
-/// Keep unchanged runs borrowed; only an escape or a second run requires concatenation.
-pub(super) fn append<'a>(out: &mut Option<JsonString<'a>>, piece: JsonString<'a>) {
-    let Some(current) = out.as_mut() else {
-        *out = Some(piece);
-        return;
+/// The verdict on an apostrophe inside a single-quoted value string (`'it's'`): prose after it
+/// (`s`) keeps it as text, anything else ends the string; `None` while the deciding unit has not
+/// arrived. The prose test is the double quote's (`quote_follower`, TypeScript applies one rule to
+/// both); pairs and `+` joins stay double-quote spellings, so only `Text` or `End` comes back.
+/// Ending at the first `'` read `'it'` and then `s'` as a member the input never spelled.
+pub(crate) fn apostrophe_verdict(
+    rest: impl IntoIterator<Item = u32>,
+    ended: bool,
+) -> Option<QuoteFollower> {
+    quote_follower::<false>(rest, ended)
+}
+
+/// Both quotes look past horizontal blanks once. Only double quotes
+/// can join across line breaks, so a failed join after a newline closes
+/// the string even if prose follows on the next line.
+fn quote_follower<const DOUBLE: bool>(
+    rest: impl IntoIterator<Item = u32>,
+    ended: bool,
+) -> Option<QuoteFollower> {
+    use QuoteFollower::{End, Join, Text};
+    let blank = |c| matches!(c, unit::SPACE | unit::TAB);
+    let mut it = rest.into_iter().enumerate();
+    let Some((_, first)) = it.find(|&(_, c)| !blank(c)) else {
+        return ended.then_some(End);
     };
-    match (current, piece) {
-        (JsonString::Text(text), JsonString::Text(piece)) => text.to_mut().push_str(&piece),
-        (JsonString::Units(units), piece) => units.to_mut().extend(piece.code_units()),
-        (current @ JsonString::Text(_), JsonString::Units(piece)) => {
-            let mut units: alloc::vec::Vec<_> = current.code_units().collect();
-            units.extend_from_slice(&piece);
-            *current = JsonString::Units(Cow::Owned(units));
-        }
-    }
-}
-
-fn value(out: Option<JsonString<'_>>) -> JsonString<'_> {
-    out.unwrap_or(JsonString::Text(Cow::Borrowed("")))
-}
-
-impl<'a> Scanner<'a> {
-    /// Read the same token before and after escapes: neither a control character nor an apparent
-    /// wrong closer ceases to matter when a later backslash changes how content is stored.
-    pub(super) fn quoted(
-        &mut self,
-        quote: u32,
-        retain_partial: bool,
-    ) -> Result<JsonString<'a>, ScanError> {
-        let open = self.at;
-        let QuotedState {
-            next,
-            issues_start,
-            mut out,
-            mut counted,
-            mut suspect,
-            mut dirty,
-            mut bad_escape,
-            mut escaped,
-            ..
-        } = self.quoted.take().unwrap_or(QuotedState {
-            open,
-            quote,
-            issues_start: self.issues().len(),
-            next: open + 1,
-            out: None,
-            counted: (0, 0),
-            suspect: None,
-            dirty: false,
-            bad_escape: false,
-            escaped: false,
-        });
-        self.at = next;
-        let start = open + 1;
-        let mut run = next;
-        // Candidacy can activate fragment delivery only after an earlier chunk banked a prefix.
-        // Deliver that decided prefix once; an ambiguous suffix still belongs to neither reading.
-        let decided = suspect.as_ref().map_or(next, |suspect| suspect.at);
-        if self
-            .builder
-            .fragment_source()
-            .is_some_and(|emitted| emitted < decided)
-        {
-            let prefix = suspect
-                .as_ref()
-                .map(|suspect| &suspect.prefix)
-                .or(out.as_ref());
-            if let Some(prefix) = prefix {
-                self.builder
-                    .fragment_decoded(decided, prefix.clone().into_owned());
-            }
-        }
-        if self.builder.fragment_source().is_some() {
-            counted = (0, 0);
-            // Delivered contents no longer belong to the parser. Keep only a suffix whose quote
-            // interpretation is pending; a completed fragment needs no duplicate whole value.
-            if let Some(suspect) = &mut suspect {
-                let prefix = suspect.prefix.code_units().count();
-                if prefix != 0 {
-                    out = Some(JsonString::Units(Cow::Owned(
-                        value(out.take()).code_units().skip(prefix).collect(),
-                    )));
-                    suspect.prefix = value(None);
-                }
-            } else {
-                out = None;
-            }
-        }
-
-        while let Some(c) = self.peek() {
-            if self.builder.fragment_source().is_some()
-                && (self.builder.has_fragments()
-                    || (suspect.is_none() && self.at - run >= FRAGMENT_UNITS))
-            {
-                self.at = self.input.ready_end(self.at);
-                self.quoted_run(&mut out, run, suspect.is_none())?;
-                self.quoted = Some(
-                    QuotedState {
-                        open,
-                        quote,
-                        issues_start,
-                        next: self.at,
-                        out,
-                        counted,
-                        suspect,
-                        dirty,
-                        bad_escape,
-                        escaped,
-                    }
-                    .into_owned(),
-                );
-                return Err(self.yield_output());
-            }
-            if suspect.is_none()
-                && c == flip(quote)
-                && self.input.get(self.at + 1).is_some_and(is_separator)
-            {
-                self.quoted_run(&mut out, run, true)?;
-                suspect = Some(Suspect {
-                    at: self.at,
-                    prefix: value(out.clone()),
-                    dirty,
-                    bad_escape,
-                });
-                run = self.at;
-            }
-            if c == quote {
-                if let Some(wrong) = suspect.take() {
-                    match self.closer_fits(self.at) {
-                        None => {
-                            self.quoted_run(&mut out, run, false)?;
-                            return Err(self.pause_quoted(QuotedState {
-                                open,
-                                quote,
-                                issues_start,
-                                next: self.at,
-                                out,
-                                counted,
-                                suspect: Some(wrong),
-                                dirty,
-                                bad_escape,
-                                escaped,
-                            }));
-                        }
-                        Some(false) => {
-                            return Ok(self.resolve_quote(open, wrong));
-                        }
-                        Some(true) => suspect = Some(wrong),
-                    }
-                }
-                self.quoted_run(&mut out, run, suspect.is_none())?;
-                // An unchanged empty string still borrows its span in the caller's input.
-                let text = if self.at == start {
-                    self.string_text(start, start)?
-                } else {
-                    value(out)
-                };
-                if let Some(suspect) = suspect {
-                    self.settle_quote_suffix(&text, &suspect);
-                }
-                self.at += 1;
-                if bad_escape {
-                    self.lenient(SwitchableRepair::InvalidEscape, open);
-                } else if dirty {
-                    self.unspellable(open);
-                }
-                if dirty && quote != unit::APOSTROPHE {
-                    self.edit_string(open, self.at, &text);
-                }
-                return Ok(text);
-            }
-            if c != unit::BACKSLASH {
-                dirty |= c < 0x20;
-                self.at += 1;
+    if DOUBLE && matches!(first, unit::LF | unit::CR | unit::PLUS) {
+        let mut plus = first == unit::PLUS;
+        let fallback = if plus { Text } else { End };
+        for (index, c) in it {
+            if crate::chars::is_ws(c) {
                 continue;
             }
-
-            self.quoted_run(&mut out, run, suspect.is_none())?;
-            escaped = true;
-            let escape = self.at;
-            self.at += 1;
-            let Some(e) = self.peek() else {
-                if !self.input_ended() {
-                    return Err(self.pause_quoted(QuotedState {
-                        open,
-                        quote,
-                        issues_start,
-                        next: escape,
-                        out,
-                        counted,
-                        suspect,
-                        dirty,
-                        bad_escape,
-                        escaped,
-                    }));
-                }
-                // A final backslash escapes no character; it changes the spelling, not the value.
-                dirty = true;
-                run = self.at;
-                break;
-            };
-            let piece = if e == unit::LOWER_U {
-                match self.unicode_escape() {
-                    Ok(Some(piece)) => piece,
-                    Ok(None) => {
-                        // Preserve an invalid Unicode spelling literally, including its backslash.
-                        self.at += 1;
-                        dirty = true;
-                        bad_escape = true;
-                        JsonString::Text(Cow::Borrowed("\\u"))
-                    }
-                    Err(error)
-                        if !self.input_ended()
-                            && error.kind == crate::scan::ScanErrorKind::UnexpectedEnd =>
-                    {
-                        return Err(self.pause_quoted(QuotedState {
-                            open,
-                            quote,
-                            issues_start,
-                            next: escape,
-                            out,
-                            counted,
-                            suspect,
-                            dirty,
-                            bad_escape,
-                            escaped,
-                        }));
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else if let Some(mapped) = crate::chars::escape(e) {
-                self.at += 1;
-                JsonString::Text(Cow::Owned(
-                    char::from_u32(mapped).unwrap_or('\u{fffd}').to_string(),
-                ))
-            } else if e == unit::APOSTROPHE {
-                self.at += 1;
-                dirty = true;
-                JsonString::Text(Cow::Borrowed("'"))
-            } else {
-                // Leave the character to the raw-run decoder; advancing one byte could split UTF-8.
-                dirty = true;
-                bad_escape = true;
-                JsonString::Text(Cow::Borrowed("\\"))
-            };
-            if suspect.is_none() && self.builder.fragment_source().is_some() {
-                self.builder.fragment_decoded(self.at, piece.into_owned());
-            } else {
-                append(&mut out, piece);
+            if !plus && c == unit::PLUS {
+                plus = true;
+                continue;
             }
-            run = self.at;
-        }
-
-        if !self.input_ended() {
-            // An opposite quote at the chunk edge may acquire a separator in the next chunk.
-            // Keep that character out of irreversible fragments until its follower is known.
-            if suspect.is_none()
-                && run < self.at
-                && self.input.get(self.at - 1) == Some(flip(quote))
-            {
-                self.at -= 1;
-                self.quoted_run(&mut out, run, true)?;
+            return Some(if plus && c == unit::QUOTE {
+                Join(index + 1)
             } else {
-                self.quoted_run(&mut out, run, suspect.is_none())?;
-            }
-            let state = QuotedState {
-                open,
-                quote,
-                issues_start,
-                next: self.at,
-                out,
-                counted,
-                suspect,
-                dirty,
-                bad_escape,
-                escaped,
-            }
-            .into_owned();
-            let units = match &state.out {
-                Some(JsonString::Text(_)) => state.counted.1,
-                Some(JsonString::Units(units)) => units.len(),
-                None => 0,
-            };
-            self.quoted = Some(state);
-            return Err(if retain_partial && !escaped {
-                self.pause_string(start, units.saturating_sub(6))
-            } else {
-                self.pause()
+                fallback
             });
         }
-        if let Some(suspect) = suspect {
-            return Ok(self.resolve_quote(open, suspect));
-        }
-        self.quoted_run(&mut out, run, true)?;
-        let text = value(out);
-        if escaped {
-            return Ok(self.unclosed_owned(start, quote, text, dirty, bad_escape));
-        }
-        self.lenient(SwitchableRepair::UnclosedString, open);
-        if quote != unit::APOSTROPHE {
-            if dirty {
-                self.edit_string(open, self.at, &text);
-            } else {
-                self.edit(self.at, self.at, Cow::Borrowed("\""));
+        return ended.then_some(fallback);
+    }
+    if !u8::try_from(first).is_ok_and(prose_after_quote) {
+        return Some(End);
+    }
+    // A word followed by a colon starts a member after a missing comma
+    // ({"a":"x" b:1}). Treating it as prose silently swallows that member.
+    let key =
+        |c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+    if !key(first) {
+        return Some(Text);
+    }
+    match it
+        .map(|(_, c)| c)
+        .skip_while(|&c| key(c))
+        .find(|&c| !blank(c))
+    {
+        Some(unit::COLON) => Some(End),
+        Some(_) => Some(Text),
+        None => ended.then_some(Text),
+    }
+}
+
+/// How the body of a string spelled with quotes JSON lacks decodes (`foreign_string`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForeignBody {
+    /// As written: typographic pairs, `&quot;` and a Markdown fence keep every unit, a backslash
+    /// included (a fence holds code, whose escapes are its own text).
+    Raw,
+    /// JSON escapes apply: `"""` is how Python-style prompts quote a JSON string.
+    Escaped,
+    /// The body of a JSON document pasted inside another string: its own escapes are spelled
+    /// twice, so `\\\"` is a quote and `\\\\` a backslash.
+    Pasted,
+}
+
+/// Where a foreign-quoted string's parts lie, in code units from its opener's first unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Foreign {
+    /// Where the body starts.
+    pub(crate) body: usize,
+    /// Where the body ends: the closer starts here.
+    pub(crate) end: usize,
+    /// The units the closer spells; 0 when the end of input cut the string (`unclosed-string`).
+    pub(crate) close: usize,
+    pub(crate) decode: ForeignBody,
+}
+
+/// What `foreign_string` finds where a key or value starts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ForeignOpener {
+    /// No foreign opener: the reader's own string, word or value rules decide.
+    No,
+    /// The opener or its closer is past the units given and input has not ended.
+    Wait,
+    Read(Foreign),
+}
+
+/// The one verdict on a string opened with quotes JSON lacks, where a key or value starts inside
+/// a container (`foreign-quote`): copied, generated and scraped text writes typographic pairs
+/// (word processors), `&quot;` (HTML), `\"` (a JSON document pasted as another string's body),
+/// `"""` (Python-style prompts) and, for values only, a Markdown fence a model wrote code in. Read
+/// as words, each split into members the input never spelled. `rest` holds the units from the
+/// opener on, as bytes of UTF-8 or WTF-8 storage or as UTF-16 units: a typographic quote is
+/// matched in either spelling and closed by its partner in the same spelling. Every reader
+/// calls this and decodes the body with `foreign_text`.
+/// Rejected: threading multi-unit closers through each reader's string loop (resume state,
+/// fragment delivery and retained bounds all assume a one-unit quote there). A provisional
+/// view can judge its current bytes as ended without settling the live token.
+pub(crate) fn foreign_string<I>(rest: I, ended: bool, value: bool) -> ForeignOpener
+where
+    I: Iterator<Item = u32> + Clone,
+{
+    const QUOTE: u32 = 0x22;
+    const BACKSLASH: u32 = 0x5c;
+    const TICK: u32 = 0x60;
+    const LF: u32 = 0x0a;
+    // `Some(true)` when `spelling` starts `it`, `Some(false)` when it does not, `None` when the
+    // units end inside a prefix of it.
+    fn starts(mut it: impl Iterator<Item = u32>, spelling: &[u32]) -> Option<bool> {
+        for &unit in spelling {
+            match it.next() {
+                None => return None,
+                Some(c) if c != unit => return Some(false),
+                Some(_) => {}
             }
         }
-        Ok(text)
+        Some(true)
     }
-
-    /// Keep decoded state before releasing the scanner's borrow on the input.
-    fn pause_quoted(&mut self, state: QuotedState<'a>) -> ScanError {
-        self.quoted = Some(state.into_owned());
-        self.pause()
-    }
-
-    /// Decode each raw run at its real source boundary; a pending mismatch suppresses delivery.
-    fn quoted_run(
-        &mut self,
-        out: &mut Option<JsonString<'a>>,
-        from: usize,
-        emit: bool,
-    ) -> Result<(), ScanError> {
-        if from < self.at {
-            let piece = self.string_text(from, self.at)?;
-            if emit {
-                self.fragment_text(from, self.at, &piece);
-            }
-            if !emit || self.builder.fragment_source().is_none() {
-                append(out, piece);
+    // The opener's verdict when its spelling may be cut: wait unless input ended.
+    let cut = || {
+        if ended {
+            ForeignOpener::No
+        } else {
+            ForeignOpener::Wait
+        }
+    };
+    // Whether a separator or the end follows a closer, past spaces and tabs: `None` while the
+    // edge of unfinished input leaves it open.
+    fn separates(mut after: impl Iterator<Item = u32>, ended: bool) -> Option<bool> {
+        loop {
+            match after.next() {
+                Some(0x20 | 0x09) => {}
+                Some(0x2c | 0x3a | 0x7d | 0x5d | 0x0a | 0x0d) => return Some(true),
+                Some(_) => return Some(false),
+                None => return ended.then_some(true),
             }
         }
-        Ok(())
     }
-
-    fn resolve_quote(&mut self, open: usize, suspect: Suspect<'a>) -> JsonString<'a> {
-        self.lenient(SwitchableRepair::QuoteMismatch, open);
-        if suspect.bad_escape {
-            self.lenient(SwitchableRepair::InvalidEscape, open);
-        } else if suspect.dirty {
-            self.unspellable(open);
+    // The body from `body` to the first `close`, or to the end of input (cut). A `judged`
+    // closer (the right single quote, also the typographic apostrophe) closes only where a
+    // separator or the end follows it, as `'` does: `‘it’s’` keeps its apostrophe instead of
+    // ending at it and dropping `’s` (TypeScript reads `‘` through the same judged loop as `'`).
+    let closed = |body: usize, close: &[u32], decode: ForeignBody, judged: bool| {
+        let mut it = rest.clone().skip(body);
+        let mut at = body;
+        loop {
+            if starts(it.clone(), close) == Some(true) {
+                let verdict = match judged {
+                    true => separates(it.clone().skip(close.len()), ended),
+                    false => Some(true),
+                };
+                match verdict {
+                    Some(true) => {
+                        return ForeignOpener::Read(Foreign {
+                            body,
+                            end: at,
+                            close: close.len(),
+                            decode,
+                        });
+                    }
+                    Some(false) => {}
+                    None => return ForeignOpener::Wait,
+                }
+            }
+            if it.next().is_none() {
+                return match ended {
+                    true => ForeignOpener::Read(Foreign {
+                        body,
+                        end: at,
+                        close: 0,
+                        decode,
+                    }),
+                    false => ForeignOpener::Wait,
+                };
+            }
+            at += 1;
         }
-        self.at = suspect.at + 1;
-        self.edit_string(open, self.at, &suspect.prefix);
-        suspect.prefix
+    };
+    let mut ahead = rest.clone();
+    let Some(first) = ahead.next() else {
+        return cut();
+    };
+    match first {
+        0x201c => closed(1, &[0x201d], ForeignBody::Raw, false),
+        0x2018 => closed(1, &[0x2019], ForeignBody::Raw, true),
+        0xe2 => match starts(rest.clone(), &[0xe2, 0x80]) {
+            None => cut(),
+            Some(false) => ForeignOpener::No,
+            Some(true) => match rest.clone().nth(2) {
+                None => cut(),
+                Some(0x9c) => closed(3, &[0xe2, 0x80, 0x9d], ForeignBody::Raw, false),
+                Some(0x98) => closed(3, &[0xe2, 0x80, 0x99], ForeignBody::Raw, true),
+                Some(_) => ForeignOpener::No,
+            },
+        },
+        0x26 => {
+            const ENTITY: [u32; 6] = [0x26, 0x71, 0x75, 0x6f, 0x74, 0x3b];
+            match starts(rest.clone(), &ENTITY) {
+                None => cut(),
+                Some(false) => ForeignOpener::No,
+                Some(true) => closed(ENTITY.len(), &ENTITY, ForeignBody::Raw, false),
+            }
+        }
+        BACKSLASH => match ahead.next() {
+            None => cut(),
+            Some(QUOTE) => {
+                // The closer is the first `\"` not inside a doubled escape (`\\\"`, `\\\\`).
+                let mut it = rest.clone().skip(2);
+                let mut at = 2;
+                loop {
+                    let mut look = it.clone();
+                    match (look.next(), look.next()) {
+                        (Some(BACKSLASH), Some(QUOTE)) => {
+                            return ForeignOpener::Read(Foreign {
+                                body: 2,
+                                end: at,
+                                close: 2,
+                                decode: ForeignBody::Pasted,
+                            });
+                        }
+                        (Some(BACKSLASH), Some(BACKSLASH))
+                            if matches!(
+                                (look.next(), look.next()),
+                                (Some(BACKSLASH), Some(QUOTE | BACKSLASH))
+                            ) =>
+                        {
+                            it.nth(3);
+                            at += 4;
+                        }
+                        (None, _) => {
+                            return match ended {
+                                true => ForeignOpener::Read(Foreign {
+                                    body: 2,
+                                    end: at,
+                                    close: 0,
+                                    decode: ForeignBody::Pasted,
+                                }),
+                                false => ForeignOpener::Wait,
+                            };
+                        }
+                        // A unit the chunk edge may complete into a closer or a doubled escape.
+                        (Some(BACKSLASH), None) if !ended => return ForeignOpener::Wait,
+                        _ => {
+                            it.next();
+                            at += 1;
+                        }
+                    }
+                }
+            }
+            Some(_) => ForeignOpener::No,
+        },
+        // `"""x"""`: an empty string cannot be followed by text, so three quotes open one string
+        // three quotes close; followed by structure, a blank or a fourth quote, it is the empty
+        // string the source wrote and a quote after it (the closing-quote rules decide).
+        // No unit past the one that decides is asked for: a string that arrives would wait for it.
+        QUOTE => match starts(ahead.clone(), &[QUOTE; 2]) {
+            None => cut(),
+            Some(false) => ForeignOpener::No,
+            Some(true) => match ahead.nth(2) {
+                None => cut(),
+                Some(QUOTE | 0x2c | 0x3a | 0x7d | 0x5d | 0x20 | 0x09 | 0x0a | 0x0d) => {
+                    ForeignOpener::No
+                }
+                Some(_) => closed(3, &[QUOTE; 3], ForeignBody::Escaped, false),
+            },
+        },
+        // A fence's language line is no content; a line break and three backticks close it, and
+        // a closer right after the language line is the empty string.
+        TICK if value => match starts(rest.clone(), &[TICK; 3]) {
+            None => cut(),
+            Some(false) => ForeignOpener::No,
+            Some(true) => {
+                let Some(line) = rest.clone().skip(3).position(|c| c == LF).map(|at| at + 3) else {
+                    // A language line the end of input cut stays a word.
+                    return cut();
+                };
+                match starts(rest.clone().skip(line + 1), &[TICK; 3]) {
+                    None => cut(),
+                    Some(true) => ForeignOpener::Read(Foreign {
+                        body: line + 1,
+                        end: line + 1,
+                        close: 3,
+                        decode: ForeignBody::Raw,
+                    }),
+                    Some(false) => {
+                        closed(line + 1, &[LF, TICK, TICK, TICK], ForeignBody::Raw, false)
+                    }
+                }
+            }
+        },
+        _ => ForeignOpener::No,
     }
+}
 
-    /// The true closer accepted the ambiguous suffix; only now may that suffix leave the parser.
-    fn settle_quote_suffix(&mut self, text: &JsonString<'_>, suspect: &Suspect<'_>) {
-        if self.builder.fragment_source().is_some() {
-            let suffix = text
-                .code_units()
-                .skip(suspect.prefix.code_units().count())
-                .collect();
-            self.builder
-                .fragment_decoded(self.at, JsonString::Units(Cow::Owned(suffix)));
+/// Decodes a foreign-quoted body (`foreign_string`) given as scalars, handing each scalar of the
+/// text to `push`. One decoder for every reader, so `\\\"` and `"""` bodies read alike everywhere.
+pub(crate) fn foreign_text(
+    scalars: impl Iterator<Item = u32> + Clone,
+    decode: ForeignBody,
+    mut push: impl FnMut(u32),
+) {
+    const BACKSLASH: u32 = 0x5c;
+    let mut it = scalars;
+    while let Some(c) = it.next() {
+        if c != BACKSLASH || decode == ForeignBody::Raw {
+            push(c);
+            continue;
+        }
+        let mut look = it.clone();
+        match decode {
+            ForeignBody::Pasted => match (look.next(), look.next(), look.next()) {
+                (Some(BACKSLASH), Some(BACKSLASH), Some(inner @ (0x22 | BACKSLASH))) => {
+                    push(inner);
+                    it = look;
+                }
+                // The pasted document's own escapes (`\n`, `\t`, `\u0041`) are spelled `\\n`: the
+                // outer string's `\\` gives `\`, and that escape decodes once more (TypeScript
+                // `quote-spelling.ts`). Kept as `\n` text, a pasted reply showed its line breaks
+                // as backslashes. `\\\\` is matched above first, so a literal backslash before a
+                // letter (`\\\\n`) stays `\n` text.
+                _ => {
+                    let mut inner = it.clone();
+                    let unit = match (inner.next(), inner.next()) {
+                        (Some(BACKSLASH), Some(0x75)) => (0..4).try_fold(0, |acc, _| {
+                            inner
+                                .next()
+                                .and_then(crate::chars::hex_value)
+                                .map(|digit| acc * 16 + digit)
+                        }),
+                        (Some(BACKSLASH), Some(e)) => crate::chars::escape(e),
+                        _ => None,
+                    };
+                    match unit {
+                        Some(unit) => {
+                            push(unit);
+                            it = inner;
+                        }
+                        None => push(c),
+                    }
+                }
+            },
+            _ => match look.next() {
+                Some(0x75) => {
+                    let hex: Option<u32> = (0..4).try_fold(0, |acc, _| {
+                        look.next()
+                            .and_then(crate::chars::hex_value)
+                            .map(|digit| acc * 16 + digit)
+                    });
+                    match hex {
+                        Some(unit) => {
+                            push(unit);
+                            it = look;
+                        }
+                        None => push(c),
+                    }
+                }
+                Some(e) => match crate::chars::escape(e) {
+                    Some(unit) => {
+                        push(unit);
+                        it = look;
+                    }
+                    None => push(c),
+                },
+                None => push(c),
+            },
         }
     }
 }

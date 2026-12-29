@@ -6,7 +6,7 @@ import { setImmediate as yieldHost } from "node:timers/promises";
 import { inspect } from "node:util";
 import OpenAI from "openai";
 import { parse, parseStream } from "../../dist/index";
-import type { StreamItem } from "../../dist/parser";
+import type { AzaJsonStreamItem } from "../../dist/parser";
 import { auto, cooperative, parseAsync } from "../../dist/async";
 import { captureHostContext, runtime } from "../async-host";
 import { canonicalDigest } from "../async-oracle";
@@ -50,7 +50,7 @@ if (process.argv[3] === "--oracle") {
     mode: HttpMode;
     ending: HttpEnding;
     parts: string[];
-    outcomes: (Awaited<ReturnType<typeof parseAsync>> | StreamItem<Record<never, never>>)[];
+    outcomes: (Awaited<ReturnType<typeof parseAsync>> | AzaJsonStreamItem<Record<never, never>>)[];
     sourceClosed: boolean;
     parserClosed: boolean;
     sourceError?: unknown;

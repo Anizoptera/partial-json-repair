@@ -163,7 +163,7 @@ function* spanEndOrder(
 // The recording index separates a match's own closer from its ancestors' at the same offset.
 function* shiftSpans(
   log: readonly { start: number; end: number; text: string }[],
-  spans: { start: number; end: number; until: number }[],
+  spans: { start: number; end: number; until: number; from?: number | undefined }[],
   units: number,
 ): Generator<void> {
   const order = yield* editOrder(log, units, "end");
@@ -178,7 +178,7 @@ function* shiftSpans(
       const span = spans[boundaries?.[query] ?? query];
       if (span === undefined) throw new Error("repair span order is incomplete");
       const offset = span[field];
-      const until = field === "start" ? Infinity : closingIndex(span);
+      const until = field === "start" ? (span.from ?? Infinity) : closingIndex(span);
       while (rank < log.length) {
         const index = order?.[rank] ?? rank;
         const edit = log[index];
@@ -203,8 +203,7 @@ function* shiftSpans(
 export function* spliceSteps(
   text: string,
   log: readonly { start: number; end: number; text: string }[],
-  // `from` is read on the linear path only, which every single-span call takes: a root's repair.
-  spans: { start: number; end: number; until: number; from?: number }[],
+  spans: { start: number; end: number; until: number; from?: number | undefined }[],
   units: number,
 ): Generator<void, string> {
   if (!Number.isSafeInteger(units) || units < 1) throw new RangeError("units must be positive");

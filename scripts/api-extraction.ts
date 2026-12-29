@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import ts from "typescript-6";
 import { releaseCommand } from "./package-artifacts";
 import { exported, valueExports } from "./api-declarations";
+import { scratchDir } from "./scratch";
 
 export interface ApiEntry {
   readonly entry: string;
@@ -168,8 +168,9 @@ export async function extractApi(packageDirectory: string): Promise<ExtractedApi
     ts.convertCompilerOptionsFromJson(compilerOptions, root).options,
   );
   const checker = program.getTypeChecker();
-  const work = await mkdtemp(path.join(tmpdir(), "pjr-api-extraction-"));
-  try {
+  using scratch = scratchDir("pjr-api-extraction-");
+  const work = scratch.path;
+  {
     // API Extractor resolves the package beside its config; link its owner instead of cloning it.
     await symlink(path.join(root, "package.json"), path.join(work, "package.json"));
     const results = await Promise.allSettled(
@@ -231,8 +232,6 @@ export async function extractApi(packageDirectory: string): Promise<ExtractedApi
       if (result.status === "rejected") throw result.reason;
       return result.value;
     });
-  } finally {
-    await rm(work, { recursive: true, force: true });
   }
 }
 

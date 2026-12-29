@@ -2,6 +2,7 @@
 # once, on the TypeScript side, and this reproduces it — see `corpus/AGENTS.md`.
 [package]
 name = "conformance"
+default-run = "conformance"
 version = "0.0.0"
 publish = false
 edition.workspace = true
@@ -14,6 +15,28 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# Poll the native driver against an always-ready source without an executor.
+futures-core = { version = "0.3.34", default-features = false }
 # `std` is on here and off in the core: this reads a file and prints a report, which is exactly the
 # per-variant wrapper work the core stays `no_std` in order to keep out of.
-partial-json-repair = { path = "../partial-json-repair" }
+partial-json-repair = { path = "../partial-json-repair", features = [
+  "std",
+  "preview",
+  "async",
+  "conformance",
+  "slice-edges",
+  "report",
+  "select",
+  "schema",
+  "shape",
+  "normalize-json",
+  "transfer-encode",
+  "transfer-decode",
+] }
+# Options are read through the binding's own decoder of the generated wire layout, never mapped by
+# hand here: one way for recorded options to reach Rust.
+partial-json-repair-boundary = { path = "../boundary" }
+
+[[bin]]
+name = "transfer"
+path = "src/transfer.rs"

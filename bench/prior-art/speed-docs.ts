@@ -8,7 +8,8 @@
  */
 import { parse as ours } from "../../dist/index.js";
 import { estimate, type EstimateOptions } from "../estimator.ts";
-import { sameValue } from "./same-value.ts";
+import { type Document, DOCUMENTS, type Observation, READERS } from "./inspection-scope.ts";
+import { sameValue, seenDifference, seenError } from "./same-value.ts";
 
 /** One library's entry points as the speed table calls them. */
 export type SpeedLib = {
@@ -24,11 +25,13 @@ export const ours0 = (text: string): unknown => {
   return r.value;
 };
 
-export const attempt = (fn: () => unknown): { ok: true; value: unknown } | { ok: false } => {
+export const attempt = (
+  fn: () => unknown,
+): { ok: true; value: unknown } | { ok: false; error: unknown } => {
   try {
     return { ok: true, value: fn() };
-  } catch {
-    return { ok: false };
+  } catch (error) {
+    return { ok: false, error };
   }
 };
 
@@ -40,7 +43,31 @@ export const payload = Array.from({ length: 400 }, (_, i) => ({
   nested: { deep: { ok: i % 2 === 0 } },
 }));
 export const records = JSON.stringify(payload);
-const messy = records.replaceAll('"name"', "name").slice(0, -200);
+/*
+ * DAMAGED INPUTS ARE COMMON GROUND: each has exactly one correct repair, so the expected value
+ * comes from the source rows and never from any parser's answer, ours included. Each damage is
+ * timed alone, so a reader built for one of them is timed on its own job, and once combined
+ * (unquoted keys cut between rows), because model output often carries both and a reader can be
+ * fast on each alone and slow on the two together (this package was, by about ten times).
+ *
+ * The single damaged document these replace cut the array 200 characters from its end, inside a
+ * string, and took OUR parser's answer as correct. Recovery of a half-written row is a policy
+ * choice libraries legitimately differ on, so every reader keeping a different part of it read as
+ * "wrong" while measuring our input choice, not its speed. It also mixed two damages, so a reader
+ * built for one of them (partial-json completes cut-off JSON; json5 reads unquoted keys) was never
+ * timed on its own job. Probed on every rival against these source values before adoption: each
+ * reader built for a damage returns exactly the source rows (Python json_repair excepted on
+ * unquoted keys, recorded as a different result in its record).
+ */
+/** Rows kept whole before the cut: the cut lands just after row KEPT-1's closing brace and comma. */
+const KEPT = 397;
+const rowEnds = [...records.matchAll(/\}\},/gu)].map((m) => m.index + 3);
+/** Cut off after a complete row, as a stream or a length limit stops: the complete rows survive. */
+const truncated = records.slice(0, rowEnds[KEPT - 1]);
+/** Every key `name` written without quotes, as models and hand-edited config often write keys. */
+const unquoted = records.replaceAll('"name"', "name");
+/** Both damages at once, cut after the same complete row, so the same rows survive. */
+const unquotedTruncated = truncated.replaceAll('"name"', "name");
 const jsonl = payload.map((r) => JSON.stringify({ id: r.id, v: `r${r.id}` })).join("\n");
 
 /*
@@ -64,23 +91,14 @@ const json5 = `[\n${payload
   )
   .join("\n")}\n]`;
 
-/** The documents every library is measured on. Named once; the tables and `baseline.ts` follow. */
-export const CASES = ["clean", "malformed", "jsonl", "jsonc", "json5"] as const;
-export type Case = (typeof CASES)[number];
-
-/** Per-byte rates in MB/s. Absent where the library did not produce the correct value. */
-export type Rates = Partial<Record<Case, number | undefined>>;
-
 /**
- * Exactly what `EMIT=json` prints. `baseline.ts` reads this type, so the wire format has one owner.
- *
- * Cells are keyed by any case name, not only {@link Case}: other runners (`stream.ts`, the native
- * and Python runners) emit workloads of their own beside the shared `clean` reference.
+ * The documents every library is measured on. Owned by the reader records' module, which the
+ * explorer bundles without `dist/`; this module only re-exports it under the runners' name.
  */
-export type Emitted = {
-  readonly runtime: string;
-  readonly rates: Readonly<Record<string, Readonly<Record<string, number | undefined>>>>;
-};
+export const CASES = DOCUMENTS;
+export type Case = Document;
+
+export type Rates = Partial<Record<Case, Observation>>;
 
 /**
  * Each case's document, the value a correct parse yields, and which entry point reads it.
@@ -94,10 +112,9 @@ export type Emitted = {
  */
 export const DOCS: Record<Case, { text: string; want: unknown; entry?: "many" }> = {
   clean: { text: records, want: payload },
-  // Truncated, so its correct answer is what OUR parser recovers — the one case with no answer
-  // independent of a parser. A library disagreeing with it gets a dash here and a line in the
-  // coverage table, not a rate.
-  malformed: { text: messy, want: ours0(messy) },
+  truncated: { text: truncated, want: payload.slice(0, KEPT) },
+  unquoted: { text: unquoted, want: payload },
+  "unquoted-truncated": { text: unquotedTruncated, want: payload.slice(0, KEPT) },
   // Each library's multi-value API where it has one and its ORDINARY parse otherwise: the column
   // asks whether a library returns all 400 values, not how. Two do, by quite different routes —
   // `parseMany` by design, and `jsonrepair` because repairing newline-delimited objects into one
@@ -111,6 +128,12 @@ export const DOCS: Record<Case, { text: string; want: unknown; entry?: "many" }>
   jsonc: { text: jsonc, want: payload },
   json5: { text: json5, want: payload },
 };
+
+// Count the same input bytes as native readers, outside the timed call on every host.
+const encoder = new TextEncoder();
+const inputBytes = Object.fromEntries(
+  CASES.map((job) => [job, encoder.encode(DOCS[job].text).length]),
+) as Record<Case, number>;
 
 /*
  * One kernel for every timing in the repository, so a number here is comparable with a number
@@ -137,15 +160,29 @@ export const speed = (libs: readonly SpeedLib[], options?: EstimateOptions): Map
   new Map(
     libs.map((lib) => {
       const rates: Rates = {};
-      for (const c of CASES) {
+      // The reader's record owns which documents it is owed (`inputs`); timing every document here
+      // put figures in the capture the schedule never owes, and the audit refused the whole run
+      // ("Call outside the input schedule") after every host had been measured.
+      const record = READERS.find((r) => r.runner === "js" && r.id === lib.name);
+      if (record === undefined) {
+        throw new Error(
+          `speed-docs: "${lib.name}" has no js record in inspection-scope.ts READERS; register it there (identity, inputs, timed work) before timing it`,
+        );
+      }
+      for (const c of CASES.filter((doc) => record.inputs.includes(doc))) {
         const doc = DOCS[c];
         const run = doc.entry === "many" ? (lib.many ?? lib.parse) : lib.parse;
         const got = attempt(() => run(doc.text));
         // A rate is reported only for a library that produced the right value, so an early return
         // or a partial read cannot appear here as throughput.
-        if (!got.ok || !sameValue(got.value, doc.want)) continue;
+        if (!got.ok || !sameValue(got.value, doc.want)) {
+          rates[c] = got.ok
+            ? { verdict: "answer differs", seen: seenDifference(doc.want, got.value) }
+            : { verdict: "call failed", seen: seenError(got.error) };
+          continue;
+        }
         rates[c] = timed(
-          doc.text.length,
+          inputBytes[c],
           () => {
             run(doc.text);
           },

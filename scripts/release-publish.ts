@@ -1,7 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { cleanPackage, releaseCommand } from "./package-artifacts";
+import { scratchDir } from "./scratch";
 import { readReleaseInputs, RELEASE_DIRECTORY, RELEASE_REPOSITORY } from "./release-inputs";
 import {
   awaitRegistryArchive,
@@ -48,15 +47,14 @@ export async function publishRelease(tag: string, version: string): Promise<void
         `npm already holds different bytes for ${item.name}@${version}; never overwrite or move its tag.`,
       );
     if (existing === undefined) {
-      // Scratch exists only around the credentialed repack; retained evidence is never its output directory.
-      // oxlint-disable-next-line no-await-in-loop -- retain publication order
-      const work = await mkdtemp(path.join(tmpdir(), "pjr-publish-"));
-      try {
+      // Scratch exists only around the credentialed repack; retained evidence is never its output
+      // directory. Released at the end of this block, before the next upload advances.
+      {
+        using work = scratchDir("pjr-publish-");
         // oxlint-disable-next-line no-await-in-loop -- the cleaner must prove identity before this upload
-        await cleanPackage(item.directory, work, "publish", { PJR_EXPECTED_ARCHIVE: reviewed });
-      } finally {
-        // oxlint-disable-next-line no-await-in-loop -- release the current upload's scratch before advancing
-        await rm(work, { recursive: true, force: true });
+        await cleanPackage(item.directory, work.path, "publish", {
+          PJR_EXPECTED_ARCHIVE: reviewed,
+        });
       }
       // oxlint-disable-next-line no-await-in-loop -- the alias must not upload before main is served
       await awaitRegistryArchive(item.name, version);

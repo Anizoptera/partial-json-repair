@@ -9,16 +9,108 @@ name = "rust-prior-art"
 version = "0.0.0"
 edition = "2024"
 publish = false
+# `src/bin/pjr-kpc.rs` (the counter helper) is a second binary; without this every documented
+# `cargo run ... -- profile:` call fails with "available binaries".
+default-run = "rust-prior-art"
+
+[features]
+# --coexist compares this combination of public routes with the normal bench build.
+# Keep answer-changing variants separate so they cannot silently change the job being timed.
+all = [
+  "partial-json-repair/async",
+  "partial-json-repair/boundary",
+  "partial-json-repair/derive",
+  "partial-json-repair/normalize-json",
+  "partial-json-repair/preview",
+  "partial-json-repair/safe-text",
+  "partial-json-repair/transfer-decode",
+  "partial-json-repair/transfer-encode",
+]
+
+# Variant builds (`insn.ts` rows `<subject>+<variant>:<case>`): each turns
+# on one optional feature in every crate that offers it, so the same subjects then do the feature's
+# job. Never on in the default build: Cargo unifies features, so one would change every row of that
+# crate. Our own reader keeps exact numbers and replaces malformed UTF-8 without a Cargo feature, so
+# only the rivals need one.
+feat-arbitrary-precision = ["sonic-rs/arbitrary_precision", "serde_json/arbitrary_precision"]
+feat-utf8-lossy = ["sonic-rs/utf8_lossy"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Loop-only instruction counts (`retired` in src/main.rs); the version already in the lock.
+libc = "0.2.191"
+
+[build-dependencies]
+cc = "1.14.0"
 
 [dependencies]
-jiter = "0.16.0"
-partial-json-repair = { path = "../crates/partial-json-repair" }
-serde_json = "1.0.151"
+actson = "2.1.1"
+bufjson = { version = "1.3.0", features = ["read"] }
+deser-incomplete = "0.1.2"
+jaq-core = "3.1.2"
+jaq-json = "2.0.3"
+jaq-std = "3.0.4"
+jiter = { version = "0.21.0", features = ["serde"] }
+jq-rs = "0.4.1"
+# Links the current libjq through pkg-config (Homebrew jq), not jq-rs's vendored jq 1.6.
+jq-sys = { version = "0.2.2", features = ["pkg-config"] }
+json-skimmer = "1.0.0"
+json_partial = "0.2.1"
+jsonmodem = "0.1.0"
+jsonpath-rust = "1.0.13"
+jsonrepair-rs = "0.2.8"
+llm_json = "1.0.3"
+partial-json-fixer = "0.5.5"
+qj = "0.3.0"
+partial-json-repair = { path = "../crates/partial-json-repair", features = [
+  "conformance",
+  # Changing a parsed value and building one (`src/jobs/editing.rs`).
+  "edit",
+  "merge",
+  # The damage-account row (`ours-reported`, caller job 3).
+  "report",
+  "select",
+  # Schema-guided streamed views (CV1: `project_partial` per delta).
+  "schema",
+  "serde",
+  # Schema exploration rows (`AzaJsonParser::shape`).
+  "shape",
+  # Record shape fingerprints (`record_shape`, the drift-check job over JSONL).
+  "record-shape",
+  # Rust callers build with std; the reader job (S3, `read_chunks`) needs it.
+  "std",
+] }
+repair_json = "0.1.0"
+rsonpath-lib = "0.10.1"
+memchr = "2.8.4"
+# The `read:mmap` route (ROADMAP M13): a store mapped instead of copied; already in the lock via a rival.
+memmap2 = "0.9.12"
+# Default features only (the safe tier the crate ships), so no `ours` figure changes.
+partial-json-repair-kernels = { path = "../crates/partial-json-repair-kernels" }
+rsonpath-syntax = "0.4.2"
+safe-json-repair = "0.1.2"
+# Typed-fill job rows (R5, T1) need a derived struct on both sides of the comparison.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["unbounded_depth"] }
 serde_json5 = "0.2.1"
-simd-json = "0.18.1"
-sonic-rs = "0.5.8"
-struson = { version = "0.7.2", features = ["serde", "simple-api"] }
+serde_json_lenient = "0.2.4"
+serde_json_path = "0.7.2"
+simd-json = "0.19.0"
+succinctly = "0.8.0"
+sonic-rs = "0.5.12"
+
+struson = { version = "0.8.0", features = ["serde", "simple-api"] }
 tinyjson = "2.5.1"
+tryparse = "0.4.4"
+vexy-json = "1.5.14"
+
+# Large pinned queries visit overlapping subtrees. Keep the untimed
+# replay optimized without paying for cross-crate LTO per variant.
+[profile.conform]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true
 
 [profile.release]
 # The shipping profile, deliberately: a rival measured under settings a consumer would not install

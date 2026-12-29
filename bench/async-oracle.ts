@@ -2,7 +2,8 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { canonical, writeCanonical } from "../scripts/corpus/canonical";
+import { writeCanonical } from "../scripts/corpus/canonical";
+import { workloadFields } from "./async-schedule";
 import type { AsyncWorkload } from "./async-cases";
 import { runtime } from "./async-host";
 
@@ -10,12 +11,8 @@ import { runtime } from "./async-host";
 export const workloadIdentity = (workload: AsyncWorkload) => ({
   runtime: runtime(),
   target: `${process.platform}-${process.arch}`,
-  input: typeof workload.input === "string" ? ("text" as const) : ("bytes" as const),
+  ...workloadFields(workload),
   inputDigest: createHash("sha256").update(workload.input).digest("hex"),
-  operation: workload.operation,
-  options: canonical(workload.options ?? {}),
-  size: workload.input.length,
-  workload: workload.id,
 });
 
 export const canonicalDigest = (value: unknown): string => {

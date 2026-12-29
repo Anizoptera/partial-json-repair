@@ -25,10 +25,10 @@
  * already fails here.
  */
 import { build } from "bun";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { FEATURE_MARKERS } from "./consumer-markers";
+import { scratchDir } from "./scratch";
 
 const FEATURES = Object.entries(FEATURE_MARKERS).map(([name, marker]) => ({ name, marker }));
 
@@ -47,6 +47,119 @@ interface Case {
  * distinguishes a separate retention edge; the full import controls every marker.
  */
 const CASES: readonly Case[] = [
+  {
+    name: "nested JSON normalization",
+    imports: "{ normalize, json }",
+    body: "if (!normalize({ convert: json }, { value: '{\"n\":1}' }).present) throw new Error('missing decoded value');",
+    wants: [
+      "normalization",
+      "nested JSON",
+      "views",
+      "view readers",
+      "view frame readers",
+      "stream position history",
+    ],
+  },
+  {
+    name: "normalization",
+    imports: "{ normalize }",
+    body: "if (!normalize({ kind: 'value' }, { value: 1 }).present) throw new Error('missing normalization');",
+    wants: ["normalization"],
+  },
+  {
+    name: "transfer encoding",
+    imports: "{ encodeUpdates }",
+    body: "const stream = encodeUpdates([]); await stream.next(); await stream.close();",
+    wants: ["transfer encoding", "transport"],
+  },
+  {
+    name: "transfer byte body",
+    imports: "{ encodeUpdateBytes }",
+    body: "const stream = encodeUpdateBytes([], () => {}); await stream.next(); await stream.return?.();",
+    wants: ["transfer bytes", "transfer encoding", "transport"],
+  },
+  {
+    name: "transfer receipt",
+    imports: "{ decodeUpdates }",
+    body: "const stream = decodeUpdates([]); await stream.next(); await stream.close();",
+    wants: ["transfer receipt", "transport"],
+  },
+  {
+    name: "live view push",
+    imports: "{ createStreamParser, liveView }",
+    body: "const stream = createStreamParser({ view: liveView }); stream.current(); stream.close();",
+    wants: ["views", "view readers", "view frame readers", "stream position history", "live views"],
+  },
+  {
+    name: "live preview pull",
+    imports: "{ parseStream, LIVE_PREVIEW }",
+    body: "const stream = parseStream([], LIVE_PREVIEW); stream.current(); await stream.close();",
+    wants: [
+      "views",
+      "view readers",
+      "view frame readers",
+      "stream position history",
+      "live views",
+      "stream previews",
+      "transport",
+    ],
+  },
+  {
+    name: "unfrozen shared view push",
+    imports: "{ createStreamParser, unfrozenSharedView }",
+    body: "const stream = createStreamParser({ view: unfrozenSharedView }); stream.snapshot(); stream.close();",
+    wants: ["views", "view readers", "view frame readers", "stream position history"],
+  },
+  {
+    name: "unfrozen shared view pull",
+    imports: "{ parseStream, unfrozenSharedView }",
+    body: "const stream = parseStream([], { view: unfrozenSharedView }); stream.snapshot(); await stream.close();",
+    wants: ["views", "view readers", "view frame readers", "stream position history", "transport"],
+  },
+  {
+    name: "network preview",
+    imports: "{ parseStream, NETWORK_PREVIEW }",
+    body: "const stream = parseStream([], NETWORK_PREVIEW); stream.snapshot(); await stream.close();",
+    wants: [
+      "views",
+      "view readers",
+      "view frame readers",
+      "transport",
+      "stream position history",
+      "stream previews",
+    ],
+  },
+  {
+    name: "configured streaming pacing",
+    imports: "{ parseStream, streamPacing }",
+    body: "const stream = parseStream([], { pacing: streamPacing({ workMilliseconds: 3 }) }); await stream.close();",
+    wants: ["transport", "stream position history"],
+  },
+  {
+    name: "streaming preview push",
+    imports: "{ createStreamParser, STREAMING_PREVIEW }",
+    body: "const stream = createStreamParser(STREAMING_PREVIEW); stream.snapshot(); stream.close();",
+    wants: [
+      "views",
+      "view readers",
+      "view frame readers",
+      "stream position history",
+      "stream previews",
+    ],
+  },
+  {
+    name: "streaming preview pull",
+    imports: "{ parseStream, STREAMING_PREVIEW }",
+    body: "const stream = parseStream([], STREAMING_PREVIEW); stream.snapshot(); await stream.close();",
+    wants: [
+      "views",
+      "view readers",
+      "view frame readers",
+      "transport",
+      "stream position history",
+      "stream previews",
+    ],
+  },
   // The control: importing everything must contain everything, or the probes below prove nothing.
   {
     name: "everything",
@@ -61,6 +174,12 @@ const CASES: readonly Case[] = [
     wants: [],
   },
   {
+    name: "safeText",
+    imports: "{ parse, safeText }",
+    body: "if (parse('{\"a\":1}', { safeText }) === undefined) throw new Error('unreachable');",
+    wants: ["safe text"],
+  },
+  {
     name: "skip only",
     imports: "{ parse, skip }",
     body: 'if (parse(\'{"a":1,"embedding":[1,2]}\', { skip: skip([["embedding"]]) }) === undefined) throw new Error(\'unreachable\');',
@@ -72,6 +191,32 @@ const CASES: readonly Case[] = [
     body: "if (parse('{\"a\":1}', { select: select([[\"a\"]]) }) === undefined) throw new Error('unreachable');",
     // Fragment constructors and their position history travel only through their own imports.
     wants: ["fragment setup guidance", "multi-value delivery"],
+  },
+  {
+    name: "select with text matching",
+    imports: "{ parse, select, keyMatch, ANY_DEPTH }",
+    body: "if (parse('{\"aId\":1}', { select: select([[ANY_DEPTH, keyMatch({ suffix: 'Id' })]]) }) === undefined) throw new Error('unreachable');",
+    wants: ["fragment setup guidance", "multi-value delivery", "text matching"],
+  },
+  {
+    name: "select with an index range",
+    imports: "{ parse, select, indexRange }",
+    body: "if (parse('[1,2]', { select: select([[indexRange({ from: 1 })]]) }) === undefined) throw new Error('unreachable');",
+    wants: ["fragment setup guidance", "multi-value delivery", "index ranges"],
+  },
+  {
+    name: "shape only",
+    imports: "{ shape }",
+    body: "if (shape('{\"a\":1}').values !== 1) throw new Error('unreachable');",
+    // Every value of the input folds into one summary, so it reads through readMany, whose call site
+    // names the delivery hook; the size row proves selector and Picks themselves stay out.
+    wants: ["shape summaries", "multi-value delivery"],
+  },
+  {
+    name: "shape with schema export",
+    imports: "{ shape, shapeToJsonSchema }",
+    body: "if (shapeToJsonSchema(shape('{\"a\":1}').shape) === undefined) throw new Error('unreachable');",
+    wants: ["shape summaries", "shape schema export", "multi-value delivery"],
   },
   {
     name: "parseAsync only",
@@ -92,9 +237,25 @@ const CASES: readonly Case[] = [
     body: "if (parseStream([]) === undefined) throw new Error('unreachable');",
     wants: ["transport", "stream position history"],
   },
+  {
+    name: "project only",
+    imports: "{ project }",
+    body: "if (project({}, '{}') === undefined) throw new Error('unreachable');",
+    // A finished reply needs the repairs, never the stream-partial walk. `schema-candidate` (on by
+    // default) reads later roots to find the first that fits, so the multi-root reader is required.
+    wants: ["schema reading", "schema repairs", "multi-value delivery"],
+  },
+  {
+    name: "projectPartial only",
+    imports: "{ projectPartial }",
+    body: "if (projectPartial({}, { value: 1 }) === undefined) throw new Error('unreachable');",
+    // Rendering a stream needs the partial walk, never the schema repairs.
+    wants: ["schema reading", "schema partials"],
+  },
 ];
 
-const work = await mkdtemp(join(tmpdir(), "pjr-shake-"));
+using scratch = scratchDir("pjr-shake-");
+const work = scratch.path;
 
 /** One entry point's verdict: every marker that disagreed with what the entry imports. */
 const inspect = async (probe: Case): Promise<string[]> => {
@@ -125,12 +286,7 @@ const inspect = async (probe: Case): Promise<string[]> => {
 
 // Concurrent: the entry points share nothing but the source graph they read, and the lane's
 // whole-run deadline is what bounds them.
-let failures: string[];
-try {
-  failures = (await Promise.all(CASES.map((probe) => inspect(probe)))).flat();
-} finally {
-  await rm(work, { recursive: true });
-}
+const failures = (await Promise.all(CASES.map((probe) => inspect(probe)))).flat();
 
 if (failures.length === 0) {
   console.log(`treeshake: ${String(CASES.length)} entry points carry only what they import`);

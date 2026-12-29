@@ -4,9 +4,9 @@
 /** Package the Rust crate and drive its shipped bytes from external consumers. */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { scratchDir } from "../../../scripts/scratch";
 
 type CargoPackage = {
   readonly name: string;
@@ -37,7 +37,8 @@ if (packaged.status !== 0) throw new Error(packaged.stderr.trimEnd());
 
 const crate = resolve("rust/target/package", `${product.name}-${product.version}.crate`);
 if (!existsSync(crate)) throw new Error(`cargo package did not produce ${crate}`);
-const temporary = mkdtempSync(join(tmpdir(), "partial-json-repair-rust-package-"));
+using scratch = scratchDir("partial-json-repair-rust-package-");
+const temporary = scratch.path;
 
 const run = (args: readonly string[]): string | undefined => {
   const result = spawnSync(process.execPath, [cargo, ...args], {
@@ -53,7 +54,7 @@ const file = (relative: string, contents: string): void => {
   writeFileSync(target, contents);
 };
 
-try {
+{
   const extracted = spawnSync("tar", ["-xzf", crate, "-C", temporary], { encoding: "utf8" });
   if (extracted.status !== 0) throw new Error(extracted.stderr.trimEnd());
   symlinkSync(resolve(root, "rust-toolchain.toml"), join(temporary, "rust-toolchain.toml"));
@@ -108,8 +109,6 @@ fn recovers() {
     (failure): failure is string => failure !== undefined,
   );
   if (failures.length > 0) throw new Error(failures.join("\n---\n"));
-} finally {
-  rmSync(temporary, { recursive: true, force: true });
 }
 
 console.log("packed Rust crate: core, no_std, Serde and async consumers passed");

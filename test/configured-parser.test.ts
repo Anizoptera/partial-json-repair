@@ -96,6 +96,7 @@ describe("a parser is configuration, a stream parser is state", () => {
     // A refusal reads nothing, so the configured report is present and empty.
     expect(parse("[]", p).diagnostics).toMatchObject({ repairs: [], errors: [] });
     expect(parse("[]", p, { diagnostics: false })).not.toHaveProperty("diagnostics");
+    expect([...parseMany("[]", p, { diagnostics: false })][0]).not.toHaveProperty("diagnostics");
     const closedStream = createStreamParser(p);
     expect([...closedStream.feed("[]"), ...closedStream.end()].map((item) => failed(item))).toEqual(
       [refusal, refusal],
@@ -107,7 +108,7 @@ describe("a parser is configuration, a stream parser is state", () => {
 
     // A bad option is the caller's bug whether or not the parser is open; `parser-closed` would
     // hide it until the same call reached an open parser.
-    const badDepth = { kind: "invalid-options", field: "maxDepth", reason: "positive-integer" };
+    const badDepth = { kind: "invalid-options", field: "maxDepth", reason: "limit" };
     expect(configurationCause(() => parse("[]", p, { maxDepth: 0 }))).toEqual(badDepth);
     expect(configurationCause(() => parseMany("[]", p, { maxDepth: 0 }))).toEqual(badDepth);
     expect(configurationCause(() => createStreamParser(p, { view: "x" as never }))).toEqual({
@@ -133,5 +134,20 @@ describe("a parser is configuration, a stream parser is state", () => {
     const disposed = parser();
     disposed[Symbol.dispose]();
     expect(failed(parse("[]", disposed))).toEqual(refusal);
+  });
+
+  it("keeps a pending parseMany iterator independent of parser cleanup and overrides", () => {
+    const p = parser({ maxDepth: 1 });
+    const pending = parseMany('{"a":{"x":1,}} {"b":[1,2', p, { maxDepth: 16, diagnostics });
+    expect(p.close()).toEqual({ ok: true, value: undefined });
+    const items = [...pending];
+    expect(items.map((item) => (item.ok ? item.value : item.failure))).toEqual([
+      { a: { x: 1 } },
+      { b: [1, 2] },
+    ]);
+    expect(items.map((item) => item.diagnostics.repairs.map((entry) => entry.kind))).toEqual([
+      ["trailing-comma"],
+      ["unclosed-array", "unclosed-object"],
+    ]);
   });
 });

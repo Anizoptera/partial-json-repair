@@ -30,7 +30,7 @@ the agreed shape on stdout and registering it; it does not mean a second report.
 
 **Machine and versions.** Apple M4 Max, macOS 26.5.2. Rounding limits displayed precision; it does
 not remove sampling variation or host-load effects. Each table's named run governs its figures.
-`baseline.json` stores accepted speed estimates; `bench/prior-art/package.json` pins the current
+`baseline.json` holds the accepted run. New captures retain paired samples. Older tables contain rounded ratios alone and cannot establish repeatability. `bench/prior-art/package.json` pins the current
 comparison adapters.
 
 Each library is driven through **its own best entry point** — `jsonrepair` repairs text, so it is
@@ -58,12 +58,44 @@ missing key. `best-effort-json-parser` fails the truncated object because `{"a":
 | trailing comma | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ |
 | single quotes | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | unquoted keys | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ |
-| comments | ✓ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ |
+| comments | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ |
 | JS literals | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ |
 | JSON in prose | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | fenced block | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
 | prose is not JSON | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ |
+| Python literals | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| missing comma | ✓ | ✗ | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| missing open quote | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| typographic quotes | ✓ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| apostrophe in single-quoted text | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| escaped document | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| HTML-entity quotes | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| doubled quote as escape | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| triple-quoted string | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| fenced code as a value | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| string concatenation | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| line continuation | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ | ✗ | ✗ | ✓ | ✗ |
+| JSON5 escapes | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ |
+| zero-width space | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| # comment | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| HTML comment | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| ellipsis | ✓ | ✗ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| wrapper call | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| Python tuple | ✓ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| empty value | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ |
+| key without value | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| members without braces | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| premature root close | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| array closed by a member | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| members inside an array | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| row after a closed array | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| answer after a thinking block | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| string cut before a closer | ✓ | ✗ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| bare members without braces | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| premature close in an array | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | `__proto__` survives as data | ✓ | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✓ | ✓ |
+
+The rows from "Python literals" down are rules other repair libraries recover, found by reading their source: `jsonrepair`, Python `json_repair` (doubled quotes, `#` comments, tuples, row continuation, members inside an array, empty and keyless values), BAML's jsonish parser (triple quotes, fenced code as a value), `safe-json-repair` (a root closed too early), `vexy-json` (members without braces) and the JSON5 parsers (line continuation, `\x` escapes). Each probe's `want` is the value the input spells. Where `partial-json-repair` shows `✗` on those rows, it does not recover that form yet.
 
 Two rows are worth more than the ticks suggest.
 
@@ -101,14 +133,14 @@ comparison was written — runs through each library.
 
 | Library | agrees with us | differs | throws |
 | --- | --- | --- | --- |
-| partial-json-repair | 532 | 0 | 33 |
+| partial-json-repair | 530 | 0 | 35 |
 | JSON.parse | 207 | 2 | 356 |
-| jsonrepair | 392 | 98 | 75 |
+| jsonrepair | 390 | 100 | 75 |
 | partial-json | 317 | 193 | 55 |
-| best-effort-json-parser | 368 | 189 | 8 |
-| json-repair-js | 387 | 178 | 0 |
+| best-effort-json-parser | 366 | 191 | 8 |
+| json-repair-js | 441 | 124 | 0 |
 | untruncate-json | 270 | 15 | 280 |
-| repair-json-stream | 345 | 43 | 177 |
+| repair-json-stream | 343 | 45 | 177 |
 | simdjson | 207 | 2 | 356 |
 | json5 | 300 | 2 | 263 |
 | jsonc-parser | 358 | 207 | 0 |
@@ -128,7 +160,7 @@ column is the comparison that detects that movement; the capability and strictne
 different questions.
 
 The two inputs where `JSON.parse` differs from us are one document recorded twice, `{"num":1e308}`:
-the double cannot hold that integer exactly, so we return an `ExactNumber` carrying the source token
+the double cannot hold that integer exactly, so we return an `AzaJsonExactNumber` carrying the source token
 and the comparison sees `1e308` against `1e+308`. That is the exact-number contract working, not a
 disagreement about the value.
 
@@ -200,76 +232,60 @@ extraction. Use `JSON.parse` when the whole input must satisfy RFC 8259.
 
 ## Speed
 
-Five documents carrying the SAME 400 records, one per dialect this package reads: 32 KB of plain
-JSON, the same records with their keys unquoted and the tail cut off, 8.6 KB of JSONL rows, a JSONC
-form with a comment on every row and a trailing comma, and a JSON5 form that additionally unquotes
-every key and single-quotes every string. One value across every column, so a cell compares parsers
-rather than documents — and a dialect parser is measured on its own dialect rather than on plain
-JSON, which is only its fallback path.
+Compare cells within the same document and runtime. The [workloads](../bench/prior-art/speed-docs.ts)
+define each input and expected answer. A cut asks for the complete records preceding it.
+JSON Lines asks for every record. Damage in combination can change which call succeeds.
+These default calls exclude optional diagnostics and cannot establish the best route for a caller who needs them.
 
-**Relative to each runtime's own `JSON.parse`**. Cells are Bun 1.4.4 / Node 24.22.1, measured
-2026-10-28 from source `e608afe` on the machine above; [Browsers and workerd](#browsers-and-workerd) gives those hosts.
-Ratios reduce shared slowdown but do not remove host effects. A blank cell means the library did not
-produce the correct value. `bun run bench:baseline` regenerates the complete matrix.
+**Relative to each runtime's own `JSON.parse`**, measured on the machine above with the newest Bun
+and Node releases, named above the table; [Browsers and workerd](#browsers-and-workerd) gives those hosts.
+`bun bench/prior-art/speed-tables.ts` writes both tables from the accepted `bench/prior-art/baseline.json`.
+Ratios reduce shared slowdown but do not remove host effects. A dash marks an excluded call.
+“missing” means an expected ratio or its reference is absent or unusable. Neither tells you
+what a particular attempt returned. `bun run bench:baseline` measures the matrix.
 
 **Figures are rounded to five rungs per decade, roughly 1.6× apart.** Rounding hides small
 differences; sampling and machine state add uncertainty. Cells on the same rung are not
 distinguishable here. Read `0.25` and `0.40` as different rounded estimates, never a third digit into
 either. A one-rung move alone does not establish a regression; check the process spread and remeasure.
 
-| Library | clean | malformed | JSONL | JSONC | JSON5 |
-| --- | --- | --- | --- | --- | --- |
-| `JSON.parse` | 1.0 / 1.0 | — | — | — | — |
-| json-repair-js | 1.0 / 1.0 | — | — | — | — |
-| simdjson | 1.0 / 1.0 | — | — | — | — |
-| secure-json-parse | 1.0 / 1.0 | — | — | — | — |
-| `Bun.JSONL` | 1.0 / — | — | 1.0 / — | — | — |
-| partial-json-repair | 0.63 / 0.63 | 0.10 / 0.16 | 0.063 / 0.10 | 0.40 / 0.63 | 0.063 / 0.16 |
-| json-bigint | 0.40 / 0.63 | — | — | — | — |
-| repair-json-stream | 0.16 / 0.25 | 0.16 / 0.16 | 0.16 / 0.25 | 0.25 / 0.25 | 0.16 / 0.16 |
-| partial-json | 0.25 / 0.40 | — | — | — | — |
-| best-effort-json-parser | 0.25 / 0.16 | 0.10 / 0.10 | — | 0.10 / 0.10 | 0.10 / 0.16 |
-| untruncate-json | 0.25 / 0.40 | — | — | — | — |
-| jsonc-parser | 0.25 / 0.40 | — | — | 0.25 / 0.40 | — |
-| `Bun.JSON5` | 0.25 / — | — | — | 0.25 / — | 0.25 / — |
-| jsonrepair | 0.10 / 0.16 | 0.10 / 0.16 | 0.040 / 0.10 | 0.10 / 0.16 | 0.063 / 0.10 |
-| json5 | 0.10 / 0.063 | — | — | 0.10 / 0.063 | 0.10 / 0.063 |
+<!-- speed-table:runtimes -->
+Cells: bun 1.5.0 / node 26.15.1.
 
-**`Bun.JSONL` beats this package more than tenfold on valid JSONL, and that is the honest headline.** If your newline-delimited input is well-formed and you are on Bun, use it. This
-package exists for the case where it is not, and reports what it had to repair; `Bun.JSONL` throws.
+| Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| partial-json-repair | 0.63 / 0.63 | 0.63 / 0.63 | 0.40 / 0.63 | 0.063 / 0.063 | 0.040 / 0.10 | 0.40 / 0.63 | 0.25 / 0.25 |
+| `JSON.parse` | 1.0 / 1.0 | — | — | — | — | — | — |
+| jsonrepair | 0.10 / 0.16 | 0.063 / 0.10 | 0.063 / 0.16 | 0.063 / 0.16 | 0.063 / 0.10 | 0.10 / 0.16 | 0.063 / 0.10 |
+| partial-json | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | — | — |
+| best-effort-json-parser | 0.25 / 0.25 | 0.063 / 0.10 | 0.063 / 0.16 | 0.10 / 0.16 | — | 0.10 / 0.16 | 0.10 / 0.16 |
+| json-repair-js | 1.0 / 1.0 | 0.16 / 0.16 | 0.16 / 0.16 | 0.16 / 0.16 | — | 0.25 / 0.25 | 0.16 / 0.16 |
+| untruncate-json | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | — | — |
+| repair-json-stream | 0.25 / 0.25 | 0.16 / 0.25 | 0.16 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.25 / 0.25 | 0.16 / 0.16 |
+| simdjson | 1.0 / 1.0 | — | — | — | — | — | — |
+| json5 | 0.10 / 0.10 | — | 0.10 / 0.10 | — | — | 0.10 / 0.10 | 0.063 / 0.063 |
+| jsonc-parser | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | 0.25 / 0.40 | — |
+| secure-json-parse | 1.0 / 1.0 | — | — | — | — | — | — |
+| json-bigint | 0.40 / 0.63 | — | — | — | — | — | — |
+| `Bun.JSON5` | 0.16 / — | — | 0.16 / — | — | — | 0.25 / — | 0.25 / — |
+| `Bun.JSONL` | — | — | — | — | 0.63 / — | — | — |
+<!-- /speed-table -->
+
+For valid newline-delimited records on Bun, compare the built-in `Bun.JSONL` row.
+Recovery from a damaged record is a separate job.
 
 **`json-repair-js` and `simdjson` sitting level with `JSON.parse` is not a win over it.** Read from
 source, `json-repair-js` calls `JSON.parse` first and returns that result untouched, so on clean
 input it _is_ `JSON.parse` plus a `try`/`catch`. The `simdjson` binding likewise hands short input
 straight to the engine.
 
-This package runs at about two thirds of `JSON.parse` on clean input, and that gap is bought
-deliberately: it screens the source before handing it over, which is what lets it report a number
-losing digits instead of returning a quietly rounded one.
+The clean route screens input before using `JSON.parse` so it can preserve number fidelity.
+The JSON5 workload unquotes every key and single-quotes every string. Nearly every token
+requires repair. The result says little about an otherwise clean document with one unusual token.
 
-**On malformed input — the case this library exists for — `repair-json-stream` is faster on Bun
-(0.16 against 0.10) and level on Node, and on JSONL it is faster on both.** Four libraries
-survive that document at all. What this package buys with the difference is the account of the
-damage: each repair with its path and source position, and a cut that says where the value stopped.
-`repair-json-stream` reports actions through a callback, without paths and at positions in its
-preprocessed text, and over the corpus it differs from us on 43 inputs and throws on 177 (see
-[Where we differ](#where-we-differ-and-why)).
-
-**On JSONC this package leads every library measured, the dialect specialists included:** with no
-report asked for, input whose only damage is comments and trailing commas goes to a built-in parser
-once the pre-scan proves it gives the scanner's answer. **On JSON5 it trails `Bun.JSON5` by three
-rungs, and `repair-json-stream` by two on Bun; they share a rung on Node.** Treat the JSON5 cell as soft: it is the
-noisiest in the whole matrix, and two back-to-back runs put it a rung apart. The document is a worst
-case by construction — every key unquoted and every string single-quoted, so nearly every token is a
-repair. `Bun.JSON5` is several times faster there and gives no repair report. If you want a JSON5 parser, use
-a JSON5 parser; this package is for input whose deviations you need enumerated.
-
-These speed rows use default calls without reports (`libs.ts`). They do not measure the cost of
-requesting `diagnostics`; measure that separately when the application needs repair reports.
-
-Node's column flatters every lenient parser, this one included, because V8's `JSON.parse` is slower
-than JavaScriptCore's — the ratio rises while the absolute rate falls. Read the two columns as two
-separate races, never as one.
+A rate for a repaired value does not establish equivalent diagnostics. For example,
+`repair-json-stream` can report actions at positions in preprocessed text. This package can
+report paths and original positions. Compare those calls separately if the distinction matters.
 
 **Engine versions move individual libraries independently.** The supported-release rows in
 `baseline.json` keep that engine effect visible instead of presenting one runtime as a property of
@@ -277,29 +293,28 @@ the library.
 
 ### Browsers and workerd
 
-`bench/prior-art/web.ts` bundles the same five documents and adapters, minified, and runs them in
+`bench/prior-art/web.ts` bundles the same documents and adapters, minified, and runs them in
 WebKit through `Bun.WebView`, Chromium through Playwright, both on a cross-origin isolated page, and workerd through
-miniflare. Each is one more `bench:baseline` member. Measured 2026-10-28 from source `e608afe` on the machine above,
-using Bun 1.4.4's system WebKit, Chromium 156.0.8078.4 and workerd 1.20261026.1.
-Cells: WebKit / Chromium / workerd.
+miniflare. Each is one more `bench:baseline` member, measured on the machine above; each column
+names the engine build it ran (WebKit's is the system framework `Bun.WebView` loads).
+<!-- speed-table:web -->
+Cells: webkit 22625.2.8.11.9 / chromium 160.0.8195.19 / workerd 1.20261026.1.
 
-| Library | clean | malformed | JSONL | JSONC | JSON5 |
-| --- | --- | --- | --- | --- | --- |
-| `JSON.parse` | 1.0 / 1.0 / 1.0 | — | — | — | — |
-| json-repair-js | 1.0 / 1.0 / 1.0 | — | — | — | — |
-| secure-json-parse | 1.0 / 1.0 / 1.0 | — | — | — | — |
-| partial-json-repair | 0.63 / 0.63 / 0.63 | 0.10 / 0.10 / 0.16 | 0.063 / 0.10 / 0.10 | 0.63 / 0.63 / 0.63 | 0.063 / 0.10 / 0.10 |
-| json-bigint | 0.40 / 0.40 / 0.63 | — | — | — | — |
-| repair-json-stream | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.16 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 |
-| partial-json | 0.25 / 0.25 / 0.25 | — | — | — | — |
-| best-effort-json-parser | 0.25 / 0.25 / 0.25 | 0.10 / 0.10 / 0.10 | — | 0.10 / 0.10 / 0.10 | 0.10 / 0.16 / 0.16 |
-| untruncate-json | 0.25 / 0.40 / 0.40 | — | — | — | — |
-| jsonc-parser | 0.25 / 0.25 / 0.25 | — | — | 0.25 / 0.25 / 0.40 | — |
-| jsonrepair | 0.10 / 0.10 / 0.16 | 0.10 / 0.10 / 0.10 | 0.040 / 0.063 / 0.10 | 0.10 / 0.10 / 0.16 | 0.063 / 0.063 / 0.10 |
-| json5 | 0.040 / 0.063 / 0.10 | — | — | 0.040 / 0.063 / 0.063 | 0.040 / 0.063 / 0.063 |
-
-Clean input and JSONC read at 0.63 on all three hosts. `repair-json-stream` is faster on malformed
-input and JSONL in each displayed host; the recovery contracts differ as described above.
+| Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| partial-json-repair | 0.63 / 0.63 / 0.63 | 0.40 / 0.63 / 0.63 | 0.40 / 0.40 / 0.63 | 0.063 / 0.025 / 0.063 | 0.040 / 0.063 / 0.10 | 0.40 / 0.63 / 0.63 | 0.16 / 0.25 / 0.25 |
+| `JSON.parse` | 1.0 / 1.0 / 1.0 | — | — | — | — | — | — |
+| jsonrepair | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.063 / 0.10 / 0.10 | 0.10 / 0.10 / 0.16 | 0.10 / 0.10 / 0.10 |
+| partial-json | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | — | — | — | — | — |
+| best-effort-json-parser | 0.25 / 0.25 / 0.25 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | — | 0.10 / 0.10 / 0.10 | 0.10 / 0.16 / 0.16 |
+| json-repair-js | 1.0 / 1.0 / 1.0 | 0.25 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | — | 0.40 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 |
+| untruncate-json | 0.40 / 0.40 / 0.40 | 0.25 / 0.40 / 0.40 | — | — | — | — | — |
+| repair-json-stream | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.10 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.16 / 0.25 |
+| json5 | 0.10 / 0.063 / 0.063 | — | 0.10 / 0.063 / 0.063 | — | — | 0.10 / 0.063 / 0.10 | 0.10 / 0.063 / 0.063 |
+| jsonc-parser | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | — | — | — | 0.25 / 0.25 / 0.25 | — |
+| secure-json-parse | 1.0 / 1.0 / 1.0 | — | — | — | — | — | — |
+| json-bigint | 0.40 / 0.40 / 0.40 | — | — | — | — | — | — |
+<!-- /speed-table -->
 
 **Allow for workerd's coarse clock.** Its `performance.now()` moves in 1 ms steps, so timed
 batches last at least 25 ms. This reduces clock rounding but leaves fewer samples within the
@@ -317,27 +332,30 @@ meeting the current recorded cases.
 Sampled peak RSS while one adapter parses the clean document 400 times. Each process loads the
 shared comparison adapters and corpus; this is not a standalone consumer's footprint.
 
-Measured 2026-10-17 on Apple M4 Max with the result-validating harness at `cae496f`; each cell uses five fresh processes.
-Medians round to whole MiB; reported range ends round outward. An em dash marks Bun-only built-ins.
-Build first with `bun run build`, then set `ONLY=<library>` and run `bench/prior-art/compare.ts` with the named runtime. Deno uses `run --cached-only --allow-read --allow-env --allow-sys --allow-ffi`.
+`bun bench/prior-art/baseline.ts --memory` measures every library on every JavaScript runtime the
+speed table uses, five fresh processes per cell interleaved by round, on the machine above, writes
+`bench/prior-art/memory.json` and renders this table from it. Medians round to whole MiB; range ends
+round outward. An em dash marks a library the runtime cannot load (Bun-only built-ins).
 
-| Library | Bun 1.4.3, MiB | Bun 1.3.14, MiB | Node 22.23.3, MiB | Node 24.22.0, MiB | Node 26.12.0, MiB | Deno 2.9.7, MiB |
-| --- | --- | --- | --- | --- | --- | --- |
-| simdjson | 38 (37–38) | 101 (100–105) | 92 (91–97) | 106 (104–107) | 110 (107–113) | 78 (77–80) |
-| `Bun.JSONL` | 39 (38–39) | 104 (101–105) | — | — | — | — |
-| json-repair-js | 38 (38–39) | 106 (103–108) | 93 (92–93) | 105 (104–109) | 109 (108–112) | 78 (76–78) |
-| `JSON.parse` | 36 (34–38) | 105 (104–106) | 91 (90–92) | 106 (102–110) | 108 (106–114) | 78 (77–79) |
-| secure-json-parse | 38 (38–39) | 104 (102–104) | 93 (92–95) | 107 (104–108) | 108 (106–112) | 78 (77–80) |
-| partial-json | 41 (40–43) | 112 (111–114) | 92 (90–97) | 112 (111–114) | 110 (108–112) | 78 (77–80) |
-| partial-json-repair | 38 (29–38) | 107 (103–109) | 93 (92–94) | 106 (106–114) | 110 (108–113) | 78 (76–79) |
-| untruncate-json | 43 (41–44) | 111 (109–113) | 93 (91–94) | 106 (100–108) | 110 (107–112) | 78 (77–80) |
-| jsonc-parser | 45 (43–46) | 114 (111–117) | 101 (99–103) | 114 (113–116) | 120 (116–121) | 87 (86–88) |
-| json-bigint | 47 (46–48) | 122 (115–123) | 102 (99–104) | 115 (112–116) | 116 (115–118) | 86 (85–88) |
-| best-effort-json-parser | 49 (46–50) | 126 (123–128) | 133 (131–143) | 144 (141–146) | 148 (126–150) | 97 (95–99) |
-| `Bun.JSON5` | 48 (47–51) | 131 (129–132) | — | — | — | — |
-| json5 | 52 (47–55) | 123 (121–126) | 100 (99–101) | 114 (113–115) | 119 (117–131) | 87 (86–87) |
-| jsonrepair | 57 (52–59) | 141 (138–144) | 116 (116–121) | 131 (127–134) | 134 (133–139) | 104 (103–106) |
-| repair-json-stream | 60 (60–63) | 129 (126–130) | 93 (92–95) | 109 (104–111) | 132 (125–157) | 103 (101–105) |
+<!-- memory-table -->
+| Library | bun 1.5.0, MiB | bun 1.4.5, MiB | node 24.24.0, MiB | node 26.15.1, MiB | deno 2.9.9, MiB |
+| --- | --- | --- | --- | --- | --- |
+| `Bun.JSONL` | 32 (31–34) | 30 (29–30) | — | — | — |
+| simdjson | 32 (31–34) | 29 (26–30) | 117 (113–118) | 110 (107–113) | 54 (53–55) |
+| `JSON.parse` | 33 (27–36) | 30 (29–31) | 117 (114–118) | 112 (108–113) | 54 (53–54) |
+| secure-json-parse | 33 (29–34) | 29 (27–30) | 116 (113–118) | 112 (107–113) | 54 (53–55) |
+| json-repair-js | 34 (32–36) | 29 (27–30) | 117 (114–118) | 112 (111–113) | 54 (54–55) |
+| partial-json | 39 (38–40) | 35 (33–37) | 118 (115–119) | 111 (111–113) | 68 (67–69) |
+| untruncate-json | 39 (37–42) | 35 (34–38) | 118 (115–119) | 112 (110–113) | 60 (59–63) |
+| best-effort-json-parser | 43 (42–45) | 41 (40–42) | 148 (143–150) | 142 (139–144) | 96 (95–97) |
+| json-bigint | 44 (43–45) | 43 (43–45) | 135 (131–135) | 128 (127–129) | 83 (82–83) |
+| jsonc-parser | 45 (43–47) | 41 (40–42) | 121 (119–123) | 113 (112–115) | 68 (67–69) |
+| partial-json-repair | 45 (44–46) | 40 (37–47) | 116 (115–118) | 112 (109–113) | 57 (56–57) |
+| `Bun.JSON5` | 47 (45–47) | 45 (42–47) | — | — | — |
+| repair-json-stream | 52 (51–54) | 57 (52–59) | 138 (134–139) | 146 (144–150) | 101 (98–104) |
+| json5 | 53 (52–54) | 50 (49–53) | 136 (131–137) | 129 (128–130) | 88 (87–88) |
+| jsonrepair | 58 (56–61) | 55 (52–58) | 137 (134–138) | 129 (128–131) | 91 (89–91) |
+<!-- /memory-table -->
 
 Observed ranges are not confidence bounds and do not support small memory rankings. RSS sampling
 can miss peaks between samples, and resident memory is not a heap-retention bound.
@@ -384,7 +402,7 @@ Sampling can miss intervening peaks; differences do not identify allocation owne
 ## Streaming, other languages and bundle size
 
 These members are registered in `bench/prior-art/baseline.ts` and measured by the same
-`bun run bench:baseline` run as the speed table, on the same fixed rungs (Apple M4 Max, 2026-10-28, source `e608afe`).
+`bun run bench:baseline` run as the speed table, on the same fixed rungs (Apple M4 Max, 2026-12-27, source `f5f7a427`).
 
 ```sh
 bun run bench:baseline:routes                     # every member: ok, fail, or unavailable with the reason
@@ -395,36 +413,35 @@ bun bench/prior-art/bundle-size.ts                # minified and gzip bytes per 
 ```
 
 **Streaming** (`stream.ts`, one row per JavaScript runtime). Each document arrives in chunks of 16,
-256 or 4096 characters, at three sizes built from the shared clean records, and a renderer reads the
-value being built 60 times per document whatever the chunk size. Each library uses its own API. This
+256 or 4096 characters, at three sizes built from the shared clean records. The schedule requests
+up to 60 reads, at most one per chunk. Each library uses its own API. This
 package feeds `createStreamParser({ view: "shared" })` and reads `snapshot()`. `jsonriver` consumes an
 async iterable and yields the value so far. `@streamparser/json` delivers only finished values at the
 root, so its frames read nothing and its cell prices feeding alone. The AI SDK's `parsePartialJson`,
 the OpenAI and Anthropic SDKs' vendored `partialParse`, and `partial-json` re-parse the whole buffer
 at every frame. A cell is rejected unless the final value equals the one-shot oracle under a strict
-structural comparison. The input is valid JSON arriving in pieces; this workload does not damage it.
+structural comparison. For scheduled views, compare each live read with the source prefix before feeding more input. These historical rates establish neither the content nor the timing of intermediate views. The input is valid JSON arriving in pieces.
 
 Each figure is the session's throughput divided by the same process's `JSON.parse` throughput on
-the shared clean document, on the same five-rung ladder as the speed table. Cells: 34 KB in
-16-character chunks / 34 KB in 4096 / 1 MB in 16. The committed baseline keeps accepted estimates;
-these tables identify their own measuring run.
+the shared clean document, on the same five-rung ladder as the speed table. Each library is measured through its own entry: this package `createStreamParser`, `feed` and `snapshot()` per frame; `jsonriver` `parse(asyncIterable)`; `@streamparser/json` `new JSONParser({ paths: ["$"] })` and `write`; the AI SDK `parsePartialJson(text)`, the OpenAI and Anthropic SDKs their vendored `partialParse`, and `partial-json` `parse(text, ALL)`, each per frame. The re-parsing readers have rates only on the 4 KB document.
 
-| Member | Entry measured | Bun 1.4.4 | Node 24.22.1 |
-| --- | --- | --- | --- |
-| partial-json-repair | `createStreamParser`, `feed`, `snapshot()` per frame | 0.040 / 0.063 / 0.025 | 0.063 / 0.10 / 0.063 |
-| `jsonriver` | `parse(asyncIterable)` | 0.063 / 0.16 / 0.063 | 0.16 / 0.40 / 0.10 |
-| `@streamparser/json` | `new JSONParser({ paths: ["$"] })`, `write` | 0.10 / 0.16 / 0.10 | 0.16 / 0.25 / 0.16 |
-| AI SDK (`ai`) | `parsePartialJson(text)` per frame | 0.0063 / 0.063 / 0.0063 | 0.010 / 0.063 / 0.010 |
-| OpenAI SDK (`openai`) | `openai/_vendor/partial-json-parser/parser` `partialParse` per frame | 0.0063 / 0.025 / 0.0063 | 0.0063 / 0.040 / 0.0063 |
-| Anthropic SDK (`@anthropic-ai/sdk`) | `@anthropic-ai/sdk/_vendor/partial-json-parser/parser` `partialParse` per frame | 0.0040 / 0.025 / 0.0040 | 0.0063 / 0.040 / 0.0040 |
-| `partial-json` | `parse(text, ALL)` per frame | 0.0063 / 0.040 / 0.0063 | 0.010 / 0.063 / 0.010 |
+<!-- speed-table:stream -->
+Cells: stream bun 1.5.0 / stream node 26.15.1.
 
-**At 16-character chunks the displayed estimates put this package four to ten times faster than
-the libraries that re-parse the buffer each frame.** At 4096-character chunks some estimates tie.
-`jsonriver` is faster in every displayed cell, but its README says it mutates the
-array or object it already yielded as more input arrives. A snapshot you hold here never changes
-under you, so this package copies the open path per snapshot instead. `@streamparser/json` reads nothing
-per frame, so its row prices feeding alone and it never shows a partial value.
+| Library | 4 KB, 16-char chunks | 4 KB, 256-char chunks | 4 KB, 4096-char chunks | 34 KB, 16-char chunks | 34 KB, 256-char chunks | 34 KB, 4096-char chunks | 1 MB, 16-char chunks | 1 MB, 256-char chunks | 1 MB, 4096-char chunks |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| partial-json-repair | 0.016 / 0.040 | 0.040 / 0.063 | 0.040 / 0.10 | 0.025 / 0.040 | 0.040 / 0.10 | 0.040 / 0.10 | 0.025 / 0.040 | 0.040 / 0.10 | 0.040 / 0.10 |
+| jsonriver | — | 0.10 / 0.25 | 0.16 / 0.40 | 0.063 / 0.16 | 0.16 / 0.25 | 0.16 / 0.40 | — | — | — |
+| @streamparser/json | 0.10 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.16 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.10 / 0.16 | 0.10 / 0.25 | 0.10 / 0.25 |
+| ai parsePartialJson | — | 0.025 / 0.040 | 0.63 / 0.40 | — | — | — | — | — | — |
+| openai partialParse | — | 0.025 / 0.025 | 0.10 / 0.10 | — | — | — | — | — | — |
+| anthropic partialParse | — | — | 0.063 / 0.10 | — | — | — | — | — | — |
+| partial-json | — | 0.025 / 0.025 | 0.10 / 0.16 | — | — | — | — | — | — |
+<!-- /speed-table -->
+
+Choose by what the renderer needs. This package copies the open path so held snapshots stay stable.
+`jsonriver` can mutate a previously yielded object. A caller retaining earlier frames would have to
+pay for preserving them. A final-only reader cannot supply those frames.
 
 **`repair-json-stream`** repairs text, and `repairJson(input, onRepair)` passes each repair to the
 callback as an action, a position and a message. Its types declare ten actions; read from its
@@ -437,41 +454,63 @@ memory and speed figures sit in the tables above.
 
 **Python** (`python/runner.py`, run through `uv` with the interpreter minor and `json_repair` pinned).
 The denominator is the standard library's `json.loads`. Every cell is checked against the shared
-expected values with a type-strict comparison, so on the damaged case it measures agreement with this
-package. Python 3.14, `json_repair` 0.63.5: clean 1.0, the same rung as `json.loads`; JSONC 0.025.
+expected values with a type-strict comparison; those values come from the rows each input was built
+from, never from any parser's answer.
+
+<!-- speed-table:python -->
+Cells: python 3.14 json_repair 0.64.10.
+
+| Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| json | 1.0 | — | — | — | — | — | — |
+| json_repair | 1.0 | 0.025 | — | — | — | 0.025 | — |
+<!-- /speed-table -->
 
 **C and C++** (`native/runner.cpp`): yyjson, RapidJSON and simdjson as direct native code, built from
 sources pinned by commit into the gitignored `bench/prior-art/.native-build/`, never through npm
-bindings. Clean document only; a rate counts only when the library's DOM serialises back to the exact
-input bytes. C++ has no standard parser, so the row divides by RapidJSON and its cells compare the
-three with each other only. yyjson 0.13.0 and simdjson 5.0.1 both read at 4.0 against RapidJSON
-1.1.0's 1.0.
+bindings. Clean JSON, JSONC (yyjson and RapidJSON through their comment and trailing-comma flags) and JSON Lines (one record per call; simdjson through `parse_many`). Each library builds a full DOM; simdjson On-Demand walks every value, since it parses nothing it is not asked for. "yyjson, raw numbers" reads clean JSON with `YYJSON_READ_NUMBER_AS_RAW`, keeping numbers as source text the way this package's yyjson copy does, so that copy has a same-work peer. A rate counts only when the answer equals the expected value, both written through yyjson so number spelling cannot differ. C++ has no standard parser, so the row divides by RapidJSON and its cells compare these libraries with each other only.
 
-**Bundle size** (`bundle-size.ts`, Bun 1.4.3, 2026-10-16, source `0d08152`): `Bun.build` with minification bundles exactly
+<!-- speed-table:native -->
+Cells: native yyjson 0.13.0 rapidjson 1.1.0 simdjson 5.0.1.
+
+| Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| yyjson | 4.0 | — | — | — | 1.0 | 2.5 | — |
+| yyjson raw numbers | 4.0 | — | — | — | — | — | — |
+| rapidjson | 1.0 | — | — | — | 0.16 | 1.0 | — |
+| simdjson | 2.5 | — | — | — | 2.5 | — | — |
+| simdjson ondemand | 1.6 | — | — | — | 1.6 | — | — |
+<!-- /speed-table -->
+
+**Bundle size** (`bun bench/prior-art/bundle-size.ts` after `bun run build`, which rewrites the table below): `Bun.build` with minification bundles exactly
 the import each row needs from the pinned rivals, then gzips it at level 9. Size is deterministic.
+
+<!-- bundle-table -->
+Measured with Bun 1.5.0 on 2026-12-20, source `124481e5`.
 
 | Import | minified bytes | gzip bytes |
 | --- | --- | --- |
-| partial-json-repair (parse) | 92958 | 28604 |
-| partial-json-repair (createStreamParser) | 90862 | 28062 |
-| jsonrepair | 7982 | 2907 |
-| partial-json | 4539 | 1804 |
-| best-effort-json-parser | 5328 | 2142 |
-| json-repair-js | 5069 | 1910 |
-| repair-json-stream | 6682 | 2259 |
-| untruncate-json | 2372 | 777 |
-| jsonriver | 13184 | 3125 |
-| @streamparser/json | 23952 | 6008 |
-| ai parsePartialJson | 156596 | 42123 |
-| openai partialParse | 2736 | 1129 |
-| anthropic partialParse | 2221 | 880 |
-| json5 | 32744 | 9972 |
-| jsonc-parser | 9951 | 3293 |
+| partial-json-repair (parse) | 137506 | 41500 |
+| partial-json-repair (createStreamParser) | 141453 | 42783 |
+| jsonrepair | 7982 | 2916 |
+| partial-json | 4539 | 1826 |
+| best-effort-json-parser | 5328 | 2139 |
+| json-repair-js | 8351 | 2991 |
+| repair-json-stream | 6682 | 2261 |
+| untruncate-json | 2372 | 776 |
+| jsonriver | 13184 | 3108 |
+| @streamparser/json | 23952 | 5944 |
+| ai parsePartialJson | 21018 | 6529 |
+| openai partialParse | 2736 | 1139 |
+| anthropic partialParse | 2423 | 999 |
+| json5 | 32755 | 9337 |
+| jsonc-parser | 9951 | 3291 |
+<!-- /bundle-table -->
 
 **The parse import is substantially larger than the small repair libraries.** The packed-package
-`size:check` matrix on source `0d08152` measures 26753–28801 bytes gzip across Vite, webpack, Rspack,
+`size:check` matrix (`bench/size-baseline.json`, the `parse` rows) measures about 40 KB gzip across Vite, webpack, Rspack,
 esbuild, Rolldown and `Bun.build`; the export-only comparison above measures a different consumer.
-The small repair, partial-JSON and JSONC rivals above use 777–3293 bytes gzip. Our core includes
+The small repair, partial-JSON and JSONC rivals in the table above stay under 3.5 KB gzip. Our core includes
 prose and fence candidacy that declines `see [1]`, `complete` and `cut` on every result,
 refusals with line, column and context when no report was asked for, dangerous-key policy, exact
 numbers, every spelling repair, and the pre-scan that sends clean, cut-off and comment-only input to
@@ -498,7 +537,7 @@ under each runtime.
 **The instrument, and what it cannot see.** Apple M4 Max, arm64, load 4-7 of 16 cores; five
 processes per subject, minimum within a process and median across them. The process spread reaches
 16% on the slowest cells, which is why the figures sit on the same five-rung ladder as everything
-else here: one rung, 1.6×, is the smallest real difference, and equal cells mean "cannot tell apart". **Every figure is arm64 only
+else here. A rung is a display interval. It does not establish significance. **Every figure is arm64 only
 and says nothing about x86 consumers** — which matters most for `simd-json`, whose runtime dispatch
 is x86-only while NEON is unconditional here. Release builds at the shipping profile, NOT
 `target-cpu=native`, so `sonic-rs` is measured below what its own documentation asks for. The
@@ -510,11 +549,9 @@ and damaged fragments — the recorded corpus has a median of 25 bytes and 97.7%
 and a two-stage SIMD parser amortises a per-block cost over length. A ladder finds where the
 crossover is instead of assuming one.
 
-Speed, as a ratio to `serde_json`; above 1.0 is faster than it. The ladder rows come from the
-generated documents; the last row is the accepted `rust 1.97.1` row of
-`bench/prior-art/baseline.json` (five processes, Apple M4 Max), on the shared 32 KB clean document.
-This package's scanner has no ladder figure: the ladder run gave it 1.0 while the baseline row gives
-0.25, so its ladder column waits for a five-process re-run.
+Historical direct calls, rounded relative to `serde_json` on each generated input.
+The scanner estimates conflicted across captures. No scanner ratio or cross-runtime
+winner follows from this ladder. The accepted ratios are in [the baseline](../bench/prior-art/baseline.json).
 
 | bytes | serde_json | simd-json | sonic-rs | JSC | V8 | ours (rs) |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -522,33 +559,10 @@ This package's scanner has no ladder figure: the ladder run gave it 1.0 while th
 | 1 026 | 1.0 | 1.6 | 4.0 | 2.5 | 1.6 | not published |
 | 16 447 | 1.0 | 2.5 | 4.0 | 2.5 | 1.6 | not published |
 | 1 048 620 | 1.0 | 2.5 | 4.0 | 2.5 | 1.6 | not published |
-| 32 KB baseline | 1.0 | 1.6 | 4.0 | — | — | 0.25 |
 
-`JSON.parse` under bun is JavaScriptCore's C++, not Bun's own code. Bun's own parsers, `Bun.JSONL`
-and `Bun.JSON5`, are in the Speed table above rather than repeated here; measured on this ladder they
-track JSC within its noise, so Bun's parser and the engine's land in the same place.
-
-The rig reproduces the published aarch64 figure — `simd-json` is 1.99x `serde_json` at 1 MB against
-a published 1.96x — so the rest is readable. Three findings, none of them the expected one:
-
-- **There is no crossover.** `sonic-rs` is already 2.5x faster at 111 bytes, and 4x at a megabyte —
-  it never has a size where it is slow. It does not use simdjson's two-stage algorithm, so it has no
-  stage-1 setup to amortise and no size floor. A prediction built on simdjson's architecture does
-  not transfer to every SIMD parser. `simd-json` itself does show the floor: level with `serde_json`
-  at 111 bytes, 1.6x by a kilobyte.
-- **`JSON.parse` under JavaScriptCore ties `sonic-rs`** at 2.5x `serde_json`, with V8 a rung
-  behind at 1.6x. This package's Rust scanner sits at 0.25 of `serde_json` in the baseline row, so
-  on clean input its TypeScript fast path, which hands clean input to `JSON.parse`, is faster than
-  its Rust scanner; the size of that gap needs both measured on one rig.
-  **The Rust port cannot be justified by clean-path speed** — it must be justified by healing throughput, by
-  deployment without a JavaScript runtime, and by WASM and native embedding.
-- **Our Rust scanner is slower than every conformant rival in the baseline row** — at 0.25 of
-  `serde_json`, behind `simd-json`, `sonic-rs`, `jiter`, `tinyjson` and `struson`; only the JSON5
-  crate is slower. Why is not recorded, because naming a
-  cost takes a profiler and no profile has been taken. Two known differences are that it borrows
-  from the source rather than copying, and that it detects exact numbers and duplicate keys while
-  the conformant rivals do not — capability that has to be either justified or made cheaper, not
-  assumed to explain the gap.
+Across the sampled sizes, `sonic-rs` stays above `serde_json` on the ladder.
+This does not locate a crossover outside those sizes or include the cost of matching recovery,
+number fidelity, source order or ownership. An isolated call cannot settle a dispatch choice.
 
 **These direct parser calls do not meet the recovery contract on every probe.** The differences
 exclude an unchecked replacement; an adapter or a checked fast path needs its own proof:
@@ -564,9 +578,8 @@ exclude an unchecked replacement; an adapter or a checked fast path needs its ow
 An error is a safe answer, because a fast path can fall back on it. A wrong answer is not.
 `simd-json` turns a lone surrogate into a NUL byte with no diagnostic, and both SIMD parsers hand
 back an object with two members under one key, which a consumer indexing the map cannot detect.
-`serde_json` is the only candidate whose failures are all errors — its key reordering is fixable with
-`preserve_order` and its number handling with `arbitrary_precision` — and it is still about four
-times faster than this package's Rust scanner (0.25 in the baseline row).
+`serde_json` also changes key order and number representation. Check `preserve_order` and
+`arbitrary_precision` on the same calls before relying on either option.
 
 A fast path needs an eligibility check or adapter that handles each disagreement, with its coverage
 and cost measured. TypeScript's pre-scan checks the source for numeric fidelity; options exclude
@@ -587,7 +600,7 @@ the direct-call results do not decide which would be worthwhile.
 ## Where this leaves the choice
 
 - Input is supposed to be valid JSON → **`JSON.parse`**, and this document is why.
-- You want the fastest lenient parse and nothing else → **`json-repair-js`**.
+- You want a lenient parse with a `JSON.parse` fast path → compare **`json-repair-js`** on your damage patterns.
 - You only ever need to close a truncated document → **`untruncate-json`** is one
   dependency-free function and does that.
 - You need repaired **text** and nothing more → **`jsonrepair`** is the established choice, and its
@@ -596,10 +609,10 @@ the direct-call results do not decide which would be worthwhile.
   prototype-pollution policy on input that also needs repair → this package. `json-repair-js` and
   `repair-json-stream` report some repairs without paths, and `secure-json-parse` offers
   `protoAction: "error" | "remove" | "ignore"` on input `JSON.parse` accepts.
-- Your JSONL is **valid** and you are on Bun → **`Bun.JSONL`**, by more than tenfold.
-- You need to read **damaged JSONL** → this package has the only multi-value API built for it, though
-  `jsonrepair` reaches the same values on that document by repairing it into one array, at a
-  comparable speed.
+- Your JSONL is **valid** and you are on Bun → **`Bun.JSONL`**.
+- You need to read **damaged JSONL** → frame each line before recovery. On the benchmark’s valid records,
+  `jsonrepair` reaches the same values by repairing the text into one array. That does not
+  establish recovery at damaged record boundaries.
 
 ## On attribution
 

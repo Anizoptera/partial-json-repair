@@ -35,6 +35,7 @@ describe("numeric-looking words", () => {
       "invalid-number": false,
       "leading-plus-number": false,
       "leading-dot-number": false,
+      "trailing-dot-number": false,
       "numeric-separator": false,
       "hex-number": false,
     },
@@ -103,7 +104,9 @@ describe("numeric-looking words", () => {
         recovered: { value: { a: 1, b: "+1x" }, complete: true },
       },
     });
-    expect(result.diagnostics.errors.map((error) => error.refused)).toEqual(["invalid-number"]);
+    expect(result.diagnostics.errors.map((error) => error.refused)).toEqual([
+      "trailing-dot-number",
+    ]);
   });
 });
 

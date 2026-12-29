@@ -7,12 +7,13 @@ import { readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
 import { parseArgs } from "node:util";
 import { packConsumer } from "../../scripts/consumer-package";
-import { HTTP_MODES, modelEvents, modelFixtures, modelReply } from "./http-model";
+import { HTTP_MODES, HTTP_STOPS, modelEvents, modelFixtures, modelReply } from "./http-model";
 import type { HttpEnding, HttpMode, Oracle } from "./http-model";
 import { concurrentResults } from "../async-sample";
 import { HTTP_SERVERS } from "./http-server";
 import { bounded, observeHttpService, requestHttpJob, startHttp } from "./http-process";
 import {
+  pinRepositoryRuntimes,
   supportedBunRuntimes,
   supportedDenoRuntime,
   supportedDenoVersion,
@@ -123,7 +124,7 @@ const packed = packConsumer(root, "pjr-http-model-");
 try {
   const work = join(packed.consumer.dir, "fixtures");
   symlinkSync(join(root, "bench/prior-art/node_modules"), join(work, "node_modules"));
-  symlinkSync(join(root, ".tool-versions"), join(packed.work, ".tool-versions"));
+  pinRepositoryRuntimes(packed.work);
   const dataPath = join(work, "model-fixtures.json");
   writeFileSync(dataPath, JSON.stringify(fixtures));
   const built = await Bun.build({
@@ -343,11 +344,11 @@ try {
                 ))
                   measured.push(result);
               if (mode === "stream" && fixture.id === "write-files")
-                for (const ending of ["failure", "cancel"] as const)
+                for (const [index, ending] of HTTP_STOPS.entries())
                   for (const result of await runBatch(
                     fixture.id,
                     ending,
-                    (samples + (ending === "failure" ? 0 : 1)) * concurrency,
+                    (samples + index) * concurrency,
                     concurrency,
                   ))
                     measured.push(result);

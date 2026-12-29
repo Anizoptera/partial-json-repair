@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { parseStream as recoverStream, stringify as encodeJson } from "../src/index";
-import type { StreamItem } from "../src/index";
+import type { AzaJsonStreamItem } from "../src/index";
 
 // No enclosing runtime bindings: packed Node, browser and edge programs run this same contract.
 export async function webStreamProbe(
@@ -19,7 +19,7 @@ export async function webStreamProbe(
   const call = parseStream(source.pipeThrough(new TransformStream<Uint8Array, Uint8Array>()));
   const iterator = call[Symbol.asyncIterator]();
   // The constructor is the portable bridge when a host has no ReadableStream.from.
-  const output = new ReadableStream<StreamItem<Record<never, never>>>(
+  const output = new ReadableStream<AzaJsonStreamItem<Record<never, never>>>(
     {
       async pull(controller) {
         const next = await iterator.next();
@@ -37,7 +37,7 @@ export async function webStreamProbe(
   const values: string[] = [];
   try {
     await output.pipeTo(
-      new WritableStream<StreamItem<Record<never, never>>>({
+      new WritableStream<AzaJsonStreamItem<Record<never, never>>>({
         write(item) {
           if (!item.ok)
             throw new Error("Web stream refused valid recovered input", { cause: item.failure });

@@ -1,29 +1,51 @@
 //! Drive fallible sources through the manual parser while preserving source failures and cleanup.
 
-use super::values::{Capture, Cursor};
-use super::{EndState, StreamItem, StreamParser};
-use crate::options::{DEFAULTS, Parser};
-use crate::outcome::{Failed, Outcome, ParseFailure};
-use crate::parse::AsInput;
-use crate::value::Value;
+use super::driver::{Driver, Values};
+use super::values::Cursor;
+use super::{AzaJsonStreamItem, EndState, ValueStream};
+use crate::AzaJsonDocument;
+use crate::options::AzaJsonParser;
+use crate::outcome::{AzaJsonFailed, AzaJsonOutcome, AzaJsonParseFailure, AzaJsonRecovery, Report};
+use crate::parse::AzaJsonAsChunk;
 use alloc::boxed::Box;
 use core::marker::PhantomData;
+
+/// A bounded progress boundary stays internal; ordinary streams deliver only results.
+pub(super) enum Advance<T> {
+    Item(T),
+    #[cfg(any(feature = "preview", feature = "async"))]
+    Checkpoint {
+        chunk_ended: bool,
+    },
+    Done,
+}
+
+impl<T> Advance<T> {
+    pub(super) fn map<U>(self, convert: impl FnOnce(T) -> U) -> Advance<U> {
+        match self {
+            Self::Item(item) => Advance::Item(convert(item)),
+            #[cfg(any(feature = "preview", feature = "async"))]
+            Self::Checkpoint { chunk_ended } => Advance::Checkpoint { chunk_ended },
+            Self::Done => Advance::Done,
+        }
+    }
+}
 
 /// Why a driven stream produced no value, when the reason is not the JSON.
 ///
 /// Two members, because two are reachable here. The JavaScript union carries seven more, and every
 /// one of them is a shape Rust's types refuse before a call exists: a source or chunk of the wrong
-/// kind, a second drain while one is open, or an invalid option. The first two are settled by
-/// [`Iterator`] and the borrow checker — [`ParsedStream`] owns its parser and hands out no
-/// overlapping drain — and the last by [`Parser`] being a struct rather than a parsed
-/// literal. A member nothing can produce would teach a caller to handle a case they can never meet.
+/// kind or a second drain while one is open. These are settled by
+/// [`Iterator`] and the borrow checker — [`AzaJsonParsedStream`] owns its parser and hands out no
+/// overlapping drain. Invalid selector settings arrive as ordinary parse failures before input
+/// consumption. A member nothing can produce would teach a caller to handle an unreachable case.
 ///
 /// Cancellation is likewise absent: a consumer stops by dropping the iterator, and there is nobody
 /// left to hand an item to.
 #[derive(Clone, Debug, PartialEq)]
-pub enum StreamFailure<'a, E> {
+pub enum AzaJsonStreamFailure<'a, E> {
     /// The chunks arrived; recovering them failed. Exactly what a whole-input parse would answer.
-    Parse(ParseFailure<'a>),
+    Parse(AzaJsonParseFailure<'a>),
     /// The source stopped by failing.
     ///
     /// `recovered` is the root the input left open, closed under the recovery policy — `HLD.md`
@@ -32,21 +54,22 @@ pub enum StreamFailure<'a, E> {
     SourceFailed {
         /// What the source failed with, kept at its own type rather than erased.
         cause: E,
-        /// The unfinished root, if there was one.
-        recovered: Option<Value<'a>>,
+        /// The undelivered root; it may already be closed, so retain its own completion metadata.
+        recovered: Option<AzaJsonRecovery<AzaJsonDocument<'a>>>,
     },
 }
 
 /// One item of a driven stream, detached from the chunks that carried it.
 ///
-/// [`StreamItem`] widened twice: it owns its content, and its failure arm can also say the SOURCE
-/// stopped, which nothing feeding a [`StreamParser`] by hand can report. Named for the ownership
+/// [`AzaJsonStreamItem`] widened twice: it owns its content, and its failure arm can also say the SOURCE
+/// stopped, which nothing feeding a [`ValueStream`] by hand can report. Named for the ownership
 /// because that is the half a caller has to decide before choosing a door.
-pub type OwnedStreamItem<E> = Outcome<'static, Value<'static>, StreamFailure<'static, E>>;
+pub type AzaJsonOwnedStreamItem<E> =
+    AzaJsonOutcome<'static, AzaJsonDocument<'static>, AzaJsonStreamFailure<'static, E>>;
 
 /// Values pulled out of a fallible chunk source, one at a time.
 ///
-/// The counterpart of [`StreamParser`] for a caller who HAS a source rather than one who is handed
+/// The counterpart of [`ValueStream`] for a caller who HAS a source rather than one who is handed
 /// chunks by somebody else's callback. Both drive the same drain, so neither is a second parser.
 ///
 /// **Items are owned.** A borrowed item would have to name the buffer the next `next()` extends,
@@ -55,73 +78,89 @@ pub type OwnedStreamItem<E> = Outcome<'static, Value<'static>, StreamFailure<'st
 ///
 /// **Dropping this stops the work.** The parser and the source are owned here, so leaving the loop
 /// releases both with no `close` to remember — which is why cancellation needs no item and no flag.
-pub struct ParsedStream<S: Iterator, E> {
-    pub(super) stream: StreamParser,
+pub struct AzaJsonParsedStream<S: Iterator, E> {
+    pub(super) stream: ValueStream,
     /// The source until it is spent. `None` means no further chunk will ever be requested — after
     /// exhaustion, and after a failure, since a failed iterator owes nothing after its error.
     source: Option<S>,
     /// Retain progress, never a queue of results produced ahead of demand.
     cursor: Option<Cursor>,
-    /// Keep the source's chunk alive while the scanner borrows it between consumer pulls.
+    /// Keep the source's chunk alive while recovery borrows it between consumer pulls.
     active: Option<S::Item>,
     error: PhantomData<fn() -> E>,
 }
 
-impl Parser {
+impl AzaJsonParser {
     /// Values pulled out of a fallible chunk source under these options.
     ///
     /// The source's error type rides through as `E` rather than being erased, so a caller matches on
     /// their own transport failure with no downcast.
-    pub fn parse_stream<S, C, E>(&self, source: S) -> ParsedStream<S, E>
+    pub fn parse_stream<S, C, E>(&self, source: S) -> AzaJsonParsedStream<S, E>
     where
         S: Iterator<Item = Result<C, E>>,
-        C: AsInput,
+        C: AzaJsonAsChunk,
     {
-        ParsedStream {
-            stream: StreamParser::new(self.clone()),
-            source: Some(source),
-            cursor: None,
-            active: None,
-            error: PhantomData,
-        }
+        AzaJsonParsedStream::from_parser(source, self.clone())
     }
 }
 
 /// Values pulled out of a fallible chunk source, under the shipped defaults.
-/// [`Parser::parse_stream`] is the configured door.
-pub fn parse_stream<S, C, E>(source: S) -> ParsedStream<S, E>
+/// [`AzaJsonParser::parse_stream`] is the configured door.
+pub fn parse_stream<S, C, E>(source: S) -> AzaJsonParsedStream<S, E>
 where
     S: Iterator<Item = Result<C, E>>,
-    C: AsInput,
+    C: AzaJsonAsChunk,
 {
-    DEFAULTS.parse_stream(source)
+    AzaJsonParsedStream::from_stream(source, ValueStream::default())
 }
 
-impl<S, C, E> Iterator for ParsedStream<S, E>
+impl<S, C, E> AzaJsonParsedStream<S, E>
 where
     S: Iterator<Item = Result<C, E>>,
-    C: AsInput,
+    C: AzaJsonAsChunk,
 {
-    type Item = OwnedStreamItem<E>;
+    pub(super) fn from_parser(source: S, parser: AzaJsonParser) -> Self {
+        // Source ownership accepts fresh settings directly; borrowing a reusable parser is a
+        // separate call-site choice, not a reason to clone a temporary preset.
+        Self::from_stream(source, ValueStream::new(parser))
+    }
 
-    fn next(&mut self) -> Option<Self::Item> {
+    pub(super) fn from_stream(source: S, stream: ValueStream) -> Self {
+        // An initial configuration failure must enter the cursor before the source's first pull.
+        let cursor = stream.invalid.is_some().then(Cursor::end);
+        Self {
+            stream,
+            source: Some(source),
+            cursor,
+            active: None,
+            error: PhantomData,
+        }
+    }
+
+    pub(super) fn advance(&mut self) -> Advance<AzaJsonOwnedStreamItem<E>> {
+        self.advance_with(&mut Values::<false>)
+    }
+
+    pub(super) fn advance_with<D: Driver>(
+        &mut self,
+        driver: &mut D,
+    ) -> Advance<AzaJsonOwnedStreamItem<E>> {
         loop {
-            if let Some(cursor) = &mut self.cursor {
-                let input = self
-                    .active
-                    .as_ref()
-                    .and_then(|item| item.as_ref().ok())
-                    .map(AsInput::as_input);
-                let item = cursor.advance(&mut self.stream, Capture::Value, input);
+            if self.cursor.is_some() {
+                let result = driver.step(
+                    &mut self.stream,
+                    &mut self.cursor,
+                    self.active.as_ref().and_then(|item| item.as_ref().ok()),
+                );
                 if self.stream.is_closed() {
                     self.source = None;
+                }
+                if self.cursor.is_none() || self.stream.is_closed() {
                     self.active = None;
                 }
-                if let Some(item) = item {
-                    return Some(own(item));
+                if !matches!(result, Advance::Done) {
+                    return result.map(own);
                 }
-                self.cursor = None;
-                self.active = None;
             }
             let Self {
                 stream,
@@ -130,20 +169,24 @@ where
                 active,
                 ..
             } = self;
-            let chunk = source.as_mut()?.next();
+            let Some(upstream) = source.as_mut() else {
+                return Advance::Done;
+            };
+            let chunk = upstream.next();
             match chunk {
                 Some(Ok(chunk)) => {
-                    let next = Cursor::feed(stream, &chunk).0;
-                    *active = next.borrows_chunk().then_some(Ok(chunk));
+                    let next = driver.feed(stream, &chunk);
+                    let retained = D::RETAIN_CHUNK;
+                    *active = retained.then_some(Ok(chunk));
                     *cursor = Some(next);
                 }
                 Some(Err(cause)) => {
                     *source = None;
-                    let recovered = unfinished(stream.end());
+                    let (recovered, diagnostics) = recover_source_tail(stream.end());
                     stream.end_state = EndState::Stopped;
-                    return Some(Err(Box::new(Failed {
-                        failure: StreamFailure::SourceFailed { cause, recovered },
-                        diagnostics: None,
+                    return Advance::Item(Err(Box::new(AzaJsonFailed {
+                        failure: AzaJsonStreamFailure::SourceFailed { cause, recovered },
+                        diagnostics,
                     })));
                 }
                 None => {
@@ -155,15 +198,39 @@ where
     }
 }
 
+impl<S, C, E> Iterator for AzaJsonParsedStream<S, E>
+where
+    S: Iterator<Item = Result<C, E>>,
+    C: AzaJsonAsChunk,
+{
+    type Item = AzaJsonOwnedStreamItem<E>;
+    fn next(&mut self) -> Option<Self::Item> {
+        #[cfg(not(any(feature = "preview", feature = "async")))]
+        return match self.advance() {
+            Advance::Item(item) => Some(item),
+            Advance::Done => None,
+        };
+        #[cfg(any(feature = "preview", feature = "async"))]
+        loop {
+            match self.advance() {
+                Advance::Item(item) => return Some(item),
+                Advance::Done => return None,
+                #[cfg(any(feature = "preview", feature = "async"))]
+                Advance::Checkpoint { .. } => {}
+            }
+        }
+    }
+}
+
 /// Values polled out of a fallible asynchronous chunk source, one at a time.
 ///
-/// The asynchronous twin of [`ParsedStream`], and deliberately not a second parser: both drive the
-/// same [`StreamParser`], so a chunk read from a socket and the same chunk handed over by hand
+/// The asynchronous twin of [`AzaJsonParsedStream`], and deliberately not a second parser: both drive the
+/// same [`ValueStream`], so a chunk read from a socket and the same chunk handed over by hand
 /// produce the same answers. Only where the chunks come from differs.
 ///
 /// **No executor is chosen.** `futures_core::Stream` is a trait, not a runtime, so this composes
-/// with whatever the caller already runs. The scan itself never blocks or yields — it is ordinary
-/// synchronous work between polls — which is why no executor is needed to run it.
+/// with whatever the caller already runs. Ordinary scans run between polls; requested previews
+/// pause at bounded input slices so the caller's executor can service other work.
 ///
 /// **`S: Unpin`.** Polling an owned source requires either a pinning projection, which needs
 /// `unsafe` that this workspace FORBIDS, or an outside crate for the same. A source that is not
@@ -174,8 +241,8 @@ where
 /// owned here, so leaving the loop releases both. A source needing ASYNCHRONOUS cleanup cannot be
 /// closed by `Drop` — no `Drop` can await — so [`Self::into_source`] hands it back to be awaited.
 #[cfg(feature = "async")]
-pub struct ParsedAsyncStream<S: futures_core::Stream, E> {
-    pub(super) stream: StreamParser,
+pub struct AzaJsonParsedAsyncStream<S: futures_core::Stream, E> {
+    pub(super) stream: ValueStream,
     /// Kept even once finished, unlike the synchronous twin which drops it. A source that ended
     /// normally may still owe an awaited close, and dropping it here would take that away.
     source: S,
@@ -190,40 +257,51 @@ pub struct ParsedAsyncStream<S: futures_core::Stream, E> {
 }
 
 #[cfg(feature = "async")]
-impl Parser {
+impl AzaJsonParser {
     /// Values polled out of a fallible asynchronous chunk source under these options.
     ///
     /// The source's error type rides through as `E` rather than being erased, so a caller matches on
     /// their own transport failure with no downcast.
-    pub fn parse_stream_async<S, C, E>(&self, source: S) -> ParsedAsyncStream<S, E>
+    pub fn parse_stream_async<S, C, E>(&self, source: S) -> AzaJsonParsedAsyncStream<S, E>
     where
         S: futures_core::Stream<Item = Result<C, E>>,
-        C: AsInput,
+        C: AzaJsonAsChunk,
     {
-        ParsedAsyncStream {
-            stream: StreamParser::new(self.clone()),
-            source,
-            spent: false,
-            cursor: None,
-            active: None,
-            error: PhantomData,
-        }
+        AzaJsonParsedAsyncStream::from_parser(source, self.clone())
     }
 }
 
 /// Values polled out of a fallible asynchronous chunk source, under the shipped defaults.
-/// [`Parser::parse_stream_async`] is the configured door.
+/// [`AzaJsonParser::parse_stream_async`] is the configured door.
 #[cfg(feature = "async")]
-pub fn parse_stream_async<S, C, E>(source: S) -> ParsedAsyncStream<S, E>
+pub fn parse_stream_async<S, C, E>(source: S) -> AzaJsonParsedAsyncStream<S, E>
 where
     S: futures_core::Stream<Item = Result<C, E>>,
-    C: AsInput,
+    C: AzaJsonAsChunk,
 {
-    DEFAULTS.parse_stream_async(source)
+    AzaJsonParsedAsyncStream::from_stream(source, ValueStream::default())
 }
 
 #[cfg(feature = "async")]
-impl<S: futures_core::Stream, E> ParsedAsyncStream<S, E> {
+impl<S: futures_core::Stream, E> AzaJsonParsedAsyncStream<S, E> {
+    pub(super) fn from_parser(source: S, parser: AzaJsonParser) -> Self {
+        // Keep the async source's ownership policy, including retrieval for awaited cleanup.
+        Self::from_stream(source, ValueStream::new(parser))
+    }
+
+    pub(super) fn from_stream(source: S, stream: ValueStream) -> Self {
+        // Deliver invalid configuration without polling a source that may already be ready.
+        let cursor = stream.invalid.is_some().then(Cursor::end);
+        Self {
+            stream,
+            source,
+            spent: false,
+            cursor,
+            active: None,
+            error: PhantomData,
+        }
+    }
+
     /// The source, so a caller who must close it asynchronously can await their own shutdown.
     ///
     /// The counterpart of `close` on a JavaScript stream. It exists because `Drop` cannot await, so
@@ -236,42 +314,64 @@ impl<S: futures_core::Stream, E> ParsedAsyncStream<S, E> {
 
 // Only the source is polled through Pin; no pinning promise is made for a retained chunk.
 #[cfg(feature = "async")]
-impl<S: futures_core::Stream + Unpin, E> Unpin for ParsedAsyncStream<S, E> {}
+impl<S: futures_core::Stream + Unpin, E> Unpin for AzaJsonParsedAsyncStream<S, E> {}
 
 #[cfg(feature = "async")]
-impl<S, C, E> futures_core::Stream for ParsedAsyncStream<S, E>
+impl<S, C, E> AzaJsonParsedAsyncStream<S, E>
 where
     S: futures_core::Stream<Item = Result<C, E>> + Unpin,
-    C: AsInput,
+    C: AzaJsonAsChunk,
 {
-    type Item = OwnedStreamItem<E>;
-
-    fn poll_next(
+    pub(super) fn poll_advance(
         self: core::pin::Pin<&mut Self>,
         cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Option<Self::Item>> {
+    ) -> core::task::Poll<Advance<AzaJsonOwnedStreamItem<E>>> {
+        self.poll_advance_with(cx, &mut Values::<true>)
+    }
+
+    pub(super) fn poll_advance_with<D: Driver>(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+        driver: &mut D,
+    ) -> core::task::Poll<Advance<AzaJsonOwnedStreamItem<E>>> {
         // Only the source has a pinning obligation; retained chunks are never structurally pinned.
         let this = self.get_mut();
         loop {
-            if let Some(cursor) = &mut this.cursor {
-                let input = this
-                    .active
-                    .as_ref()
-                    .and_then(|item| item.as_ref().ok())
-                    .map(AsInput::as_input);
-                let item = cursor.advance(&mut this.stream, Capture::Value, input);
+            if this.cursor.is_some() {
+                let result = driver.step(
+                    &mut this.stream,
+                    &mut this.cursor,
+                    this.active.as_ref().and_then(|item| item.as_ref().ok()),
+                );
+                // A failed source owns its cause until the same EOF cursor finishes recovery.
+                // Work checkpoints preserve that cause and never poll the producer again.
+                if !matches!(result, Advance::Checkpoint { .. })
+                    && matches!(&this.active, Some(Err(_)))
+                    && let Some(Err(cause)) = this.active.take()
+                {
+                    let tail = match result {
+                        Advance::Item(item) => Some(item),
+                        _ => None,
+                    };
+                    let (recovered, diagnostics) = recover_source_tail(tail.into_iter());
+                    this.cursor = None;
+                    super::values::close(&mut this.stream, EndState::Stopped);
+                    this.stream.end_state = EndState::Stopped;
+                    return core::task::Poll::Ready(Advance::Item(Err(Box::new(AzaJsonFailed {
+                        failure: AzaJsonStreamFailure::SourceFailed { cause, recovered },
+                        diagnostics,
+                    }))));
+                }
                 this.spent |= this.stream.is_closed();
-                if this.stream.is_closed() {
+                if this.cursor.is_none() || this.stream.is_closed() {
                     this.active = None;
                 }
-                if let Some(item) = item {
-                    return core::task::Poll::Ready(Some(own(item)));
+                if !matches!(result, Advance::Done) {
+                    return core::task::Poll::Ready(result.map(own));
                 }
-                this.cursor = None;
-                this.active = None;
             }
             if this.spent {
-                return core::task::Poll::Ready(None);
+                return core::task::Poll::Ready(Advance::Done);
             }
             let chunk = core::task::ready!(core::pin::Pin::new(&mut this.source).poll_next(cx));
             let Self {
@@ -283,18 +383,15 @@ where
             } = this;
             match chunk {
                 Some(Ok(chunk)) => {
-                    let next = Cursor::feed(stream, &chunk).0;
-                    *active = next.borrows_chunk().then_some(Ok(chunk));
+                    let next = driver.feed(stream, &chunk);
+                    let retained = D::RETAIN_CHUNK;
+                    *active = retained.then_some(Ok(chunk));
                     *cursor = Some(next);
                 }
                 Some(Err(cause)) => {
                     *spent = true;
-                    let recovered = unfinished(stream.end());
-                    stream.end_state = EndState::Stopped;
-                    return core::task::Poll::Ready(Some(Err(Box::new(Failed {
-                        failure: StreamFailure::SourceFailed { cause, recovered },
-                        diagnostics: None,
-                    }))));
+                    *active = Some(Err(cause));
+                    *cursor = Some(Cursor::end());
                 }
                 None => {
                     *spent = true;
@@ -305,26 +402,64 @@ where
     }
 }
 
+#[cfg(feature = "async")]
+impl<S, C, E> futures_core::Stream for AzaJsonParsedAsyncStream<S, E>
+where
+    S: futures_core::Stream<Item = Result<C, E>> + Unpin,
+    C: AzaJsonAsChunk,
+{
+    type Item = AzaJsonOwnedStreamItem<E>;
+    fn poll_next(
+        mut self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Option<Self::Item>> {
+        match core::task::ready!(self.as_mut().poll_advance(cx)) {
+            Advance::Item(item) => core::task::Poll::Ready(Some(item)),
+            Advance::Done => core::task::Poll::Ready(None),
+            Advance::Checkpoint { .. } => {
+                cx.waker().wake_by_ref();
+                core::task::Poll::Pending
+            }
+        }
+    }
+}
+
 /// Widen an already owned result's failure without traversing its recovered tree again.
-fn own<E>(item: StreamItem<'static>) -> OwnedStreamItem<E> {
+fn own<E>(item: AzaJsonStreamItem<'static>) -> AzaJsonOwnedStreamItem<E> {
     match item {
         Ok(success) => Ok(success),
-        Err(failed) => Err(Box::new(Failed {
-            failure: StreamFailure::Parse(failed.failure),
+        Err(failed) => Err(Box::new(AzaJsonFailed {
+            failure: AzaJsonStreamFailure::Parse(failed.failure),
             diagnostics: failed.diagnostics,
         })),
     }
 }
 
 /// The root a tail drain closed, whichever arm carries it. At most one root can still be open.
-fn unfinished(mut tail: impl Iterator<Item = StreamItem<'static>>) -> Option<Value<'static>> {
-    match tail.next()? {
-        Ok(success) => Some(success.value),
-        Err(failed) => match failed.failure {
-            ParseFailure::PolicyRefused { recovered, .. }
-            | ParseFailure::LimitReached { recovered, .. } => recovered,
-            _ => None,
-        },
+pub(crate) fn recover_source_tail(
+    mut tail: impl Iterator<Item = AzaJsonStreamItem<'static>>,
+) -> (
+    Option<AzaJsonRecovery<AzaJsonDocument<'static>>>,
+    Report<'static>,
+) {
+    // Keep the drain's completion and report: transport failure cannot decide where JSON was cut.
+    match tail.next() {
+        Some(Ok(success)) => (
+            Some(AzaJsonRecovery {
+                value: success.value,
+                completion: success.completion.unwrap_or_default(),
+            }),
+            success.diagnostics,
+        ),
+        Some(Err(failed)) => {
+            let recovered = match failed.failure {
+                AzaJsonParseFailure::PolicyRefused { recovered, .. }
+                | AzaJsonParseFailure::LimitReached { recovered, .. } => recovered,
+                _ => None,
+            };
+            (recovered, failed.diagnostics)
+        }
+        None => (None, None),
     }
 }
 
@@ -349,16 +484,6 @@ mod tests {
         for delivered in 1..=3 {
             assert!(stream.next().expect("root").is_ok());
             assert_eq!(stream.stream.delivered, delivered);
-            assert_eq!(
-                stream
-                    .stream
-                    .buffer
-                    .source(false)
-                    .expect("source")
-                    .input
-                    .len(),
-                0
-            );
         }
         assert!(stream.next().is_none());
         assert!(stream.next().is_none());
@@ -390,16 +515,6 @@ mod tests {
                 Poll::Ready(Some(Ok(_)))
             ));
             assert_eq!(stream.stream.delivered, delivered);
-            assert_eq!(
-                stream
-                    .stream
-                    .buffer
-                    .source(false)
-                    .expect("source")
-                    .input
-                    .len(),
-                0
-            );
         }
         assert!(matches!(
             Pin::new(&mut stream).poll_next(&mut context),

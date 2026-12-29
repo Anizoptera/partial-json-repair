@@ -2,10 +2,10 @@
 
 /**
  * The value a stream is still assembling, viewed the way the stream was told to view it: shared
- * frozen branches with a copied spine, or a deep copy the caller owns.
+ * branches with a copied spine, a deep copy the caller owns, or protected live containers.
  *
  * **What is frozen, and why only that.** A shared view hands every FINISHED branch to every snapshot
- * and to the caller's own later snapshots, so those are frozen — once, as they close (see
+ * and to the caller's own later snapshots, so by default those are frozen once, as they close (see
  * `Builder.freezeOnClose`). The copies made for ONE snapshot — the open path, the match list — are
  * not frozen on any runtime. A caller writing to one never reaches parser state or another frame's
  * snapshot (HLD: later input never mutates a held snapshot; caller writes never reach parser state),
@@ -22,19 +22,20 @@ import type { Pending, Scanner, SnapshotState } from "./scan-contract";
 import type { Picks } from "./picks";
 import type { Builder } from "./builder";
 import { BUILT } from "./builder";
-import type { Match, ViewFeature, ViewMode } from "./types";
+import type { AzaJsonMatch, AzaJsonViewFeature, AzaJsonViewMode } from "./types";
 import { defineOwn } from "./tree";
+import type { AzaJsonLiveReading, AzaJsonSnapshotResult } from "./parser";
 
 /** Settled occurrences precede the still-open match, without changing the delivery queue. */
-const heldMatches = (picks: Picks): Match[] => {
-  const out: Match[] = [];
+const heldMatches = (picks: Picks): AzaJsonMatch[] => {
+  const out: AzaJsonMatch[] = [];
   for (const held of picks.heldOccurrences)
     if (typeof held !== "function" && !held.open) out.push(picks.matchOf(held, held.value));
   return out;
 };
 
 /** An open container's preview span ends where it started; its extent is not settled yet. */
-const openMatch = (picks: Picks): { frame: number; match: Match } | undefined => {
+const openMatch = (picks: Picks): { frame: number; match: AzaJsonMatch } | undefined => {
   const held = picks.openOccurrence;
   if (held === undefined) return undefined;
   return {
@@ -54,7 +55,16 @@ const pendingString = ({
   (build.stack.length > 0 && (!build.innermostBuilt || build.picks?.retainsScalar() === false))
     ? undefined
     : // The suffix belongs to the snapshot copy, never the live tree.
-      { key: build.keys[build.stack.length - 1], text: scalars.pending + cutSuffix };
+      {
+        key: build.keys[build.stack.length - 1],
+        text: viewText(build, scalars.pending + cutSuffix),
+      };
+
+/** An open string's text as a view shows it: cleaned under `safeText`, as its finished value will be. */
+export const viewText = (build: Scanner["build"], text: string): string => {
+  const feature = build.safeText;
+  return feature === false ? text : feature.clean(text);
+};
 
 /**
  * Places the string still arriving into the COPY. The live tree receives the finished token
@@ -68,20 +78,20 @@ export const graftPending = (tip: unknown, pending: Pending | undefined): void =
   }
 };
 
-/** Builds the configured view without exposing the live tree to the caller. */
+/** Builds the configured reading; the feature owns copying or protection of live containers. */
 export class Snapshotter {
   private source: Pick<Scanner, "build" | "scalars" | "cutSuffix" | "candidate"> | undefined;
   private detached: SnapshotState | undefined;
   constructor(
     scanner: Scanner,
-    shared: boolean,
+    freezeClosed: boolean,
     private readonly copyOpen: (state: SnapshotState) => unknown,
     private readonly copyFinished: (value: unknown) => unknown,
   ) {
     this.source = scanner;
-    // Sharing is only safe when nothing shared can change, so under `shared` every container is
-    // frozen the moment it closes — from the first chunk, so no branch ever needs a catch-up walk.
-    if (shared) scanner.build.freezeOnClose = true;
+    // Protect shared branches from the first chunk; an explicit opt-out delegates read-only use
+    // to the caller without changing the open-path copy or the parser's recovery policy.
+    if (freezeClosed) scanner.build.freezeOnClose = true;
   }
 
   // Keep only view inputs after disposal; copying values remains lazy and follows the requested mode.
@@ -164,7 +174,7 @@ export class Snapshotter {
     build: Builder,
     text: string,
     quote: number,
-  ): Match | undefined {
+  ): AzaJsonMatch | undefined {
     // Inside an open selected container, its ordinary spine already carries the string prefix.
     if (picks.openMatchFrame >= 0) return undefined;
     const slot = picks.selectedSlot();
@@ -192,24 +202,36 @@ export class Snapshotter {
     return this.copyOpen(state);
   }
 
-  /** A finished root as the same view: already frozen when shared, a fresh copy when owned. */
+  /** A finished root follows the chosen ownership: shared as-is, a fresh copy when owned. */
   finished(value: unknown): unknown {
     return this.copyFinished(value);
   }
 }
 
-export type RuntimeView<Mode extends ViewMode = ViewMode> = ViewFeature<Mode> & {
-  readonly open: (scanner: Scanner) => Snapshotter;
+export type ViewAccess = {
+  readonly snapshot?: () => AzaJsonSnapshotResult;
+  readonly current?: () => AzaJsonLiveReading;
 };
 
+export type RuntimeView<Mode extends AzaJsonViewMode = AzaJsonViewMode> =
+  AzaJsonViewFeature<Mode> & {
+    // Foreign engines need this policy without constructing a TypeScript scanner.
+    readonly freezeClosed?: boolean | undefined;
+    readonly open: (scanner: Scanner) => Snapshotter;
+    readonly publicationKind?: "live" | undefined;
+    readonly expose?: ((read: () => AzaJsonSnapshotResult) => ViewAccess) | undefined;
+  };
+
 // Strategies arrive through the requested import, so neither ownership algorithm retains its sibling.
-export const createView = <Mode extends ViewMode>(
+export const createView = <Mode extends AzaJsonViewMode>(
   mode: Mode,
   copyOpen: (state: SnapshotState) => unknown,
   copyFinished: (value: unknown) => unknown,
+  freezeClosed = mode === "shared",
 ): RuntimeView<Mode> =>
   Object.freeze({
     feature: "view" as const,
     mode,
-    open: (scanner: Scanner) => new Snapshotter(scanner, mode === "shared", copyOpen, copyFinished),
+    freezeClosed,
+    open: (scanner: Scanner) => new Snapshotter(scanner, freezeClosed, copyOpen, copyFinished),
   });

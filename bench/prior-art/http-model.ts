@@ -7,7 +7,8 @@ import { join } from "node:path";
 
 export const HTTP_MODES = ["auto", "cooperative", "stream"] as const;
 export type HttpMode = (typeof HTTP_MODES)[number];
-export const HTTP_ENDINGS = ["complete", "failure", "cancel"] as const;
+export const HTTP_STOPS = ["failure", "cancel"] as const;
+export const HTTP_ENDINGS = ["complete", ...HTTP_STOPS] as const;
 export const MODEL_DELTA_BATCH = 32;
 export type HttpEnding = (typeof HTTP_ENDINGS)[number];
 export type ModelFixture = { id: string; input: string; parts: string[] };

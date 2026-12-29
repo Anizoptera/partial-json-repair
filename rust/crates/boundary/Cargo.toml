@@ -6,8 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+std = ["partial-json-repair/std"]
+
 [dependencies]
-partial-json-repair = { path = "../partial-json-repair", features = ["boundary"] }
+spin.workspace = true
+# No default features: the core defaults to `std`, and the freestanding WASM wrapper must stay
+# `no_std`; this crate's own `std` feature turns it on where a binding has it.
+partial-json-repair = { path = "../partial-json-repair", default-features = false, features = [
+  "boundary",
+  "report",
+  "safe-text",
+  "select",
+] }
 
 [lints]
 workspace = true

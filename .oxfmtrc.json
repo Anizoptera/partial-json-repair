@@ -23,6 +23,12 @@
   "ignorePatterns": [
     "**/*.{md,livemd,markdown,mdown,mdwn,mdx,mkd,mkdn,mkdown,ronn,scd,workbook}",
     "**/README",
-    "**/contents.lr"
+    "**/contents.lr",
+    // Byte-exact test inputs (JSONTestSuite: invalid JSON, odd spellings such as `1E6`); a
+    // formatter rewrite changes what each test asserts, and invalid ones fail the hook.
+    "rust/crates/*/tests/testdata/**",
+    // Generated files: a test compares their bytes with a fresh print from the generator, so a
+    // formatter rewrite (unquoting one key) turns that test red with nothing changed.
+    "**/*.generated.ts"
   ]
 }

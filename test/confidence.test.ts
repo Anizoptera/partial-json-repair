@@ -2,33 +2,42 @@
 // test-scope: private-modules
 
 /**
- * `confidence` carries published decision thresholds — below 0.7 consider retrying the model, below
+ * `confidence` carries decision thresholds — below 0.7 consider retrying the model, below
  * 0.5 the output is likely garbled — so its SHAPE is a promise to consumers, not an implementation
  * detail. These cases pin the choices that distinguish it from the rivals it was chosen over; they
  * are not a restatement of the formula.
  *
- * The table's completeness needs no test: `Record<RepairKind, number>` makes a missing kind a
+ * The table's completeness needs no test: `Record<AzaJsonRepairKind, number>` makes a missing kind a
  * compile error, which is stricter than any assertion and cannot be forgotten.
  */
 import { describe, expect, it } from "vitest";
 
-import type { Repair, RepairKind } from "../src/types";
+import type { AzaJsonRepair, AzaJsonRepairKind } from "../src/types";
 import { confidenceOf } from "../src/types";
 
-const repairs = (...kinds: RepairKind[]): Repair[] =>
+const repairs = (...kinds: AzaJsonRepairKind[]): AzaJsonRepair[] =>
   kinds.map((kind, i) => ({ kind, at: { offset: i, unit: "utf16" }, path: [], valueIndex: 0 }));
 
 describe("confidence", () => {
+  it("gives the same score for the same repairs in different orders", () => {
+    const entries = repairs(
+      ...Array.from({ length: 17 }, () => "missing-comma" as const),
+      ...Array.from({ length: 9 }, () => "unclosed-object" as const),
+    );
+    const score = confidenceOf(entries);
+    entries.reverse();
+    expect(confidenceOf(entries)).toBe(score);
+  });
+
   it("is multiplicative, not additive", () => {
     // The discriminator. Two 0.1 repairs leave 0.9 x 0.9 = 0.81; summing the penalties gives 0.80.
     // Both look reasonable and only one matches what the extracted package promised its consumers.
     expect(confidenceOf(repairs("unclosed-object", "unclosed-array"))).toBeCloseTo(0.81, 10);
   });
 
-  it("never reaches zero, however many small repairs accumulate", () => {
+  it("keeps small multiplicative scores where additive penalties would clamp", () => {
     // An additive sum crosses 1.0 after 34 x 0.03 and must clamp, reporting "likely garbled" for a
-    // document that was merely verbose. Decay cannot reach zero, so the thresholds keep meaning
-    // what they were calibrated to mean.
+    // document that was merely verbose. Multiplicative decay retains the remaining score.
     const many = confidenceOf(
       repairs(...Array.from({ length: 200 }, () => "missing-comma" as const)),
     );

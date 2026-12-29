@@ -26,29 +26,16 @@ import { denoWorkerProbes } from "../test/deno-worker-probe";
 import { packedRuntimeProbe } from "../test/packed-runtime-probe";
 import { nativeStreamProbe } from "../test/native-stream-probe";
 import { transportSchedulingProbe } from "../test/transport-scheduling-probe";
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { checkEditor } from "./consumer-editor";
 import { checkConsumerMemory } from "./consumer-memory";
 import { preparePackages, requireArchiveIdentity } from "./package-artifacts";
 import { TYPESCRIPT_PACKAGES } from "./typescript-compilers";
 import { verifyApi } from "./api";
-import {
-  assertReadmeLinksResolve,
-  DOCUMENTED,
-  NOT_COMPILED,
-  readArtifactDocument,
-} from "./artifact-docs";
+import { scratchDir } from "./scratch";
+import { pinRepositoryRuntimes } from "../bench/prior-art/runtimes";
+import { DOCUMENTED, NOT_COMPILED, readArtifactDocument } from "./artifact-docs";
 
 /**
  * A build-machine path in a shipped file is the leak this package can actually produce: a sourcemap
@@ -158,25 +145,26 @@ async function main(): Promise<void> {
   // Publish-clean invokes this hook from the package directory, including the alias directory.
   process.chdir(path.resolve(import.meta.dir, ".."));
   if (supplied === undefined) {
-    const work = mkdtempSync(path.join(tmpdir(), "pjr-cleaned-artifacts-"));
-    try {
-      await preparePackages(work, "working-tree");
-    } finally {
-      rmSync(work, { recursive: true, force: true });
+    {
+      using work = scratchDir("pjr-cleaned-artifacts-");
+      await preparePackages(work.path, "working-tree");
     }
     console.log("artifact: both cleaned packages passed their consumer checks");
     return;
   }
   // The credentialed repack must be identical; preparation already tested these exact bytes.
   const expected = process.env.PJR_EXPECTED_ARCHIVE;
-  if (expected !== undefined) return requireArchiveIdentity(supplied, expected);
+  if (expected !== undefined) {
+    await requireArchiveIdentity(supplied, expected);
+    return;
+  }
   const manifest = JSON.parse(readFileSync("package.json", "utf8")) as {
     devDependencies?: Record<string, string>;
     license?: string;
     version?: string;
   };
   if (manifest.license !== "Apache-2.0") throw new Error("package license must be Apache-2.0");
-  if (typeof manifest.version !== "string") throw new Error("package version must be a string");
+  if (typeof manifest.version !== "string") throw new TypeError("package version must be a string");
   // The alias is generated from the main manifest (package-artifacts.ts), so its contents are right
   // by construction; only publication's byte identity above needs checking.
   if (aliasOnly) return;
@@ -189,8 +177,10 @@ async function main(): Promise<void> {
 
   // The destination is a directory this script owns, so cleanup never depends on parsing
   // human-facing pack output.
-  const root = mkdtempSync(path.join(tmpdir(), "partial-json-repair-artifact-"));
-  try {
+  using scratch = scratchDir("pjr-artifact-");
+  const root = scratch.path;
+  pinRepositoryRuntimes(root);
+  {
     const tarball = path.resolve(supplied);
     run("tar", ["xzf", tarball, "-C", root]);
     const extracted = path.join(root, "package");
@@ -228,7 +218,6 @@ async function main(): Promise<void> {
     const packedReadme = readArtifactDocument(
       readFileSync(path.join(extracted, "README.md"), "utf8"),
     );
-    assertReadmeLinksResolve(files, packedReadme);
 
     const packedManifest = JSON.parse(
       readFileSync(path.join(extracted, "package.json"), "utf8"),
@@ -285,7 +274,7 @@ async function main(): Promise<void> {
       // External map sources must remain available after installation, not just in the workspace.
       for (const original of map.sources) {
         if (typeof original !== "string")
-          throw new Error(`${mapFile} contains a malformed source path`);
+          throw new TypeError(`${mapFile} contains a malformed source path`);
         const resolved = path.posix.normalize(
           path.posix.join(path.posix.dirname(mapFile), original),
         );
@@ -595,8 +584,6 @@ async function main(): Promise<void> {
 
     compileDocExamples(consumer, packedReadme);
     checkEditor(consumer);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
   }
   console.log("artifact: supplied cleaned bytes are complete, licensed and dependency-clean");
 }

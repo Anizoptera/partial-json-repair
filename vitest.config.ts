@@ -11,11 +11,19 @@ import { defineConfig } from "vitest/config";
  * an unmarked one fails at resolution instead of silently testing the sources.
  */
 const PACKED = process.env.PJR_TEST_PACKED === "1";
+const ENGINE = process.env.PJR_TEST_ENGINE !== undefined;
+if (PACKED && ENGINE) throw new Error("Choose either packed TypeScript or a forced test engine.");
 const PRIVATE_MARK = "// test-scope: private-modules";
 const root = import.meta.dirname;
 const ENTRIES: Readonly<Record<string, string>> = {
-  [path.join(root, "src/index.ts")]: path.join(root, "dist/index.js"),
-  [path.join(root, "src/async.ts")]: path.join(root, "dist/async.js"),
+  [path.join(root, "src/index.ts")]: path.join(
+    root,
+    ENGINE ? "scripts/rust/test-entry.ts" : "dist/index.js",
+  ),
+  [path.join(root, "src/async.ts")]: path.join(
+    root,
+    ENGINE ? "scripts/rust/test-async-entry.ts" : "dist/async.js",
+  ),
 };
 const packedEntries = {
   name: "pjr-packed-entries",
@@ -28,7 +36,8 @@ const packedEntries = {
     if (
       importer === undefined ||
       importer.includes("/node_modules/") ||
-      importer.startsWith(path.join(root, "dist"))
+      importer.startsWith(path.join(root, "dist")) ||
+      (ENGINE && !importer.startsWith(path.join(root, "test")))
     )
       return null;
     const resolved = await this.resolve(id, importer, { skipSelf: true });
@@ -36,7 +45,7 @@ const packedEntries = {
     const packed = ENTRIES[resolved.id];
     if (packed !== undefined) return packed;
     throw new Error(
-      `${importer} imports private module ${resolved.id}, which the packed run cannot redirect. Import from src/index or src/async, or add the line "${PRIVATE_MARK}" to the test file to leave it out of PJR_TEST_PACKED runs.`,
+      `${importer} imports ${resolved.id}, which this public-entry run cannot redirect. Use a supported public entry; mark only JS-internal tests with "${PRIVATE_MARK}". A missing engine operation remains an open adapter gap.`,
     );
   },
 };
@@ -48,7 +57,7 @@ const privateFiles = (): string[] =>
     .map((file) => `test/${file}`);
 
 export default defineConfig({
-  ...(PACKED ? { plugins: [packedEntries] } : {}),
+  ...(PACKED || ENGINE ? { plugins: [packedEntries] } : {}),
   test: {
     // More forks repeat module compilation and contend with the other gate steps; file isolation stays on.
     maxWorkers: Math.min(4, availableParallelism()),
@@ -57,7 +66,12 @@ export default defineConfig({
     // nothing on a file only one of them runs — the second runner exists to catch global damage,
     // and it cannot catch it in a file it never loads. Widen both sides together or neither.
     include: ["test/**/*.{test,spec}.ts", "test/**/*_{test,spec}.ts"],
-    ...(PACKED ? { exclude: ["**/node_modules/**", ...privateFiles()] } : {}),
+    ...(PACKED || ENGINE ? { exclude: ["**/node_modules/**", ...privateFiles()] } : {}),
+    // A freeze guard only, never a speed verdict (both runners: `--timeout` in the `test:bun*`
+    // scripts): the gate runs Cargo on every core beside the tests, and a case taking 0.2 s alone ran
+    // past the 5 s default there. Case speed is judged from JUnit times under equal load
+    // (`test/AGENTS.md`); this is about 10x that observed worst, so only a hang reaches it.
+    testTimeout: 60_000,
     // A retention test measures the heap after a full collection; Bun forces one with `Bun.gc`.
     execArgv: ["--expose-gc"],
   },

@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ParserOptions, StreamItem } from "../src/index";
+import type { AzaJsonParserOptions, AzaJsonStreamItem } from "../src/index";
 import {
   STRICT,
   createStreamParser,
@@ -32,17 +32,17 @@ const PROSE: ReadonlyArray<readonly [string, unknown[]]> = [
 ];
 
 /** Every switch that could decide a prose attempt, off, with the budget left at its default. */
-const STRICTEST: ParserOptions = { ...STRICT, maxErrors: 1000 };
-const POLICIES: ReadonlyArray<readonly [string, ParserOptions]> = [
+const STRICTEST: AzaJsonParserOptions = { ...STRICT, maxErrors: 1000 };
+const POLICIES: ReadonlyArray<readonly [string, AzaJsonParserOptions]> = [
   ["default", {}],
   ["STRICT", STRICT],
   ["every leniency off", STRICTEST],
   ["unquoted-string off", { recover: { "unquoted-string": false } }],
 ];
 
-const streamed = (text: string, options: ParserOptions): unknown[] => {
+const streamed = (text: string, options: AzaJsonParserOptions): unknown[] => {
   const sp = createStreamParser(options);
-  const items: StreamItem[] = [];
+  const items: AzaJsonStreamItem[] = [];
   for (const ch of text) items.push(...sp.feed(ch));
   items.push(...sp.end());
   return items.map((item) =>
@@ -220,7 +220,7 @@ describe("values joined by commas", () => {
     const sp = createStreamParser({ view: ownedView });
     const views: unknown[] = [];
     for (const ch of '{"a":1}, {"b":2}') {
-      void [...sp.feed(ch)];
+      void Array.from(sp.feed(ch));
       const r = sp.snapshot();
       views.push(r.ok ? r.value?.value : r.failure.kind);
     }
@@ -244,7 +244,7 @@ describe("values joined by commas", () => {
   });
 });
 
-const LIMITED: ParserOptions = { maxDepth: 2 };
+const LIMITED: AzaJsonParserOptions = { maxDepth: 2, failFast: true };
 
 /** `found`, or the failure kind. */
 const verdict = (r: { ok: boolean; failure?: { kind: string } }): string =>

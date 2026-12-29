@@ -20,7 +20,7 @@
 
 import type { ResolvedOptions } from "./options";
 import type { BuildMode } from "./builder";
-import { builtinAllowed, faithfulEnd, keysAreFaithful } from "./builtin-route";
+import { builtinAllowed, faithfulEnd, keysAreFaithful, builtinSafe } from "./builtin-route";
 
 const OPEN_BRACE = 0x7b;
 const OPEN_BRACKET = 0x5b;
@@ -85,14 +85,14 @@ export const nativeSliceFor = (opts: ResolvedOptions): NativeSlice | undefined =
     if (end > first) {
       const run = text.slice(from, end);
       const values = parsed(`[${run}]`);
-      if (values !== undefined && keysAreFaithful(run, opts))
+      if (values !== undefined && keysAreFaithful(run, opts) && builtinSafe(run, opts))
         return { value: values.value, end, run: true };
       noRunBefore = end;
     }
     // A slice `JSON.parse` rejects is damaged inside: the scanner reads it and recovers what it can.
     const slice = text.slice(from, first);
     const single = parsed(slice);
-    return single !== undefined && keysAreFaithful(slice, opts)
+    return single !== undefined && keysAreFaithful(slice, opts) && builtinSafe(slice, opts)
       ? { value: single.value, end: first, run: false }
       : first - from;
   };

@@ -1,10 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import {
+  NUMBER_PLUS,
+  NUMBER_MINUS,
+  NUMBER_HEX,
+  NUMBER_BINARY,
+  NUMBER_OCTAL,
+  NUMBER_SEPARATED,
+  NUMBER_LEADING_DOT,
+  NUMBER_LEADING_ZERO,
+  NUMBER_EMPTY_FRACTION,
+  NUMBER_UNFINISHED,
+  NUMBER_PROBE,
+  NUMBER_DECIMAL,
+  DECIMAL_START,
+  DECIMAL_INTEGER,
+  DECIMAL_LEADING_DOT,
+  DECIMAL_FRACTION,
+  DECIMAL_EXPONENT,
+  DECIMAL_EXPONENT_SIGN,
+  DECIMAL_EXPONENT_DIGITS,
+  DECIMAL_INVALID,
+  DECIMAL_POINT,
+  SEPARATOR_ADMIT,
+  SEPARATOR_WAIT,
+  numberSeparator,
+} from "./number-token";
+import type { NumberState } from "./number-token";
+
 import type { PositionAt } from "./positions";
 import { utf16At } from "./positions";
 import { ownText } from "./owned-text";
 export { ownText } from "./owned-text";
-import type { ErrorKind, ParseError, SwitchableRepair } from "./types";
+import type { AzaJsonErrorKind, AzaJsonParseError, AzaJsonSwitchableRepair } from "./types";
 import {
   BACKSLASH,
   COLON,
@@ -24,6 +52,8 @@ import {
   isDelimiter,
   isExtraWhitespace,
   SLASH,
+  HASH,
+  LESS_THAN,
   STAR,
   UNDERSCORE,
   UPPER_E,
@@ -42,29 +72,6 @@ export const TOKEN_DONE = 1;
 export const TOKEN_INTEGER = 2;
 export const TOKEN_INVALID = 3;
 export const TOKEN_STATUS = 3;
-// Completed numeric facts share the verdict word: no per-token classification allocation or rescan.
-export const NUMBER_PLUS = 1 << 2;
-export const NUMBER_MINUS = 1 << 3;
-export const NUMBER_HEX = 1 << 4;
-export const NUMBER_BINARY = 1 << 5;
-export const NUMBER_OCTAL = 1 << 6;
-export const NUMBER_SEPARATED = 1 << 7;
-export const NUMBER_LEADING_DOT = 1 << 8;
-export const NUMBER_LEADING_ZERO = 1 << 9;
-export const NUMBER_EMPTY_FRACTION = 1 << 10;
-export const NUMBER_UNFINISHED = 1 << 11;
-const NUMBER_PROBE = 0;
-const NUMBER_DECIMAL = 1;
-const DECIMAL_START = 0;
-const DECIMAL_INTEGER = 1;
-const DECIMAL_LEADING_DOT = 2;
-const DECIMAL_FRACTION = 3;
-const DECIMAL_EXPONENT = 4;
-const DECIMAL_EXPONENT_SIGN = 5;
-const DECIMAL_EXPONENT_DIGITS = 6;
-const DECIMAL_INVALID = 7;
-// A point following integer digits is valid even before a fractional digit (`1.e2`).
-const DECIMAL_POINT = 8;
 
 /**
  * A remembered source location: where a token began that may have to be reported after the
@@ -78,14 +85,14 @@ export type SourceMark = Readonly<{
   context: string;
 }>;
 
-type LocatedError = Omit<ParseError, "path" | "valueIndex">;
+type LocatedError = Omit<AzaJsonParseError, "path" | "valueIndex">;
 
 /** An error at a remembered location, placed by whoever knows the source's chunks and units. */
 export const errorAt = (
-  kind: ErrorKind,
+  kind: AzaJsonErrorKind,
   mark: SourceMark,
   positionAt: PositionAt,
-  refused?: SwitchableRepair,
+  refused?: AzaJsonSwitchableRepair,
 ): LocatedError => ({
   kind,
   at: positionAt(mark.at),
@@ -95,14 +102,22 @@ export const errorAt = (
   refused,
 });
 
+// Undefined is still borrowed; a string is retained or delivered (empty); null is discarded.
+// Loss must not become an empty value or be confused with source already handed to the caller.
+export type TokenText = string | null | undefined;
+
 // Keep the original token position for reports even after fragments release its leading text.
 export type WordState = {
   start: number;
   next: number;
   // Scanned text still awaiting delivery; append new slices without recopying this prefix.
-  parts: string | undefined;
+  parts: TokenText;
   mark: SourceMark | undefined;
   prevChar: number;
+  // Parentheses the word opened and has not closed: a call such as `new Date(2020, 0, 1)` runs to
+  // its balancing `)` on its line, so its commas and quotes stay text instead of cutting it to
+  // `new Date(2020` and inventing items from the rest.
+  parens: number;
 };
 
 // `from` is window-relative. Return total released source units: limits use the original start.
@@ -110,42 +125,20 @@ export type WordDrain = (window: LexicalWindow, state: WordState, from: number) 
 
 export type NumberDrain = (
   window: LexicalWindow,
-  state: Pick<NumberState, "start" | "next" | "parts" | "mark">,
+  state: Pick<NumberState, "start" | "next" | "parts" | "mark" | "mode">,
   from: number,
 ) => number;
-
-type NumberState = {
-  start: number;
-  next: number;
-  /**
-   * The released source of a token spanning chunks, `undefined` until a part is released. One
-   * string, not a list joined on demand: `pendingRaw` is read by every snapshot's cut, and a join
-   * per read made a long word or number streamed in small chunks quadratic.
-   */
-  parts: string | undefined;
-  mark: SourceMark | undefined;
-  mode: typeof NUMBER_PROBE | typeof NUMBER_DECIMAL | 2 | 8 | 16;
-  // Syntax survives source release; Number conversion is for values, not recognition.
-  decimal: number;
-  facts: number;
-  /** The integer part starts with `0`, where JavaScript and Python both forbid a separator. */
-  zeroLed: boolean;
-  /**
-   * The last unit survives compaction for separator admission and EOF completion, without retaining
-   * the source text already delivered to a fragment consumer.
-   */
-  last: number;
-};
-
-/** What a `_` inside a number token is: a separator, the end of the token, or not yet knowable. */
-const SEPARATOR_ADMIT = 0;
-const SEPARATOR_STOP = 1;
-const SEPARATOR_WAIT = 2;
 
 /** Owns the live source and every coordinate derived from its absolute position. */
 export class LexicalWindow {
   text = "";
   base = 0;
+  /**
+   * The innermost frame is a tuple (`(1, 2)`) or a wrapper call (`ObjectId("x")`), so `)` ends a
+   * word or number there; anywhere else it is content (`{a: f(x)}`). The scanner owns the frames
+   * and keeps this in step with them; a boolean, because the word loop reads it per character.
+   */
+  parenClose = false;
   /** How an absolute offset is reported: the identity for one-shot text, chunk-aware for a stream. */
   readonly positionAt: PositionAt;
   // Private cold state lets consumer minifiers shorten internal names without changing the interface.
@@ -156,7 +149,7 @@ export class LexicalWindow {
   #scannedTo = 0;
   #scannedLine = 1;
   #scannedLineStart = 0;
-  #comment: { kind: "line" | "block"; open: number } | undefined;
+  #comment: { kind: "line" | "block" | "html"; open: number } | undefined;
   #ownedPrefix = "";
   #ownedPrefixBase = 0;
 
@@ -182,7 +175,7 @@ export class LexicalWindow {
   #wordState: WordState | undefined;
   #completedWord = "";
   // A completed number is consumed before another token; a number becoming a word inherits its mark.
-  #completedRaw = "";
+  #completedRaw: string | null = "";
   // A trailing whitespace refusal can outlive compaction and the word's final delivery.
   #wordSpaceMark: SourceMark | undefined;
   #completedStart = 0;
@@ -214,11 +207,18 @@ export class LexicalWindow {
     return this.#tokenLimited;
   }
 
+  get sourceDiscarded(): boolean {
+    const state = this.#wordState ?? this.#numberState;
+    return state === undefined ? this.#completedRaw === null : state.parts === null;
+  }
+
   private limitToken(
-    state: { start: number; parts: string | undefined },
+    state: { start: number; parts: TokenText },
     capacity: number,
     delivered = 0,
   ): void {
+    // Discarded source owns no text; its grammar cursor must still advance past the token.
+    if (state.parts === null) return;
     // A completed token may become a small scalar, so bound storage only when raw text must wait.
     // Clamp before banking; recognition can borrow the active chunk without retaining its suffix.
     if (this.absolute(this.position) - state.start - delivered <= capacity) return;
@@ -255,7 +255,7 @@ export class LexicalWindow {
     return this.#completedWord;
   }
 
-  get wordRaw(): string {
+  get wordRaw(): string | null {
     return this.#completedRaw;
   }
 
@@ -271,7 +271,7 @@ export class LexicalWindow {
     return this.#numberState?.start ?? this.#completedStart;
   }
 
-  get numberRaw(): string {
+  get numberRaw(): string | null {
     return this.#completedRaw;
   }
 
@@ -282,7 +282,7 @@ export class LexicalWindow {
    */
   get pendingRaw(): string {
     const state = this.#wordState ?? this.#numberState;
-    if (state === undefined) return "";
+    if (state?.parts === null || state === undefined) return "";
     const from = state.parts === undefined ? state.start : state.next;
     const text =
       (state.parts ?? "") +
@@ -385,7 +385,7 @@ export class LexicalWindow {
    * Consumes whitespace and comments between tokens. Comment boundaries are surfaced once so the
    * structural scanner can apply policy without owning lexical continuation state.
    */
-  trivia(at: number, final: boolean): number {
+  trivia(at: number, final: boolean, marked = false): number {
     this.position = at;
     if (this.#comment !== undefined) {
       const comment = this.#comment;
@@ -394,22 +394,21 @@ export class LexicalWindow {
           this.position++;
         if (this.position >= this.length && !final) return TRIVIA_WAIT;
       } else {
-        while (
-          this.position < this.length &&
-          !(
-            this.text.charCodeAt(this.position) === STAR &&
-            this.text.charCodeAt(this.position + 1) === SLASH
-          )
-        ) {
+        const closer = comment.kind === "block" ? "*/" : "-->";
+        while (this.position < this.length && !this.text.startsWith(closer, this.position))
           this.position++;
-        }
         if (this.position >= this.length && !final) {
-          // Resume one unit back, so a `*` ending this chunk pairs with a `/` starting the next, but
-          // never onto the opener's own `*`: `/*` then `/` opens a comment holding `/`.
-          this.position = Math.max(0, comment.open + 2 - this.base, this.length - 1);
+          // Resume short of the closer's length, so a closer split across chunks pairs up, but
+          // never inside the opener: `/*` then `/` opens a comment holding `/`.
+          const opened = comment.kind === "block" ? 2 : 4;
+          this.position = Math.max(
+            0,
+            comment.open + opened - this.base,
+            this.length - closer.length + 1,
+          );
           return TRIVIA_WAIT;
         }
-        this.position = Math.min(this.position + 2, this.length);
+        this.position = Math.min(this.position + closer.length, this.length);
       }
       this.#commentOpen = comment.open;
       this.#commentClose = this.absolute(this.position);
@@ -434,6 +433,23 @@ export class LexicalWindow {
           this.position++;
           return TRIVIA_ESCAPE;
         }
+      }
+      if (marked && (c === HASH || c === LESS_THAN)) {
+        // `#` (YAML, Python, shell) and `<!-- -->` (HTML) comments, only where a key or a separator
+        // belongs (`marked`): in a value `#fff` is a colour and `<b>` is text. Read as content,
+        // each comment became a member the input never wrote.
+        if (c === HASH) {
+          this.#comment = { kind: "line", open: this.absolute(this.position) };
+          this.#commentOpen = this.#comment.open;
+          this.position++;
+          return TRIVIA_START;
+        }
+        if (this.position + 3 >= this.length && !final) return TRIVIA_WAIT;
+        if (!this.text.startsWith("<!--", this.position)) return TRIVIA_READY;
+        this.#comment = { kind: "html", open: this.absolute(this.position) };
+        this.#commentOpen = this.#comment.open;
+        this.position += 4;
+        return TRIVIA_START;
       }
       if (c !== SLASH) return TRIVIA_READY;
       if (this.position + 1 >= this.length) return final ? TRIVIA_READY : TRIVIA_WAIT;
@@ -473,7 +489,7 @@ export class LexicalWindow {
      * and rewinding would silently drop them — measured, `{"a": 1_000}` split after the `1` gave
      * `_000`.
      */
-    prefix?: string,
+    prefix?: string | null,
     prefixStart?: number,
     capacity = Infinity,
     pieces?: WordDrain,
@@ -488,7 +504,8 @@ export class LexicalWindow {
         // A word continuing a number starts where the number did. If the number waited across a
         // chunk, its digits may be released, so its mark is the only record of that position.
         mark: prefix === undefined ? undefined : this.#completedMark,
-        prevChar: prefix === undefined ? 0 : prefix.charCodeAt(prefix.length - 1),
+        prevChar: prefix == null ? 0 : prefix.charCodeAt(prefix.length - 1),
+        parens: 0,
       };
       this.#wordState = state;
       this.#completedMark = undefined;
@@ -502,7 +519,19 @@ export class LexicalWindow {
     let undecided = false;
     while (this.position < batchEnd) {
       const c = this.text.charCodeAt(this.position);
-      if (c < 128 && (ENDS_WORD[c] === 1 || (structural && (IS_WS[c] === 1 || c === COLON)))) {
+      if (c === OPEN_PAREN) {
+        if (!structural) state.parens++;
+      } else if (state.parens > 0 && (c === CLOSE_PAREN || c === 0x2c || c === 0x22)) {
+        if (c === CLOSE_PAREN) state.parens--;
+        this.position++;
+        continue;
+      }
+      if (
+        c < 128 &&
+        (ENDS_WORD[c] === 1 ||
+          (structural && (IS_WS[c] === 1 || c === COLON)) ||
+          (c === CLOSE_PAREN && this.parenClose))
+      ) {
         break;
       }
       if (structural && isExtraWhitespace(c)) break;
@@ -557,7 +586,7 @@ export class LexicalWindow {
         // `numberToken` does: returning without advancing re-read the whole word on every chunk,
         // quadratic in its length (each malformed byte of whole input is its own chunk).
         if (this.position > partStart) {
-          if (state.parts !== undefined) state.parts += this.text.slice(partStart, this.position);
+          if (state.parts != null) state.parts += this.text.slice(partStart, this.position);
           state.prevChar = this.text.charCodeAt(this.position - 1);
         }
         state.next = this.absolute(this.position);
@@ -568,9 +597,8 @@ export class LexicalWindow {
       state.mark ??= this.mark(state.start - this.base);
       // Released slices can own the entire input chunk. Detach only newly acquired storage;
       // copying the accumulated prefix each chunk would make small feeds quadratic.
-      if (prefix !== undefined && state.parts !== undefined)
-        state.parts = this.retainedText(state.parts);
-      if (this.position > partStart) {
+      if (prefix !== undefined && state.parts != null) state.parts = this.retainedText(state.parts);
+      if (state.parts !== null && this.position > partStart) {
         state.parts = (state.parts ?? "") + this.retainedSlice(partStart, this.position);
         // Carried so the comment test above still knows what preceded a slash opening the next
         // window: that character is dropped when the consumed prefix is compacted away.
@@ -586,19 +614,20 @@ export class LexicalWindow {
     );
     // Trailing space is layout, not content: `{a: John Doe , b: 1}` holds the same value as without
     // it. Trimmed at completion rather than in the loop, so a word split across chunks trims once.
-    this.#completedRaw = state.parts === undefined ? tail : state.parts + tail;
-    this.#completedWord = this.#completedRaw.trimEnd();
+    this.#completedRaw =
+      state.parts === null ? null : state.parts === undefined ? tail : state.parts + tail;
+    this.#completedWord = this.#completedRaw?.trimEnd() ?? "";
     this.#completedStart = state.start;
     this.#completedMark = state.mark;
     this.#wordState = undefined;
     return TOKEN_DONE;
   }
 
-  tokenError(kind: ErrorKind, refused?: SwitchableRepair): LocatedError {
+  tokenError(kind: AzaJsonErrorKind, refused?: AzaJsonSwitchableRepair): LocatedError {
     const mark = this.#completedMark;
     return mark === undefined
       ? this.locate(kind, this.#completedStart - this.base, refused)
-      : errorAt(kind, mark, this.positionAt, refused);
+      : this.errorAt(kind, mark, refused);
   }
 
   numberToken(
@@ -646,8 +675,10 @@ export class LexicalWindow {
         const marker = this.text.charCodeAt(probe + 1) | 0x20;
         const radix = marker === LOWER_X ? 16 : marker === LOWER_B ? 2 : marker === LOWER_O ? 8 : 0;
         if (radix !== 0 && probe + 2 >= this.length && !final) return TOKEN_WAIT;
+        // A prefix the end of input cut (`0x`) is a radix token with no digit yet: unfinished below.
         state.mode =
-          radix !== 0 && digitValue(this.text.charCodeAt(probe + 2)) < radix
+          radix !== 0 &&
+          (probe + 2 >= this.length || digitValue(this.text.charCodeAt(probe + 2)) < radix)
             ? radix
             : NUMBER_DECIMAL;
         if (state.mode === 16) state.facts |= NUMBER_HEX;
@@ -678,7 +709,7 @@ export class LexicalWindow {
           continue;
         }
         if (c === UNDERSCORE) {
-          const verdict = this.separatorAt(state, partStart, final);
+          const verdict = numberSeparator(this.text, this.position, state, partStart, final);
           if (verdict === SEPARATOR_ADMIT) {
             state.facts |= NUMBER_SEPARATED;
             this.position++;
@@ -735,7 +766,7 @@ export class LexicalWindow {
           continue;
         }
         if (c === UNDERSCORE) {
-          const verdict = this.separatorAt(state, partStart, final);
+          const verdict = numberSeparator(this.text, this.position, state, partStart, final);
           if (verdict === SEPARATOR_ADMIT) {
             state.facts |= NUMBER_SEPARATED;
             this.position++;
@@ -747,18 +778,18 @@ export class LexicalWindow {
       }
     }
     if (this.position > partStart) state.last = this.text.charCodeAt(this.position - 1);
+    const waiting =
+      (this.position >= batchEnd && batchEnd < this.length) ||
+      (!final &&
+        (separatorPending ||
+          this.position >= this.length ||
+          (this.text.charCodeAt(this.position) === BACKSLASH && this.position + 1 >= this.length)));
     let delivered = 0;
     if (pieces !== undefined) {
       delivered = pieces(this, state, partStart);
       partStart = state.next - this.base;
     }
-    if (
-      (this.position >= batchEnd && batchEnd < this.length) ||
-      (!final &&
-        (separatorPending ||
-          this.position >= this.length ||
-          (this.text.charCodeAt(this.position) === BACKSLASH && this.position + 1 >= this.length)))
-    ) {
+    if (waiting) {
       this.limitToken(state, capacity, delivered);
       if (this.position > partStart) state.last = this.text.charCodeAt(this.position - 1);
       if (!mayRelease) {
@@ -767,7 +798,7 @@ export class LexicalWindow {
         return TOKEN_WAIT;
       }
       state.mark ??= this.mark(at);
-      if (this.position > partStart) {
+      if (state.parts !== null && this.position > partStart) {
         // A bounded token must not retain an oversized source through its slice's backing store.
         state.parts = (state.parts ?? "") + this.retainedSlice(partStart, this.position);
       }
@@ -778,17 +809,23 @@ export class LexicalWindow {
     const tail = this.text.slice(retainedStart, this.position);
     if (this.position > partStart) state.last = this.text.charCodeAt(this.position - 1);
     if (state.decimal === DECIMAL_POINT) state.facts |= NUMBER_EMPTY_FRACTION;
-    // A separator always promises another digit; hexadecimal e/b are digits, not exponent markers.
+    // A token the end cut reads as it would mid-input. A trailing dot (`0.`) is a number there
+    // (`[1., 2]` is `[1, 2]`), so the end only marks it cut, never drops it. A trailing separator,
+    // sign or exponent marker (`1_`, `-`, `1e+`) spells no number mid-input (text there), so at the
+    // end the token is unfinished: a string would change its type, a number would be a reading
+    // mid-input never makes. So does a point with no digit before it (`.` may become `.5`) and a
+    // radix prefix with no digit after it (`0x`). Hexadecimal e/b are digits, not exponent markers.
+    const radix = state.mode === 2 || state.mode === 8 || state.mode === 16;
     if (
       state.last === UNDERSCORE ||
+      (radix && digitValue(state.last) >= state.mode) ||
+      (!radix && state.last === DOT && state.decimal !== DECIMAL_POINT) ||
       (state.mode !== 16 &&
-        (state.last === PLUS ||
-          state.last === MINUS ||
-          state.last === DOT ||
-          (state.last | 0x20) === LOWER_E))
+        (state.last === PLUS || state.last === MINUS || (state.last | 0x20) === LOWER_E))
     )
       state.facts |= NUMBER_UNFINISHED;
-    this.#completedRaw = state.parts === undefined ? tail : state.parts + tail;
+    this.#completedRaw =
+      state.parts === null ? null : state.parts === undefined ? tail : state.parts + tail;
     this.#completedStart = state.start;
     this.#completedMark = state.mark;
     this.#numberState = undefined;
@@ -813,39 +850,30 @@ export class LexicalWindow {
     );
   }
 
-  /** A digit of the token's radix; decimal until a prefix chose another. */
-  private isTokenDigit(state: NumberState, c: number): boolean {
-    return state.mode === 2 || state.mode === 8 || state.mode === 16
-      ? digitValue(c) < state.mode
-      : c >= ZERO && c <= NINE;
+  absolute(relative: number): number {
+    return this.base + relative;
   }
 
   /**
-   * Judges the `_` at the cursor by the rule JavaScript and Python share: one underscore between two
-   * digits, never next to a prefix, `.` or exponent marker, and never in an integer part that starts
-   * with `0`. Anything else ends the token, and the reader then keeps the whole run as source text.
-   *
-   * The digit after it may not have arrived. Mid-stream that is a wait, never a verdict: deciding
-   * early would split `1_` + `000` into the number 1 and a word. At the end of input the `_` is
-   * admitted, so the token's unfinished verdict drops the value and preserves its cut text.
+   * An error at a saved mark. A mark's context is taken when the token starts, from the input that
+   * had arrived then; it is completed here from the input held now, as the Rust stream reads the
+   * window at report time. Without this, the context depended on when the stream last released
+   * input (the two packages agreed only while both released on every feed).
    */
-  private separatorAt(state: NumberState, partStart: number, final: boolean): number {
-    const at = this.position;
-    const before =
-      at > partStart
-        ? this.isTokenDigit(state, this.text.charCodeAt(at - 1))
-        : this.isTokenDigit(state, state.last);
-    const decimal = state.mode !== 2 && state.mode !== 8 && state.mode !== 16;
-    if (!before || (decimal && state.zeroLed && state.decimal < DECIMAL_LEADING_DOT))
-      return SEPARATOR_STOP;
-    if (at + 1 >= this.length) return final ? SEPARATOR_ADMIT : SEPARATOR_WAIT;
-    return this.isTokenDigit(state, this.text.charCodeAt(at + 1))
-      ? SEPARATOR_ADMIT
-      : SEPARATOR_STOP;
+  errorAt(
+    kind: AzaJsonErrorKind,
+    mark: SourceMark,
+    refused?: AzaJsonSwitchableRepair,
+  ): LocatedError {
+    return errorAt(kind, this.held(mark), this.positionAt, refused);
   }
 
-  absolute(relative: number): number {
-    return this.base + relative;
+  /** `mark` with its after part grown from the held window, up to the context radius. */
+  private held(mark: SourceMark): SourceMark {
+    const end = Math.max(0, mark.at - 20) + mark.context.length;
+    const until = Math.min(mark.at + 20, this.base + this.length);
+    if (until <= end || end < this.base) return mark;
+    return { ...mark, context: mark.context + this.text.slice(end - this.base, until - this.base) };
   }
 
   mark(relative: number): SourceMark {
@@ -859,10 +887,14 @@ export class LexicalWindow {
     return { at: this.absolute(relative), line, column, context };
   }
 
-  locate(kind: ErrorKind, relative: number, refused?: SwitchableRepair): LocatedError {
+  locate(
+    kind: AzaJsonErrorKind,
+    relative: number,
+    refused?: AzaJsonSwitchableRepair,
+  ): LocatedError {
     if (relative < 0) {
       const pin = this.#pinned?.get(this.base + relative);
-      if (pin !== undefined) return errorAt(kind, pin, this.positionAt, refused);
+      if (pin !== undefined) return this.errorAt(kind, pin, refused);
     }
     if (relative < this.#scannedTo) this.resetLocationScan();
     for (let i = this.#scannedTo; i < relative; i++) {
@@ -921,15 +953,20 @@ export class LexicalWindow {
     this.#completedWord = "";
     this.#completedRaw = "";
     if (this.#wordState === undefined) this.#wordSpaceMark = undefined;
+    // A word's start mark outlives the bytes it was taken over: complete it before they leave.
+    const word = this.#wordState;
+    if (word?.mark !== undefined) word.mark = this.held(word.mark);
     this.#completedMark = undefined;
     let pinned: Map<number, SourceMark> | undefined;
     if (pins !== undefined) {
       for (const at of pins) {
         if (at === undefined || at >= this.base + cut) continue;
-        const kept =
+        const found =
           pinned?.get(at) ??
           this.#pinned?.get(at) ??
           (at >= this.base ? this.mark(at - this.base) : undefined);
+        // Complete the context from the held window before its bytes leave.
+        const kept = found === undefined ? undefined : this.held(found);
         if (kept !== undefined) (pinned ??= new Map()).set(at, kept);
       }
     }
@@ -964,6 +1001,24 @@ export class LexicalWindow {
     this.resetLocationScan();
   }
 
+  /**
+   * Keeps reading the word or number in progress but discards its source from here on, so the
+   * buffer releases it: a member token too long to hold is dropped, never decided.
+   */
+  discardPending(): void {
+    const state = this.#wordState ?? this.#numberState;
+    if (state === undefined) return;
+    state.parts = null;
+    state.next = this.base + this.position;
+  }
+
+  /** Forgets the word or number being read: a token cut by `maxScalar` is skipped, never resumed. */
+  dropToken(): void {
+    this.#tokenLimited = false;
+    this.#wordState = undefined;
+    this.#numberState = undefined;
+  }
+
   /** Releases terminal state without scanning bytes whose locations can never be queried again. */
   clear(): void {
     this.#tokenLimited = false;
@@ -989,3 +1044,6 @@ export class LexicalWindow {
     this.#scannedLineStart = this.#lineStart;
   }
 }
+
+const CLOSE_PAREN = 0x29;
+const OPEN_PAREN = 0x28;

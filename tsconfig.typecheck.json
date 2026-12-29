@@ -8,6 +8,9 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
+    // Tests import `bench/prior-art/` modules that Node and Deno also load directly, so those
+    // modules spell `.ts` extensions; allowed here because this project emits nothing.
+    "allowImportingTsExtensions": true,
     "paths": {
       "partial-json-repair": ["./src/index.ts"],
       "partial-json-repair/async": ["./src/async.ts"]

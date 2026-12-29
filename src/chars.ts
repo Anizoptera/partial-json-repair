@@ -20,6 +20,8 @@ export const LF = 0x0a;
 export const CR = 0x0d;
 export const SPACE = 0x20;
 export const QUOTE = 0x22;
+export const HASH = 0x23;
+export const LESS_THAN = 0x3c;
 export const APOSTROPHE = 0x27;
 export const STAR = 0x2a;
 export const PLUS = 0x2b;
@@ -88,13 +90,18 @@ export const IS_WS = /* @__PURE__ */ flags([SPACE, TAB, LF, CR]);
 
 /** ECMAScript spacing outside JSON's four characters; keep it as content inside values.
  * https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-white-space
+ * Plus the invisible zero-width space and word joiner (U+200B, U+2060), which copied and generated
+ * text carries between tokens: kept, `{"a":<U+200B>2}` read the number as the string "<U+200B>2". Not the
+ * zero-width (non-)joiners U+200C and U+200D, which join letters and emoji inside words.
  */
 export const isExtraWhitespace = (c: number): boolean =>
   c === 0x0b ||
   c === 0x0c ||
   c === 0xa0 ||
   c === 0x1680 ||
-  (c >= 0x2000 && c <= 0x200a) ||
+  c === 0x180e ||
+  (c >= 0x2000 && c <= 0x200b) ||
+  c === 0x2060 ||
   c === 0x2028 ||
   c === 0x2029 ||
   c === 0x202f ||
@@ -172,52 +179,6 @@ export const ST_VALUE = 0;
 export const ST_KEY = 1;
 export const ST_COLON = 2;
 export const ST_AFTER = 3;
-
-/**
- * Bare words that are JavaScript values but not JSON ones, and what they mean when `allowJavaScript`
- * lets them through. `-Infinity` uses numeric boundaries: `[-Infinity 2]` keeps two numbers,
- * while a bare string may contain spaces. The scalar reader owns that distinction.
- */
-export const JS_LITERAL = /* @__PURE__ */ (() =>
-  // Inside a function: as a call argument, the `Number.POSITIVE_INFINITY` read counts as possible
-  // work to esbuild, which then keeps this module in bundles that never parse.
-  new Map<string, number | undefined>([
-    ["undefined", undefined],
-    ["NaN", Number.NaN],
-    ["Infinity", Number.POSITIVE_INFINITY],
-  ]))();
-
-/** Literal spellings the reader folds case for, so their prefixes are matched without case. */
-const FOLDED_LITERALS = ["true", "false", "null", "none", "nil"] as const;
-const CASED_LITERALS = ["undefined", "NaN", "Infinity", "-Infinity"] as const;
-
-/** An unfinished word may still become a literal, including one already spelled in full. */
-export const canBeLiteral = (word: string): boolean => {
-  // Only a word short enough to match a folded literal needs a case-converted copy.
-  let folded: string | undefined;
-  return (
-    FOLDED_LITERALS.some(
-      (literal) =>
-        word.length <= literal.length && literal.startsWith((folded ??= word.toLowerCase())),
-    ) || CASED_LITERALS.some((literal) => literal.startsWith(word))
-  );
-};
-
-/**
- * Whether a bare word is a proper prefix of a literal the reader would recognise: `tru`, `nul`,
- * `Infin`. At end of input such a word is a literal the source never finished, not prose, and
- * reading it as the string `"tru"` would invent a type the source did not write (HLD P1). A complete
- * literal is not a prefix of itself, and a word that is no literal's prefix stays an unquoted string.
- */
-export const isLiteralPrefix = (word: string): boolean => {
-  if (word === "") return false;
-  const folded = word.toLowerCase();
-  for (const literal of FOLDED_LITERALS)
-    if (literal.length > word.length && literal.startsWith(folded)) return true;
-  for (const literal of CASED_LITERALS)
-    if (literal.length > word.length && literal.startsWith(word)) return true;
-  return false;
-};
 
 /**
  * Whether this code unit belongs to a fenced block's info string (the ` ```json ` after the ticks).

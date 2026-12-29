@@ -51,7 +51,7 @@ async function findRelease(tag: string): Promise<Release | undefined> {
     const values: unknown = await checked(
       await github(`/releases?per_page=100&page=${page}`, { signal }),
     );
-    if (!Array.isArray(values)) throw new Error("GitHub release list is not an array.");
+    if (!Array.isArray(values)) throw new TypeError("GitHub release list is not an array.");
     const found: unknown = values.find(
       (entry: unknown) =>
         entry !== null &&

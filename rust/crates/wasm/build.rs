@@ -77,11 +77,11 @@ pub extern "C" fn pjr_stream_end(stream: u32, buffer: u32) -> u32 {
     u32::from(crate::stream_end(stream, buffer))
 }
 
-/// Replaces a buffer with the stream's current snapshot.
+/// Replaces an operation byte with a view or stopped recovery.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub extern "C" fn pjr_stream_snapshot(stream: u32, buffer: u32) -> u32 {
-    u32::from(crate::stream_snapshot(stream, buffer))
+pub extern "C" fn pjr_stream_read(stream: u32, buffer: u32) -> u32 {
+    u32::from(crate::stream_read(stream, buffer))
 }
 
 /// Replaces a buffer with the stream's current source account.

@@ -11,13 +11,14 @@ import {
   repairAsync,
   worker,
 } from "partial-json-repair/async";
-import type { AsyncExecution, AsyncOptions } from "partial-json-repair/async";
+import type { AzaJsonAsyncExecution, AzaJsonAsyncOptions } from "partial-json-repair/async";
 import type { AsyncWorkload } from "./async-cases";
+import { preparationRoute } from "./async-schedule";
 
 export type AsyncRoute = {
   readonly boundary: "javascript" | "planner" | "worker-message";
   // `undefined` is the omitted strategy: the automatic planner.
-  readonly execution: AsyncExecution;
+  readonly execution: AzaJsonAsyncExecution;
   readonly id: string;
   readonly implementation: "automatic" | "typescript";
   readonly placement: "automatic" | "cooperative" | "host-worker";
@@ -31,11 +32,11 @@ export type AsyncRoute = {
 
 const run = async (
   workload: AsyncWorkload,
-  execution: AsyncExecution,
+  execution: AzaJsonAsyncExecution,
   signal?: AbortSignal,
   afterDelivery?: () => void,
 ): Promise<unknown> => {
-  const options: AsyncOptions = {
+  const options: AzaJsonAsyncOptions = {
     ...workload.options,
     execution,
     ...(signal === undefined ? {} : { signal }),
@@ -90,32 +91,48 @@ const route = (definition: RouteDefinition): AsyncRoute => ({
     run(workload, definition.execution, signal, afterDelivery),
 });
 
-const routes = definitions.map((definition) => route(definition));
-export const asyncRoutes: readonly AsyncRoute[] = routes;
+export const asyncRoutes: readonly AsyncRoute[] = definitions.map((definition) =>
+  route(definition),
+);
+
+// Group by workload so observers can share a single source expectation.
+// The launcher supplies only names and never needs to construct the input.
+export function asyncSchedule<T>(workloads: readonly T[], selected = asyncRoutes) {
+  return workloads.map((workload) => ({ workload, routes: selected }));
+}
+
+export function asyncCells(workloads: readonly string[], selected = asyncRoutes) {
+  return asyncSchedule(workloads, selected).flatMap(({ workload, routes: calls }) =>
+    calls.map(({ id }) => ({ workload, route: id })),
+  );
+}
 
 // Opt in explicitly: ordinary matrices must not pay for an experimental preparation control.
-if (typeof process !== "undefined" && process.argv?.includes("cooperative-worker-preparation")) {
+export function withWorkerPreparation(): readonly AsyncRoute[] {
   let prepared = false;
-  routes.push({
-    boundary: "javascript",
-    execution: cooperative,
-    id: "cooperative-worker-preparation",
-    implementation: "typescript",
-    placement: "cooperative",
-    run: async (workload, signal, _afterDelivery, afterRecovery) => {
-      if (prepared) return run(workload, cooperative, signal);
-      prepared = true;
-      // Await both to include the startup tail in host-gap observation; completion time is an
-      // upper bound for an implementation that can deliver recovery before preparation finishes.
-      const [startup, outcome] = await Promise.all([
-        parseAsync("null", { execution: worker, ...(signal === undefined ? {} : { signal }) }),
-        run(workload, cooperative, signal).then((value) => {
-          // Observe usable recovery separately without abandoning startup or hiding its tail.
-          afterRecovery?.();
-          return value;
-        }),
-      ]);
-      return startup.ok ? outcome : startup;
+  return [
+    ...asyncRoutes,
+    {
+      boundary: "javascript",
+      execution: cooperative,
+      id: preparationRoute,
+      implementation: "typescript",
+      placement: "cooperative",
+      run: async (workload, signal, _afterDelivery, afterRecovery) => {
+        if (prepared) return run(workload, cooperative, signal);
+        prepared = true;
+        // Await both to include the startup tail in host-gap observation; completion time is an
+        // upper bound for an implementation that can deliver recovery before preparation finishes.
+        const [startup, outcome] = await Promise.all([
+          parseAsync("null", { execution: worker, ...(signal === undefined ? {} : { signal }) }),
+          run(workload, cooperative, signal).then((value) => {
+            // Observe usable recovery separately without abandoning startup or hiding its tail.
+            afterRecovery?.();
+            return value;
+          }),
+        ]);
+        return startup.ok ? outcome : startup;
+      },
     },
-  });
+  ];
 }

@@ -10,8 +10,8 @@ import { decodedFragments } from "../src/index";
  * Runtime behavior needs separate execution. These cases constrain requested reports, locations
  * and outcome narrowing.
  */
-import type { StreamParser, Match, SelectFeature } from "../src/index";
-import type { AbortedFailure, SchedulingFailure } from "../src/async";
+import type { AzaJsonStreamParser, AzaJsonMatch, AzaJsonSelectFeature } from "../src/index";
+import type { AzaJsonAbortedFailure, AzaJsonSchedulingFailure } from "../src/async";
 import {
   auto,
   initAsyncParser,
@@ -29,6 +29,7 @@ import {
   repair,
   tryParsers,
   diagnostics,
+  STREAMING_PREVIEW,
   locations,
   select,
 } from "../src/index";
@@ -36,14 +37,27 @@ import {
   findJsonSpan as configuredFindJsonSpan,
   parseMany as configuredParseMany,
 } from "../src/index";
-import { ownedView, sharedView } from "../src/index";
+import {
+  ownedView,
+  sharedView,
+  liveView,
+  LIVE_PREVIEW,
+  encodeUpdates,
+  decodeUpdates,
+  normalize,
+  json,
+} from "../src/index";
 
 declare const text: string;
 declare const dynamic: boolean;
 
 // Different option keys in each union member still change the runtime result shape.
 declare const unionOptions:
-  | { select: SelectFeature<false>; diagnostics: typeof diagnostics; locations: typeof locations }
+  | {
+      select: AzaJsonSelectFeature<false>;
+      diagnostics: typeof diagnostics;
+      locations: typeof locations;
+    }
   | { maxDepth: number };
 const unionRepaired = repair(text, unionOptions);
 const unionOverride = repair(text, initParser(unionOptions), { maxScalar: 10 });
@@ -51,7 +65,7 @@ for (const outcome of [unionRepaired, unionOverride]) {
   void outcome.diagnostics?.repairs;
   if (outcome.ok) {
     void outcome.span?.start;
-    const possible: string | readonly Match<string>[] = outcome.value;
+    const possible: string | readonly AzaJsonMatch<string>[] = outcome.value;
     void possible;
   }
 }
@@ -77,7 +91,7 @@ declare const unionControls: { summary: true } | { view: typeof ownedView };
 void parseStream([text], unionStream).snapshot?.();
 void createStreamParser(initParser(), unionControls).snapshot?.();
 void parseStream([text], initParser(), unionControls).snapshot?.();
-declare const unionMetrics: { select: SelectFeature<false> } | { maxDepth: number };
+declare const unionMetrics: { select: AzaJsonSelectFeature<false> } | { maxDepth: number };
 void createMetrics(unionMetrics);
 void createStreamParser(createMetrics(), unionControls).snapshot?.();
 void parseStream([text], createMetrics(), unionControls).snapshot?.();
@@ -240,12 +254,12 @@ void (async () => {
   // @ts-expect-error -- `diagnostics` is absent from the type without the feature.
   void bare.diagnostics;
   if (!bare.ok && bare.failure.kind === "aborted") {
-    const stopped: AbortedFailure = bare.failure;
+    const stopped: AzaJsonAbortedFailure = bare.failure;
     void stopped.recovered;
     void bare.failure.cleanupFailure;
   }
   if (!bare.ok && bare.failure.kind === "scheduling-failed") {
-    const stopped: SchedulingFailure = bare.failure;
+    const stopped: AzaJsonSchedulingFailure = bare.failure;
     void stopped.cause;
     void stopped.recovered;
     void bare.failure.cleanupFailure;
@@ -253,7 +267,7 @@ void (async () => {
   // A stopped stream exposes the same useful recovery as a stopped whole-input call.
   for await (const item of parseStream([text])) {
     if (!item.ok && item.failure.kind === "aborted") {
-      const recovered: AbortedFailure["recovered"] = item.failure.recovered;
+      const recovered: AzaJsonAbortedFailure["recovered"] = item.failure.recovered;
       void recovered;
       void item.failure.cleanupFailure;
     }
@@ -290,7 +304,7 @@ void built.ok;
 // @ts-expect-error -- nor for a parser.
 void initParser().ok;
 {
-  const sp: StreamParser = built;
+  const sp: AzaJsonStreamParser = built;
   for (const item of sp.feed(text)) if (!("kind" in item) && item.ok) void item.value;
   // Without `summary: true` no item is a summary, so `ok` needs no guard.
   for (const item of built.feed(text)) void item.ok;
@@ -300,12 +314,44 @@ void initParser().ok;
 
 // A view is declared when the stream is built, and only then is there a `snapshot` to call.
 const viewed = createStreamParser({ view: sharedView });
+// Live reads cannot be confused with stable snapshots, including through reusable configuration.
+for (const live of [
+  createStreamParser({ view: liveView }),
+  createStreamParser(createMetrics(), LIVE_PREVIEW),
+  createStreamParser(initParser(), LIVE_PREVIEW),
+]) {
+  const kind: "live" = live.current().kind;
+  void kind;
+  // @ts-expect-error -- a changing live value does not promise snapshot stability.
+  void live.snapshot;
+}
+// @ts-expect-error -- stable snapshots have no changing live reading.
+void viewed.current;
+void parseStream([text], LIVE_PREVIEW).current();
+for (const item of createStreamParser(LIVE_PREVIEW).feed(text)) {
+  if ("kind" in item) {
+    const kind: "live" = item.kind;
+    void kind;
+  } else void item.ok;
+}
 {
   const seen = viewed.snapshot();
   if (seen.ok) {
     // `cut` exists exactly when `complete` is false, so narrowing on `complete` reaches it.
     if (seen.value?.complete === false) void seen.value.cut.path;
   } else void seen.failure.recovered;
+}
+
+const previewed = createStreamParser({ preview: STREAMING_PREVIEW.preview });
+void previewed.snapshot();
+for (const item of previewed.feed(text)) {
+  if ("kind" in item) {
+    const preview: "preview" = item.kind;
+    void preview;
+    if (item.outcome.ok) void item.outcome.complete;
+    // @ts-expect-error -- a revisable preview is not a completed root outcome.
+    void item.ok;
+  } else void item.ok;
 }
 
 // With `summary: true` an item may be the summary, so `ok` must wait for the `kind` check.
@@ -382,3 +428,73 @@ async function laterValueFlag(input: string): Promise<(true | undefined)[]> {
   return flags;
 }
 void laterValueFlag;
+
+// Only repaired values cross transfer; callers cannot request metadata or assert an unchecked shape.
+async function transferValues(): Promise<void> {
+  const encoded = encodeUpdates(parseStream([]), { signal: null });
+  const received = decodeUpdates([], null);
+  const wrong = { metadata: true };
+  // @ts-expect-error -- metadata transfer is not a supported capability.
+  encodeUpdates([], wrong);
+  // @ts-expect-error -- receipt cannot enable backend metadata transfer.
+  decodeUpdates([], wrong);
+  const item = await received.next();
+  if (item.done !== true && item.value.ok) {
+    // @ts-expect-error -- wire input supplies no checked application result type.
+    const shape: { text: string } = item.value.value;
+    void shape;
+  }
+  await encoded.close(null);
+  await received.close({ signal: null });
+}
+void transferValues;
+
+// Rules describe transformations, never an unchecked assertion about the recovered application's type.
+function normalizedTypes(): void {
+  normalize({ convert: json }, { value: '{"count":1}' });
+  // @ts-expect-error -- decoding requires the separately imported implementation.
+  normalize({ convert: { kind: "json" } }, { value: '{"count":1}' });
+  normalize(
+    { fields: { title: { from: ["title", "heading"] }, score: { convert: "number" }, kept: {} } },
+    { value: {} },
+  );
+  normalize({ from: "heading" }, { value: {} });
+  normalize({ from: { root: "locale" } }, { value: {} });
+  normalize({ from: ["locale", { root: ["metadata", "locale"] }] }, { value: {} });
+  // @ts-expect-error -- root paths contain keys or indexes, never booleans.
+  normalize({ from: { root: [false] } }, { value: {} });
+  normalize({ convert: ["trim", "lowercase"] }, { value: " label " });
+  normalize({ convert: { kind: "trim" } }, { value: " label " });
+  normalize({ convert: "entries" }, { value: { count: 0 } });
+  normalize({ convert: "string" }, { value: 0 });
+  normalize({ convert: { kind: "within", min: 0, max: 1 } }, { value: 0.5 });
+  normalize({ convert: { kind: "split", separator: [",", ";"] } }, { value: "one,two;three" });
+  normalize({ first: [{ from: "points", convert: "number" }] }, { value: {} });
+  normalize({ collect: [{ from: "points" }], convert: "mean" }, { value: {} });
+  normalize({}, { value: null, open: null, sourceCut: null, present: null });
+  const mixedAlternatives = { first: [], fields: {} };
+  // @ts-expect-error -- an alternative selector cannot also be an object projection.
+  normalize(mixedAlternatives, { value: {} });
+  const mixedShapes = { fields: {}, items: {} };
+  // @ts-expect-error -- a rule cannot be both an object and an array.
+  normalize(mixedShapes, { value: {} });
+  normalize(
+    { kind: "object", fields: { score: { kind: "value", convert: [{ kind: "number" }] } } },
+    { value: {} },
+  );
+  normalize({ kind: "value", from: null, convert: null }, { value: null, cut: null });
+  const missingFields = { kind: "object" as const, items: { kind: "value" as const } };
+  // @ts-expect-error -- object rules require a canonical field map, not an array item rule.
+  normalize(missingFields, { value: {} });
+  const wrongRounding = {
+    kind: "value" as const,
+    convert: [{ kind: "round" as const, mode: "bankers" as const }],
+  };
+  // @ts-expect-error -- rounding modes are explicit, not arbitrary names.
+  normalize(wrongRounding, { value: 1 });
+  // @ts-expect-error -- normalization does not assert a checked application type.
+  const asserted: { score: number } = normalize({ kind: "value" }, { value: {} }).value;
+  void asserted;
+  encodeUpdates([{ ok: true, value: normalize({ kind: "value" }, { value: 1 }).value }]);
+}
+void normalizedTypes;

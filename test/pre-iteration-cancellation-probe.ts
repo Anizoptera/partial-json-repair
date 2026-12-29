@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { AsyncExecution, initAsyncParser, parseManyAsync } from "../src/async";
+import type { AzaJsonAsyncExecution, initAsyncParser, parseManyAsync } from "../src/async";
 
 export const preIterationStops = ["task", "call", "both"] as const;
 
@@ -11,7 +11,7 @@ export async function verifyPreIterationCancellation(
   createParser: typeof initAsyncParser,
   iterate: typeof parseManyAsync,
   first: (typeof preIterationStops)[number],
-  execution: AsyncExecution,
+  execution: AzaJsonAsyncExecution,
 ): Promise<void> {
   const task = new AbortController();
   const call = new AbortController();

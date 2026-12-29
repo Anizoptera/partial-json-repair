@@ -25,7 +25,7 @@ export function npmReleaseSurface(manifest: Record<string, unknown>): NpmRelease
 
 function floor(value: unknown, field: string, prefix = ""): readonly bigint[] | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string") throw new Error(`${field} must be a minimum version string.`);
+  if (typeof value !== "string") throw new TypeError(`${field} must be a minimum version string.`);
   const match = new RegExp(`^${prefix}(\\d+)(?:\\.(\\d+))?(?:\\.(\\d+))?$`, "u").exec(value);
   if (!match) throw new Error(`${field} uses an unsupported version range: ${value}`);
   return match.slice(1).map((part) => BigInt(part ?? 0));

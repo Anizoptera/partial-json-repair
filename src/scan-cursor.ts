@@ -89,6 +89,11 @@ export class ScanCursor {
    * The window has been read: answers where its malformed character sat, if it held one. The caller
    * reports it before `advance` brings in the next piece, which is the point of pieces.
    */
+  /** Whether the window ends on a malformed character not yet reported (see `takeMalformed`). */
+  get malformedPending(): boolean {
+    return this.windowMalformedAt !== undefined;
+  }
+
   takeMalformed(): number | undefined {
     const at = this.windowMalformedAt;
     this.windowMalformedAt = undefined;
@@ -125,6 +130,13 @@ export class ScanCursor {
   drop(pins?: readonly (number | undefined)[]): void {
     this.window.drop(this.pos, pins);
     this.pos = 0;
+  }
+
+  /** Forgets input not yet in the window: after a budget stop it is never read. */
+  dropQueued(): void {
+    this.chunks.length = 0;
+    this.chunksHead = 0;
+    this.windowMalformedAt = undefined;
   }
 
   clear(): void {

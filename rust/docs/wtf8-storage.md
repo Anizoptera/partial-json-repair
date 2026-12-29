@@ -1,0 +1,8 @@
+# Storage bytes are WTF-8, not UTF-8
+
+**Reading raw stream storage (`Units::Wtf8`, `bytes_from`, `byte`, `get`, a tail or length test)? Its alphabet is WTF-8, and it may not hold all received input.** Converted UTF-16, byte-order-mark streams and mixed streams all store WTF-8 behind a `Transcoder`. Two assumptions break there and compile cleanly:
+
+- **Strict UTF-8 tests misread WTF-8.** A lone surrogate is `ED A0..BF xx`; `str::from_utf8`, `utf8_chunks` and `decode_utf8` call it three malformed bytes. Decode through `Units::decode` (it asks the transcoder which runs are raw), and judge a sequence's width by its lead byte. `str::from_utf8` is right only as a fast path whose failure falls back to `Units::decode`, never as the verdict.
+- **An empty buffer is not "nothing received".** The transcoder holds a chunk's trailing high surrogate or half unit until the next chunk completes it (`Transcoder::holding`). Code that releases chunk boundaries, sets a context floor or decides "retained" must count held input as present.
+
+Why this needs a rule: changing which inputs reach WTF-8 storage makes the compiler list only the match arms it cannot type-check. Sites that already accept `Units::Wtf8` with a UTF-8 assumption compile fine and fail only at a split or on a lone surrogate. Before changing what reaches this storage, `rg -n 'Units::Wtf8|from_utf8|utf8_chunks|decode_utf8|\.len\(\) == 0' src` and judge every hit against both points above. Prove the change with an every-split test that puts a surrogate pair and a lone surrogate at each chunk edge, on both the native UTF-16 and the byte-order-mark route.

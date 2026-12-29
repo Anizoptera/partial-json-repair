@@ -10,10 +10,10 @@
  * recovery preset must not silently change transport, snapshot ownership or result validation.
  */
 
-import type { ParserOptions } from "./options";
+import type { AzaJsonParserOptions } from "./options";
 
 /*
- * Each preset is `as const` and `satisfies ParserOptions` rather than annotated `: ParserOptions`.
+ * Each preset is `as const` and `satisfies AzaJsonParserOptions` rather than annotated `: AzaJsonParserOptions`.
  * The annotation would put every optional key into the constant's TYPE, and the result types read
  * the options they were given: an annotated preset carries a `select` of unknown presence, so
  * `parse(text, STRICT)` would hand back "value or matches" and make every caller narrow a union
@@ -36,7 +36,8 @@ export const STRICT = /* @__PURE__ */ Object.freeze({
   allowJavaScript: false,
   repairBroken: false,
   maxErrors: 1,
-} as const) satisfies ParserOptions;
+  failFast: true,
+} as const) satisfies AzaJsonParserOptions;
 
 /**
  * The preset matching the private package's default parsing leniency: native first, fuzzy on
@@ -66,7 +67,7 @@ const COMPAT_RECOVER = /* @__PURE__ */ Object.freeze({
 export const COMPAT = /* @__PURE__ */ Object.freeze({
   allowJavaScript: true,
   recover: COMPAT_RECOVER,
-} as const) satisfies ParserOptions;
+} as const) satisfies AzaJsonParserOptions;
 
 /**
  * The default, and what `initParser()` with no arguments gives you. Everything a model reliably gets
@@ -78,9 +79,11 @@ export const COMPAT = /* @__PURE__ */ Object.freeze({
  * holding them fail outright, and BOTH verbs refuse them: `parse` returns a failure whose data the
  * caller must dig out of `recovered`, and `repair` returns `policy-refused`, which names the flag
  * rather than the obstacle. With them recognised, `parse` returns the real values and `repair`
- * writes each as `null`, keeping its key or array position and reporting it as `js-literal`.
+ * writes each as `null`, keeping its key or array position and reporting it as `non-json-literal`.
  */
-export const LLM_BALANCED = /* @__PURE__ */ Object.freeze({} as const) satisfies ParserOptions;
+export const LLM_BALANCED = /* @__PURE__ */ Object.freeze(
+  {} as const,
+) satisfies AzaJsonParserOptions;
 
 /**
  * Maximum recovery, for "parse whatever the model emitted". Dangerous keys are dropped rather than
@@ -91,4 +94,4 @@ export const LLM_BALANCED = /* @__PURE__ */ Object.freeze({} as const) satisfies
 export const LLM_FULL = /* @__PURE__ */ Object.freeze({
   allowJavaScript: true,
   onDangerousKey: "drop",
-} as const) satisfies ParserOptions;
+} as const) satisfies AzaJsonParserOptions;

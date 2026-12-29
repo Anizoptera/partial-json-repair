@@ -1,0 +1,131 @@
+<script>
+  // The selected reader and every reader on its input. Filtering uses the page's one selection
+  // passed by the table, so this list and the table never disagree; only the
+  // input axis is fixed here, to the selected row's input.
+  function inspectSpeed(box, r) {
+    const { row } = r;
+    const reader = row.reader;
+    // Only rated rows can be selected. Missing observations have their own list.
+    const headline = el("div", null, "headline");
+    headline.append(
+      el("strong", fmt(throughput.roundRate(row.rate)) + " MB/s", "figure"),
+      chip("runtime", row.axes.runtime),
+      chip("input", row.axes.input),
+      el("small", fmt(d.local.bytes[row.job]) + " bytes"),
+    );
+    box.append(headline);
+    box.append(
+      el(
+        "p",
+        reader?.about ??
+          "Unregistered reader: add its record to READERS in bench/prior-art/inspection-scope.ts.",
+      ),
+      // Every field as a filter button; the record below keeps only what no field already shows.
+      fieldsOf(tabs.Throughput, r),
+    );
+    if (reader) {
+      const shown = new Set(["Library", "Engine", "Language", "Input type"]);
+      const record = el("dl", null, "record");
+      for (const [key, value] of throughput.detailsOf(reader, row.axes.call, row.version))
+        if (!shown.has(key))
+          record.append(el("dt", key), el("dd", value, key === "Call" ? "code" : undefined));
+      box.append(record);
+    }
+
+    // The selected reader varied along one axis at a time. A click moves the selection there and
+    // widens only the filters that would hide it (`selectRow`). Rates across inputs or runtimes
+    // compare the same reader, not readers: each input has its own size and grammar.
+    const all = tabs.Throughput.rows;
+    const mb = (v) => fmt(throughput.roundRate(v));
+    box.append(
+      across(
+        "Same reader · every input",
+        all.filter((p) => p.row.host === row.host && p.row.id === row.id),
+        r,
+        (p) => p.row.rate,
+        (p) => p.row.axes.input,
+        mb,
+      ),
+      across(
+        "Same reader and input · every runtime",
+        all.filter((p) => p.row.id === row.id && p.row.job === row.job),
+        r,
+        (p) => p.row.rate,
+        (p) => p.row.axes.runtime,
+        mb,
+      ),
+    );
+
+    const count = el("small");
+    const differs = el("p", null, "warn");
+    const peers = tabs.Throughput.rows.filter((p) => p.row.job === row.job);
+    const nodes = [];
+    // The page's columns without Input, which this list fixes to the selected row's input.
+    const keep = throughput.COLUMNS.map((_, i) => i).filter(
+      (i) => i !== throughput.columnOf("Input"),
+    );
+    const labels = keep.map((i) => throughput.COLUMNS[i][0]);
+    const rateAt = labels.indexOf("MB/s");
+    const table = grid(
+      labels,
+      peers.map(({ cells }) => keep.map((i) => cells[i])),
+      (tr, i) => {
+        const peer = peers[i];
+        markRow(tr, peer.side);
+        markName(tr.cells[0], peer.side);
+        if (peer === r) tr.setAttribute("aria-selected", "true");
+        tr.cells[0].title = (peer.row.reader?.about ?? "") + "\nClick to select this reader";
+        // The same colour as the row has in the main table, and the same click: select it.
+        const tint = active.colour && peer.axes[active.colour];
+        if (tint != null)
+          tr.style.setProperty("--c", colourOf(tabs.Throughput, active.colour, [].concat(tint)[0]));
+        tr.onclick = () => selectRow(peer);
+        const rateCell = tr.cells[rateAt];
+        rateCell.classList.add("rate");
+        rateCell.style.setProperty("--speed", peer.row.rate);
+        nodes.push(tr);
+      },
+      -(rateAt + 1),
+    );
+    table.className = "rates";
+    box.append(el("h3", "Every reader on " + row.axes.input), count, differs, table);
+    // Keep the grid mounted so a filter change preserves its sort and focus.
+    return (selection) => {
+      let peak = 0;
+      // The rated rows shown: a rate compares only within one value of each `measure.within` field.
+      const rated = [];
+      peers.forEach((peer, i) => {
+        const hidden = !throughput.matches(peer.row, selection, "input");
+        nodes[i].hidden = hidden;
+        if (hidden) return;
+        peak = Math.max(peak, peer.row.rate);
+        rated.push(peer);
+      });
+      // The detail table can contain several runtimes and input types.
+      // Scale only where the main table could rank the same selection.
+      const mixed = facets.comparison(rated, withinKeys(tabs.Throughput));
+      table.classList.toggle("no-bars", rated.length < 2 || mixed.length > 0);
+      table.style.setProperty("--peak", peak || 1);
+      // A count says something only when filters hide part of the input's readers.
+      const shownCount = rated.length;
+      count.textContent = !shownCount
+        ? "No reader on this input passes the filters. Clear one in the menus above."
+        : shownCount < peers.length
+          ? shownCount +
+            " of " +
+            peers.length +
+            " readers on " +
+            row.axes.input +
+            (nodes[peers.indexOf(r)]?.hidden ? " · the selected reader is filtered out" : "")
+          : "";
+      // Name only the fields that differ, so the warning never blames one that is constant here.
+      const vary = mixed.map((key) => tabs.Throughput.axes.find(([k]) => k === key)?.[1] ?? key);
+      differs.textContent = vary.length
+        ? vary.join(" and ") +
+          (vary.length > 1 ? " differ" : " differs") +
+          " below: compare rates only within one value of " +
+          (vary.length > 1 ? "each." : "it.")
+        : "";
+    };
+  }
+</script>

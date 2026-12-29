@@ -1,81 +1,119 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/**
- * Holds the two properties that decide whether an `AGENTS.md` REACHES the agent it was written for.
- *
- * Steering is the one artefact here with no reader that can complain. Code that fails to load
- * throws; a document that fails to load leaves an agent behaving exactly like one that read it and
- * disagreed. Both failures below are silent, permanent, and invisible in a diff — the same reason
- * `check-wiring.ts` exists for a hook Git never calls.
- *
- * 1. A `CLAUDE.md` symlink beside every `AGENTS.md`. Maintainer's ruling; the mechanism is that
- *    Claude Code reads only `CLAUDE.md` while the other agents read `AGENTS.md`, so a missing link
- *    drops that directory's whole steering for one vendor with nothing to report it. A symlink and
- *    not a copy, because two files diverge and then two agents follow different rules.
- *
- * 2. A byte ceiling, 32 KiB — the smallest context-file cap the maintainer named across the agents
- *    in use. What a given harness does past its own cap (refuse, truncate, drop) is NOT something
- *    this repository can observe, and that is the argument for staying under the number rather than
- *    for discovering the answer. The limit lives here and in no document: a number written into
- *    prose rots at the first edit, and two documents disagreeing about it is worse than neither
- *    stating it. The working target is far lower and stays prose — a target that fires is a nag.
- *
- * `git ls-files` rather than a directory walk: it enumerates exactly the files that can enter
- * history, so there is no skip list to rot as build and tool directories come and go, and no way to
- * wander into a dependency's own steering. `--others --exclude-standard` includes a file not yet
- * staged, so a new one is caught on the first `bun run check` instead of at the commit.
- */
-
+// Check what readers can load. A missing link, truncated guide or unreadable queue
+// silently hides work. Searching source and prose for keywords cannot detect these.
 import { execFileSync } from "node:child_process";
 import { lstatSync, readlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { queueItems, stagedQueue } from "./queue";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const MAX_BYTES = 32 * 1024;
 
 const problems: string[] = [];
-const steering = execFileSync(
-  "git",
-  ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-  { cwd: ROOT, encoding: "utf8" },
-)
-  .split("\0")
-  .filter((p) => p === "AGENTS.md" || p.endsWith("/AGENTS.md"));
+const staged = process.argv.includes("--index");
+const sizes = new Map<string, number>();
+const links = new Set<string>();
+const paths = ["AGENTS.md", "CLAUDE.md", "*/AGENTS.md", "*/CLAUDE.md"];
 
-for (const path of steering) {
-  const { size } = lstatSync(join(ROOT, path));
-  if (size > MAX_BYTES) {
-    problems.push(
-      `${path}: ${size} bytes, over the ${MAX_BYTES} ceiling an agent may not read whole. Move a section into a document beside it and point at it from here.`,
-    );
-  }
-
-  // `lstat`, never `stat`: through `stat` a copy and a symlink are indistinguishable, and a copy is
-  // exactly what this rejects.
-  const link = join(dirname(path), "CLAUDE.md");
-  let target: string | undefined;
-  try {
-    target = lstatSync(join(ROOT, link)).isSymbolicLink()
-      ? readlinkSync(join(ROOT, link))
-      : undefined;
-  } catch {
-    target = undefined;
-  }
-  if (target !== "AGENTS.md") {
-    problems.push(
-      `${link}: must be a symlink to AGENTS.md (\`ln -s AGENTS.md ${link}\`) — Claude Code reads only that name, so without it every rule in ${path} is invisible to it.`,
-    );
+// Both names must exist together. A copy can drift, and a symlinked guide can
+// redirect readers outside the directory or hide the bytes they actually load.
+function record(path: string, size: number, correctLink: boolean): void {
+  if (posix.basename(path) === "AGENTS.md") {
+    if (size <= 0) problems.push(`${path}: store the guide in a nonempty regular file here.`);
+    sizes.set(path, size);
+  } else {
+    if (!correctLink)
+      problems.push(
+        `${path}: link directly to the sibling AGENTS.md so both readers load the same rules.`,
+      );
+    links.add(path);
   }
 }
 
-// Same guard, same reason as `check-invariants.ts`: every assertion above is satisfied by a run that
-// found nothing, so a broken enumeration prints a pass over files nobody looked at. The root file
-// alone means the listing failed, not that the repository has one.
-if (steering.length < 2) {
+function list(...args: string[]): string[] {
+  return execFileSync("git", ["ls-files", "-z", ...args, "--", ...paths], {
+    cwd: ROOT,
+    encoding: "utf8",
+  })
+    .split("\0")
+    .filter(Boolean);
+}
+
+if (staged) {
+  // Compare Git identities so no checkout, per-file subprocess or assumed hash format is needed.
+  const link = execFileSync("git", ["hash-object", "--stdin"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    input: "AGENTS.md",
+  }).trim();
+  const fields = list("--format=%(objectmode)%x00%(objectsize)%x00%(objectname)%x00%(path)");
+  for (let i = 0; i < fields.length; i += 4) {
+    const [mode, size, hash, path] = fields.slice(i, i + 4);
+    if (path === undefined || mode === undefined || !Number.isFinite(Number(size)))
+      throw new Error("Cannot read staged guide metadata from git ls-files");
+    record(path, mode.startsWith("100") ? Number(size) : 0, mode === "120000" && hash === link);
+  }
+} else {
+  // A new local guide counts immediately. A tracked file deleted on disk no longer loads.
+  for (const path of list("--cached", "--others", "--exclude-standard")) {
+    const file = join(ROOT, path);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (stat)
+      record(
+        path,
+        stat.isFile() ? stat.size : 0,
+        stat.isSymbolicLink() && readlinkSync(file) === "AGENTS.md",
+      );
+  }
+}
+
+if (!sizes.has("AGENTS.md")) problems.push("Restore the repository root AGENTS.md.");
+// The largest chain is printed with its guide: the byte count alone sends a reader shrinking the
+// guide they happen to be editing, which may not be on that chain at all.
+let largest = 0;
+let largestGuide = "AGENTS.md";
+for (const path of sizes.keys()) {
+  // Include ancestors even across directories with no guide. Siblings never load together.
+  let size = 0;
+  for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
+    size += sizes.get(posix.join(dir, "AGENTS.md")) ?? 0;
+    if (dir === ".") break;
+  }
+  if (size > largest) {
+    largest = size;
+    largestGuide = path;
+  }
+  if (size > MAX_BYTES) {
+    problems.push(
+      `${path}: the guide chain uses ${size} bytes, above ${MAX_BYTES}. Move details from this guide or its parents into docs and keep a read trigger at the decision. An oversized parent can hide this guide.`,
+    );
+  }
+
+  const link = posix.join(posix.dirname(path), "CLAUDE.md");
+  if (!links.has(link))
+    problems.push(`${link}: create the missing link with \`ln -s AGENTS.md "${link}"\`.`);
+}
+
+for (const link of links) {
+  const guide = posix.join(posix.dirname(link), "AGENTS.md");
+  if (!sizes.has(guide)) problems.push(`${link}: restore ${guide} or remove both files together.`);
+}
+
+// Read through the actual session and commit reader. A visible heading alone can hide an empty list.
+const queue = staged ? stagedQueue() : queueItems();
+if (queue.length === 0)
   problems.push(
-    `git ls-files under ${ROOT} yielded ${steering.length} AGENTS.md — this check read nothing, so it proves nothing`,
+    "rust/ROADMAP.md: put numbered jobs directly under **THE QUEUE. Run bun scripts/queue.ts --session to check which jobs agents see.",
   );
+const labels = new Set<string>();
+for (const { label } of queue) {
+  if (labels.has(label))
+    problems.push(
+      `rust/ROADMAP.md: duplicate queue label ${label}. Give each job its own label so Queue-Item identifies one job.`,
+    );
+  labels.add(label);
 }
 
 if (problems.length > 0) {
@@ -83,5 +121,5 @@ if (problems.length > 0) {
   process.exit(1);
 }
 console.log(
-  `steering: ${steering.length} AGENTS.md, each linked as CLAUDE.md, each under ${MAX_BYTES} bytes`,
+  `steering: ${sizes.size} linked guides, largest chain ${largest}/${MAX_BYTES} bytes (${largestGuide}), ${labels.size} distinct queue labels`,
 );

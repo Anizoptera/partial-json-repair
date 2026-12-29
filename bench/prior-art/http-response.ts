@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { parseStream, select } from "../../dist/index";
-import type { SelectFeature } from "../../dist/index";
+import type { AzaJsonSelectFeature } from "../../dist/index";
 
 // The fields are fixed; reuse their immutable selection across concurrent responses.
-let fields: SelectFeature<false> | undefined;
+let fields: AzaJsonSelectFeature<false> | undefined;
 
 export async function readModelArguments(response: Response, signal: AbortSignal): Promise<string> {
   // SDK body decoding is synchronous before arguments reach the parser; consume that envelope here.
@@ -24,7 +24,8 @@ export async function readModelArguments(response: Response, signal: AbortSignal
       if (!outcome.ok) throw new Error("Model response JSON failed", { cause: outcome.failure });
       if (!outcome.complete) throw new Error("Model reply ended inside a function field");
       const match = outcome.value;
-      if (typeof match.value !== "string") throw new Error("Model function fields must be text");
+      if (typeof match.value !== "string")
+        throw new TypeError("Model function fields must be text");
       if (match.path[match.path.length - 1] === "type") callType = match.value;
       else args = match.value;
     }

@@ -1,87 +1,68 @@
-//! What a caller sets, and what everything internal reads. One type, not two.
-//!
-//! The module is `options` and the type is [`Parser`], because the settings ARE the parser: it holds
-//! nothing else, and the verbs read it. `parser.rs` beside `parse.rs` would be one letter apart on
-//! the two halves of the same word, so the module keeps the name of what it defines.
-//!
-//! `src/options.ts` has a caller shape, a resolved shape and a typed configuration failure because a
-//! JavaScript caller — or a value read from a config file — can supply `maxDepth: -1`, and that has
-//! to be caught and named at run time. None of those three survives the port, and the reason is a
-//! property of the language rather than a shortcut: `..Default::default()` already means "everything
-//! I did not write", and [`NonZeroUsize`] already means "at least one", so the resolution step has
-//! nothing to compute and the failure has nothing to report. What TypeScript detects, Rust refuses
-//! to spell.
-//!
-//! **Only options that are WIRED live here.** The package this was extracted from advertised
-//! `customDangerousKeys` and connected it to nothing — the validator that consumed it was dead code
-//! whose only occurrence in the whole package was its own definition. An option a caller can set and
-//! the parser never reads is worse than a missing feature: it reads as a security control being
-//! configured. So this file grows only when the code that acts on a field does.
-//!
-//! # Fields absent, and what each waits for
-//!
-//! - `engine` — a JavaScript-side route choice between `JSON.parse` and the scanner. This crate has
-//!   one reader, and `HLD.md` P3 rules every route gives the same answer, so both of its values name
-//!   the same behaviour here.
+//! The parser holds the settings its readers consume. Rust defaults and nonzero bounds let
+//! callers supply just the settings they need without a second resolved configuration.
+//! Expose a setting only when the affected public calls honor it. A switch that does nothing
+//! can look like an active safety control.
 
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
-use crate::report::SwitchableRepair;
+use crate::report::AzaJsonSwitchableRepair;
 use crate::selector::{
-    Compiled, Selection, SelectorFailure, SelectorField, SelectorPath, SelectorReason,
+    AzaJsonSelectorFailure, AzaJsonSelectorField, AzaJsonSelectorReason, Selection,
 };
-use crate::value::JsonString;
+#[cfg(feature = "select")]
+use crate::selector::{AzaJsonSelectorPath, Compiled};
+use crate::value::AzaJsonString;
 
-/// Which recognised repairs the caller accepts, one bit per [`SwitchableRepair`].
+/// Enables individual repairs and optional readings. Start with [`Self::DEFAULT`] and change
+/// only the kinds you need. Starting with [`Self::ALL`] also enables guesses.
 ///
-/// **A bit being off does NOT mean the construct goes unrecognised.** The scan still consumes it and
-/// still builds the same value; only the bookkeeping changes, from a repair into an `unparsable-span`
-/// error that names the refused kind, and the outcome then fails because a policy error exists at
-/// all. Recognising conditionally would build a DIFFERENT tree per configuration from the same
-/// bytes, so tightening a switch would silently change values rather than only reports.
-///
-/// `src/options.ts` reaches the same decisions through coarse flags — `allowComments`,
-/// `allowSingleQuotes`, `allowTrailingComma`, `allowUnquotedKeys`, `allowJavaScript`,
-/// `repairBroken` — resolved into a per-kind map before anything reads them. Only the map is
-/// carried here: the flags are an input spelling for a JavaScript caller, and a second way to say
-/// the same thing is a second thing that can disagree.
+/// Disabling a repair such as a missing comma refuses the result but keeps available recovery.
+/// Disabling an optional reading can change the value instead. For example, `0123` stays text
+/// unless [`AzaJsonSwitchableRepair::LeadingZeroNumber`] is enabled. Schema fits apply only
+/// during typed projection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Recovery(u32);
+pub struct AzaJsonRecoverSwitches(u64);
 
-impl Default for Recovery {
-    /// Everything on, matching the shipped TypeScript defaults.
+impl Default for AzaJsonRecoverSwitches {
     fn default() -> Self {
-        Self::ALL
+        Self::DEFAULT
     }
 }
 
-impl Recovery {
-    /// Accept every repair.
-    pub const ALL: Self = Self(u32::MAX);
-    /// Accept none: every recognised construct is reported as a refusal.
+impl AzaJsonRecoverSwitches {
+    /// Enable all kinds, including optional guesses.
+    pub const ALL: Self = Self(u64::MAX);
+    /// Default to literal readings where guessing could change the caller's data.
+    pub const DEFAULT: Self = Self::ALL
+        .without(AzaJsonSwitchableRepair::UnquotedRootString)
+        .without(AzaJsonSwitchableRepair::LeadingZeroNumber)
+        .without(AzaJsonSwitchableRepair::GuessedStringEnd)
+        // HLD: a typo match can put a value in a field the input never named, so it stays off even with a
+        // schema; the other schema-guided repairs are on.
+        .without(AzaJsonSwitchableRepair::SchemaKeyTypo);
+    /// Disable all kinds, including optional readings.
     pub const NONE: Self = Self(0);
 
-    const fn bit(kind: SwitchableRepair) -> u32 {
+    const fn bit(kind: AzaJsonSwitchableRepair) -> u64 {
         1 << (kind as u32)
     }
 
-    /// Whether this kind may be repaired rather than refused.
+    /// Whether this kind is enabled.
     #[must_use]
-    pub const fn allows(self, kind: SwitchableRepair) -> bool {
+    pub const fn allows(self, kind: AzaJsonSwitchableRepair) -> bool {
         self.0 & Self::bit(kind) != 0
     }
 
-    /// The same set with one kind accepted.
+    /// The same set with this kind enabled.
     #[must_use]
-    pub const fn with(self, kind: SwitchableRepair) -> Self {
+    pub const fn with(self, kind: AzaJsonSwitchableRepair) -> Self {
         Self(self.0 | Self::bit(kind))
     }
 
-    /// The same set with one kind refused. `Recovery::ALL.without(SingleQuote)` is how every
-    /// single-kind corpus profile is spelled, so the call reads as the configuration it names.
+    /// The same set with this kind disabled.
     #[must_use]
-    pub const fn without(self, kind: SwitchableRepair) -> Self {
+    pub const fn without(self, kind: AzaJsonSwitchableRepair) -> Self {
         Self(self.0 & !Self::bit(kind))
     }
 }
@@ -97,7 +78,7 @@ impl Recovery {
 /// empty input. That is neither [`Drop`](Self::Drop) nor [`Reject`](Self::Reject) — it is the worst
 /// of both, and it is why the risk here is over-destruction rather than under-protection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DangerousKeyPolicy {
+pub enum AzaJsonDangerousKeyPolicy {
     /// Omit the key. The object keeps its other members.
     Drop,
     /// Keep it as ordinary data. The right answer when the key IS data — `{"constructor": "Acme
@@ -108,35 +89,25 @@ pub enum DangerousKeyPolicy {
     Reject,
 }
 
-/// How much reporting the caller asked for.
+/// What an object does with a key it already holds.
+///
+/// Keeping every member is the default because it is the cheapest correct reading: nothing is
+/// checked or indexed while the input is read, which was about a quarter of a wide object's parse,
+/// and no member the input spelled is lost. [`Resolve`](Self::Resolve) gives the answer the
+/// TypeScript package must give (a JavaScript object holds one member per key); that is a host
+/// limit there, never a constraint here, so it is an option.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DiagnosticsMode {
-    /// No report. The ordinary caller wants the data, and recording costs an allocation per repair.
+pub enum AzaJsonDuplicateKeys {
+    /// Keep every member as written. [`crate::AzaJsonObject::get`] answers the LAST member of a
+    /// name, as `JSON.parse` would; iteration yields every member in source order.
     #[default]
-    Off,
-    /// Report the candidate.
-    On,
-    /// Also audit skipped and unselected content.
-    All,
+    Keep,
+    /// One member per key: the first position keeps the last value, reported as the
+    /// `DuplicateKey` repair.
+    Resolve,
 }
 
-impl DiagnosticsMode {
-    /// Whether a report is built at all.
-    #[must_use]
-    pub const fn reporting(self) -> bool {
-        !matches!(self, Self::Off)
-    }
-
-    /// Whether content the caller's selectors declined is reported too.
-    ///
-    /// The default is not to: a caller who wrote `skip` asked not to receive that content, so a
-    /// `confidence` lowered by damage inside it would describe data they never get. `All` is for
-    /// the caller who wants to know what was in there anyway.
-    #[must_use]
-    pub const fn audits(self) -> bool {
-        matches!(self, Self::All)
-    }
-}
+pub use crate::parse::AzaJsonDiagnosticsMode;
 
 /// The keys that can reach `Object.prototype` on the JavaScript side.
 ///
@@ -151,59 +122,68 @@ pub const DANGEROUS_KEYS: [&str; 6] = [
     "__lookupSetter__",
 ];
 
-/// A configured parser: everything the reader consults, and the verbs that consult it.
+/// Whether `bytes` cannot hold a built-in dangerous key: every one contains `__` or is
+/// `constructor`, and a key spells either without those bytes only through an escape, so a
+/// vector pass that finds neither and no backslash proves it without reading the input as JSON.
+pub(crate) fn no_builtin_dangerous_key(bytes: &[u8]) -> bool {
+    use partial_json_repair_kernels::lacks_all;
+    lacks_all(bytes, [b"__", b"constructor", b"\\"])
+}
+
+/// Configure a parser with struct update syntax, for example
+/// `AzaJsonParser { exact_numbers: true, ..Default::default() }`.
 ///
-/// **The configuration IS the parser, and there is no builder.** Struct-update syntax already gives
-/// what a builder gives — `Parser { exact_numbers: true, ..Parser::default() }` — and every field is
-/// independently valid, so a `build()` returning `Result` would be a call that can never fail. The
-/// TypeScript side needs `initParser` because it validates a caller's literal at runtime and charges
-/// ~900 ns for it; Rust's types do that at compile time, so the same object here holds no validation
-/// and no cached work, only the settings.
+/// Use the free functions for defaults tuned for speed. Choose a method on this parser to change
+/// just the settings you need. Reuse it to share compiled skip paths and schema readings.
 ///
-/// Each verb exists twice: as a method here, and as a free function of the SAME name reading the
-/// shipped defaults. That pairing is `HLD.md` D2 and D3 — the common task needs no setup, and one
-/// action never answers to two names.
-///
-/// **Reports are selected at RUNTIME, not by type.** A `Parser<Reporting>` could make
-/// `diagnostics` non-optional and remove the `expect` a reporting caller writes today. It is not
-/// worth it: every binding this crate feeds — native, WASM, the C header — crosses one byte-buffer
-/// boundary carrying options as DATA, so a type-level choice would mean compiling both engines into
-/// every artifact and a C header that cannot express either. The cost is stated rather than hidden:
-/// a caller who asked for a report still unwraps an `Option` the type could have guaranteed.
+/// Reports are off by default. Enable the `report` feature and choose
+/// [`AzaJsonDiagnosticsMode`] at runtime to request one. The same parser type accepts
+/// settings from bindings and Rust callers, so diagnostics remain optional on each outcome.
 #[derive(Clone, Debug)]
-pub struct Parser {
+pub struct AzaJsonParser {
     /// Whether a result carries the report of what was repaired, refused and lost.
-    pub diagnostics: DiagnosticsMode,
+    pub diagnostics: AzaJsonDiagnosticsMode,
     /// Add each successful value's source span to its result. Positions cost nothing until asked for.
     pub locations: bool,
-    /// Maximum container nesting. Exceeding it is a recoverable `limit-reached`, never a panic.
+    /// Maximum container nesting. A member or item past it is dropped whole and reported as
+    /// `depth-cut` (`fail_fast` fails instead with `limit-reached`), never a panic.
     ///
     /// There is deliberately no upper cap. The package this came from hardcoded 50 as a private
     /// field, which was a stack-safety guard misread as a preference.
     ///
     /// **The SCAN is iterative, but the VALUE it returns is not.** Dropping, cloning or comparing a
-    /// [`crate::Value`] descends one stack frame per level, so raising this far enough makes a
+    /// [`crate::AzaJson`] descends one stack frame per level, so raising this far enough makes a
     /// recovered value impossible to release — measured to abort the process at 100 000. The bound
-    /// is the stack, not memory; see the note on `Value`.
+    /// is the stack, not memory; see the note on `AzaJson`.
     pub max_depth: NonZeroUsize,
+    /// End the call at the first limit reached, as `limit-reached` with the recovery so far. Off:
+    /// each limit cuts the part past it, reports it and recovers the rest. One switch, because a
+    /// caller's real choice is "stop at the first trouble" or "recover all I can". `strict` sets it.
+    pub fail_fast: bool,
     /// What happens to `__proto__` and its five siblings.
-    pub on_dangerous_key: DangerousKeyPolicy,
+    pub on_dangerous_key: AzaJsonDangerousKeyPolicy,
+    /// What an object does with a key it already holds: kept (default) or resolved TypeScript's way.
+    pub duplicate_keys: AzaJsonDuplicateKeys,
     /// Whether the JavaScript side would build objects with `Object.create(null)`.
     ///
-    /// Meaningless to a Rust consumer and carried anyway, because the canonical form the conformance
-    /// corpus compares spells a null-prototype object differently. Dropping it would make every such
-    /// row unobservable from this side.
+    /// Only the byte boundary (a JavaScript receiver rebuilds that shape) and the conformance corpus
+    /// (its canonical form spells such an object differently) read it, so it exists only under
+    /// their internal features: a Rust caller has no use for it.
+    #[cfg(any(feature = "boundary", feature = "conformance"))]
     pub null_prototype: bool,
     /// Extra keys treated as dangerous, beyond the six built in. Matched exactly, like the built-ins.
-    pub custom_dangerous_keys: Vec<JsonString<'static>>,
-    /// Which repairs are accepted rather than refused.
-    pub recover: Recovery,
+    pub custom_dangerous_keys: Vec<AzaJsonString<'static>>,
+    /// The repairs and optional readings to enable.
+    pub recover: AzaJsonRecoverSwitches,
     /// Decoder and policy errors allowed before the scan stops and returns its recovered prefix.
     ///
     /// A refusal does not otherwise end the scan — the construct is consumed and the value keeps
     /// building — so this is the only thing that makes a strict configuration stop early, and it is
     /// observable: at `1` the recovered value is the prefix read so far and the report says the scan
     /// did not complete; above it, the same input recovers whole and reports every refusal.
+    ///
+    /// No limit by default (`NonZeroUsize::MAX`): a refusal already fails the outcome, so stopping
+    /// early only discards recovery the caller may want.
     pub max_errors: NonZeroUsize,
     /// How many report ENTRIES a scan keeps — repairs and errors together, sharing one budget.
     ///
@@ -211,14 +191,21 @@ pub struct Parser {
     /// confidence still falls, and `entries_complete` says entries were left out. A cap that raised
     /// the score would make a hostile document look clean by being damaged enough.
     ///
-    /// It bounds memory because a repair carries a heap-allocated path; the kinds behind the score
-    /// are kept whatever it says, at a byte apiece.
+    /// Omitted details save path storage. Recovery still tracks counts and
+    /// which values own them until those values are settled.
     pub max_diagnostics: usize,
-    /// Maximum source bytes a stream may still need. Completed prefixes do not spend this budget.
+    /// Maximum source a stream may still need (carry); completed prefixes do not spend it. Defaults
+    /// to a cap no real input reaches (`NonZeroUsize::MAX` removes it). Past it a doubtful quote is
+    /// read as content (`replay-cut`) and a held root word is dropped (`scalar-cut`).
     pub max_buffer: NonZeroUsize,
-    /// Maximum units in one unfinished scalar token while streaming.
+    /// Maximum units in a bare root candidate. Its prefix could mean a different value,
+    /// so discard it whole on overflow (`scalar-cut`). Nested values use their own storage limits.
     pub max_scalar: NonZeroUsize,
-    /// Maximum logical units the stream retains in its in-progress value tree.
+    /// Maximum logical units (UTF-16) the stream retains in its in-progress value tree. A member
+    /// that does not fit is dropped whole as `retained-cut`; oversized tokens are consumed without
+    /// retaining excess so later members recover. Only `fail_fast` makes a storage cut terminal.
+    /// Defaults to no bound (`NonZeroUsize::MAX`). A bound costs nothing until about half as many bytes
+    /// of the value have arrived; from there on every character is accounted for.
     pub max_retained: NonZeroUsize,
     /// Keep EVERY number as the digits the source wrote, not only the ones a double would change.
     ///
@@ -227,20 +214,28 @@ pub struct Parser {
     /// binary rounding is loss too: `0.1` comes back as its own token rather than as the nearest
     /// double. Only they can judge that, so it is a flag rather than a widened default.
     pub exact_numbers: bool,
+    /// Keep JavaScript string escapes JSON lacks (`\x41`, `\v`, `\0`, a backslash ending a line)
+    /// as their source text, reported as invalid escapes, instead of decoding them
+    /// (`javascript-escape`). Disabling the repair refuses the escape. Use this option
+    /// instead to preserve its spelling.
+    pub keep_script_escapes: bool,
+    /// Remove hidden controls and directional marks from decoded strings and keys before
+    /// matching or key policy. Source fragments preserve the original spelling.
+    #[cfg(feature = "safe-text")]
+    pub safe_text: bool,
+    /// The caller will write the parsed document back out as JSON text (`to_string`, `to_vec`, pretty
+    /// or not). On, the clean whole-input read marks each string that needs no escaping, so the
+    /// writer copies it with no escape test (yyjson's own reader-plus-writer design). Off by default:
+    /// the mark costs every parse 0.6-2%, which a caller who only reads values never repays.
+    pub for_writing: bool,
     /// Accept only object roots. Earlier non-object roots are scanned and skipped.
     pub object_only: bool,
     /// Accept only object roots containing every named own key.
-    pub required_keys: Vec<JsonString<'static>>,
-    /// Paths naming the parts to REMOVE. Every path must end in a key.
-    ///
-    /// Owned rather than borrowed so a `Parser` outlives the call that built it — the free verbs
-    /// hand out a reference to a `static` default, and a lifetime here would spread to every caller
-    /// that holds one. A selector list is written once and read for the life of the parser, so the
-    /// allocation is not on any hot path.
-    ///
-    /// A path ending in a wildcard or an index could name an array element, and removing one shifts
-    /// every later index — which the contract refuses to do silently. Compilation rejects it.
-    pub skip: Vec<SelectorPath<'static>>,
+    pub required_keys: Vec<AzaJsonString<'static>>,
+    /// The members to leave out, by the paths that lead to them: `[path].into()`, or a list of paths
+    /// collected. Each ends in a key. In every build, empty without `select`: a field only some features
+    /// add would break an exhaustive struct literal in a crate that never enabled them.
+    pub skip: crate::AzaJsonSkip,
     /// Whether damage may be repaired at all, as opposed to reported.
     ///
     /// The per-kind entries in `recover` already carry this flag's effect for every repair it
@@ -250,28 +245,43 @@ pub struct Parser {
     /// what the source wrote — but with this off they fail the outcome, because the caller has said
     /// they want text that was already JSON.
     pub repair_broken: bool,
+    /// Text appended to a string the end of input cut, in the value and the repaired text alike.
+    ///
+    /// Empty by default: an appended marker is content a caller cannot tell from the input, and the
+    /// outcome's `cut` record already says where the value stopped. Never added to a key, which
+    /// names no member, nor to a literal, a number or a finished string.
+    pub cut_suffix: AzaJsonString<'static>,
+    /// Schemas this parser has read for projection, so projecting every chunk against one schema
+    /// reads it once. Holds no setting: leave it at its default. Present in every build (empty
+    /// without `schema` and `std`), because a field only some features add would break an exhaustive
+    /// struct literal in a crate that never enabled them once Cargo unifies features.
+    pub schemas: AzaJsonSchemaCache,
 }
 
 /// A parser whose selection paths were validated and compiled once.
 #[derive(Clone, Debug)]
-pub struct SelectedParser {
-    pub(crate) parser: Parser,
+pub struct AzaJsonSelectedParser {
+    // Selection owns its immutable options. Compile the raw reader's input bound once
+    // so each lookup checks just its input length and the delivery mode.
+    #[cfg(feature = "select")]
+    pub(crate) raw_limit: Option<NonZeroUsize>,
+    pub(crate) parser: AzaJsonParser,
     pub(crate) selection: Selection<'static>,
+    pub(crate) occurrences: bool,
 }
 
 /// A selected parser that streams scalar source occurrences without retaining their values.
 #[derive(Clone, Debug)]
-pub struct FragmentedParser {
-    pub(crate) parser: Parser,
+pub struct AzaJsonFragmentedParser {
+    pub(crate) parser: AzaJsonParser,
     pub(crate) selection: Selection<'static>,
+    pub(crate) sourcing: bool,
 }
 
-/// The shipped defaults, matching `src/options.ts` value for value.
-///
-/// A `static` rather than only a [`Default`] impl, because the zero-config free verbs hand out a
-/// REFERENCE to it: `parse_many` returns an iterator that borrows its parser, so a local built per
-/// call would not outlive what it returns. Every field is const-constructible, so this costs nothing
-/// at run time and `Default` is derived from it — one table of defaults, not two that can drift.
+/// A selected parser that streams the original spelling of scalar occurrences.
+#[derive(Clone, Debug)]
+pub struct AzaJsonSourceFragmentedParser(pub(crate) AzaJsonFragmentedParser);
+
 /// A literal bound, in const context. `unwrap_or` is not const, and a `match` inline twice reads
 /// worse than naming it once.
 const fn nonzero(n: usize) -> NonZeroUsize {
@@ -281,33 +291,248 @@ const fn nonzero(n: usize) -> NonZeroUsize {
     }
 }
 
-pub(crate) static DEFAULTS: Parser = Parser {
-    diagnostics: DiagnosticsMode::Off,
-    locations: false,
-    max_depth: nonzero(512),
-    on_dangerous_key: DangerousKeyPolicy::Keep,
-    null_prototype: false,
-    custom_dangerous_keys: Vec::new(),
-    recover: Recovery::ALL,
-    max_errors: nonzero(1000),
-    max_diagnostics: 1000,
-    max_buffer: nonzero(10 * 1024 * 1024),
-    max_scalar: nonzero(1024),
-    max_retained: nonzero(10 * 1024 * 1024),
-    exact_numbers: false,
-    object_only: false,
-    required_keys: Vec::new(),
-    skip: Vec::new(),
-    repair_broken: true,
-};
+/// The cap every text limit runs at when the caller sets none (`max_buffer`, `max_retained`,
+/// `max_scalar`, `max_output`), as `TEXT_CAP` in `src/options.ts`. A limit protects the caller, so
+/// unset it sits above anything real input reaches: the largest JavaScript string on Node is
+/// 2^29 - 24 units, which no text the shared corpus or a host string carries can pass.
+/// `NonZeroUsize::MAX` removes a limit.
+pub(crate) const TEXT_CAP: NonZeroUsize = nonzero(1 << 29);
 
-impl Default for Parser {
-    fn default() -> Self {
-        DEFAULTS.clone()
+#[cfg(all(feature = "schema", feature = "std"))]
+pub use crate::schema::AzaJsonSchemaCache;
+
+/// Where a parser keeps schema readings. Without `schema` and `std` there is nothing to keep, so it
+/// is empty and costs nothing.
+#[cfg(not(all(feature = "schema", feature = "std")))]
+#[derive(Clone, Debug, Default)]
+pub struct AzaJsonSchemaCache;
+
+#[cfg(not(all(feature = "schema", feature = "std")))]
+impl AzaJsonSchemaCache {
+    /// The empty cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
     }
 }
 
-impl Parser {
+/// The shipped defaults, matching `src/options.ts` value for value.
+///
+/// A `static` rather than only a [`Default`] impl, because the zero-config free verbs hand out a
+/// REFERENCE to it: `parse_many` returns an iterator that borrows its parser, so a local built per
+/// call would not outlive what it returns. One const constructor also gives configured callers fresh
+/// empty state without cloning the shared parser's vectors and schema cache.
+pub(crate) static DEFAULTS: AzaJsonParser = default_options();
+
+const fn default_options() -> AzaJsonParser {
+    AzaJsonParser {
+        diagnostics: AzaJsonDiagnosticsMode::Off,
+        locations: false,
+        max_depth: nonzero(512),
+        fail_fast: false,
+        on_dangerous_key: AzaJsonDangerousKeyPolicy::Keep,
+        duplicate_keys: AzaJsonDuplicateKeys::Keep,
+        #[cfg(any(feature = "boundary", feature = "conformance"))]
+        null_prototype: false,
+        custom_dangerous_keys: Vec::new(),
+        recover: AzaJsonRecoverSwitches::DEFAULT,
+        max_errors: NonZeroUsize::MAX,
+        // Far above the repairs one large damaged document produces; it bounds only a runaway report.
+        max_diagnostics: 1_000_000,
+        max_buffer: TEXT_CAP,
+        max_scalar: TEXT_CAP,
+        // Unbounded, unlike TypeScript's `TEXT_CAP` (a JavaScript string-length limit Rust does not
+        // have): a set bound turns on per-character accounting and keeps streams off the
+        // clean loop, so only a caller's own bound should pay for it.
+        max_retained: NonZeroUsize::MAX,
+        exact_numbers: false,
+        keep_script_escapes: false,
+        #[cfg(feature = "safe-text")]
+        safe_text: false,
+        for_writing: false,
+        object_only: false,
+        required_keys: Vec::new(),
+        skip: crate::AzaJsonSkip::new(),
+        repair_broken: true,
+        cut_suffix: AzaJsonString::EMPTY,
+        // Free verbs keep no memory between calls; each configured parser starts with an empty cache.
+        schemas: AzaJsonSchemaCache::new(),
+    }
+}
+
+impl AzaJsonParser {
+    /// Whether every damage is repaired as shipped and none is counted, so none can end in a
+    /// refusal: a reader may then settle it where it stands.
+    pub(crate) fn repairs_all(&self) -> bool {
+        // Raw control characters can fail without a per-repair switch.
+        self.repair_broken
+            && self.recover == AzaJsonRecoverSwitches::DEFAULT
+            && self.max_errors == NonZeroUsize::MAX
+    }
+
+    // Readers that bypass decoded tokens cannot apply key policy to their cleaned spelling.
+    #[inline]
+    pub(crate) const fn filters_text(&self) -> bool {
+        #[cfg(feature = "safe-text")]
+        return self.safe_text;
+        #[cfg(not(feature = "safe-text"))]
+        false
+    }
+}
+
+impl Default for AzaJsonParser {
+    fn default() -> Self {
+        default_options()
+    }
+}
+
+/// Named presets, the same settings as TypeScript's `STRICT`, `COMPAT` and `LLM_FULL` (the default is
+/// `LLM_BALANCED`). Each names every setting it depends on, so a later change of default cannot
+/// quietly change what the preset promises.
+impl AzaJsonParser {
+    /// Strict JSON syntax: every repair refused except removing a BOM and resolving a duplicate key
+    /// (both are allowed by RFC 8259), and the first refusal stops the scan. Still extracts the first
+    /// value from prose, so it is not a replacement for a strict parser.
+    #[must_use]
+    pub const fn strict() -> Self {
+        // Set only Copy options so const initialization never drops the parser's owned fields.
+        let mut options = default_options();
+        options.recover = AzaJsonRecoverSwitches::NONE
+            .with(AzaJsonSwitchableRepair::BomRemoved)
+            .with(AzaJsonSwitchableRepair::DuplicateKey);
+        options.repair_broken = false;
+        options.max_errors = NonZeroUsize::MIN;
+        options.fail_fast = true;
+        options
+    }
+
+    /// The legacy package's behaviour: default leniency plus a leading-zero number read as its value
+    /// (`0123` is 123) and a lone word at the root read as a string.
+    #[must_use]
+    pub fn compat() -> Self {
+        Self {
+            recover: AzaJsonRecoverSwitches::DEFAULT
+                .with(AzaJsonSwitchableRepair::LeadingZeroNumber)
+                .with(AzaJsonSwitchableRepair::UnquotedRootString),
+            ..Self::default()
+        }
+    }
+
+    /// Maximum recovery: default leniency with dangerous keys dropped rather than kept.
+    #[must_use]
+    pub fn llm_full() -> Self {
+        Self {
+            on_dangerous_key: AzaJsonDangerousKeyPolicy::Drop,
+            ..Self::default()
+        }
+    }
+}
+
+impl AzaJsonParser {
+    /// Why nothing can be read by these settings: a path to skip that names nothing.
+    pub(crate) fn invalid(&self) -> Option<crate::AzaJsonParseFailure<'static>> {
+        let failure = self.skip_failure()?;
+        Some(crate::AzaJsonParseFailure::InvalidOptions {
+            field: failure.field,
+            reason: failure.reason,
+        })
+    }
+
+    /// Which path to skip leads to no member, if one does.
+    #[inline]
+    pub(crate) fn skip_failure(&self) -> Option<crate::AzaJsonSelectorFailure> {
+        #[cfg(feature = "select")]
+        return self.skip.asked()?.err();
+        #[cfg(not(feature = "select"))]
+        None
+    }
+
+    /// Whether `max_scalar` leaves the root of `text` to be read: it bounds a bare word or number at
+    /// the root, whose prefix could be another value, and nothing inside a container or quotes.
+    pub(crate) fn scalar_fits(&self, text: &[u8]) -> bool {
+        self.max_scalar.get() >= text.len()
+            || matches!(text.trim_ascii_start().first(), Some(b'{' | b'[' | b'"'))
+    }
+
+    /// So much text may be held before what it holds can meet `max_retained`: a value or key is charged
+    /// at most twice the bytes it is spelled with, brackets and separators included, and a list the
+    /// reader puts around them one unit more.
+    pub(crate) fn unpressed(&self) -> usize {
+        match self.max_retained {
+            NonZeroUsize::MAX => usize::MAX,
+            most => most.get().saturating_sub(2) / 2,
+        }
+    }
+
+    /// Whether no `skip` path is set (always, in a build without `select`).
+    pub(crate) fn skips_nothing(&self) -> bool {
+        self.skip.is_empty()
+    }
+
+    /// Whether no `skip` path can lead to anything in `json`: the key one ends in stands
+    /// nowhere in it. Asked once for a whole input, it costs a small part of the walk it saves.
+    pub(crate) fn skips_nothing_in(&self, json: &[u8]) -> bool {
+        #[cfg(feature = "select")]
+        return self.leaves().is_none_or(|leaves| leaves.lack_in(json));
+        #[cfg(not(feature = "select"))]
+        {
+            let _ = json;
+            true
+        }
+    }
+
+    /// Whether no key in `text` is one the dangerous-key policy governs, however it is repaired.
+    pub(crate) fn keeps_keys_of(&self, text: &[u8]) -> bool {
+        self.governs_none(|| crate::yy::names::spells_none(text, &[b"__", b"constructor"]))
+    }
+
+    /// [`Self::keeps_keys_of`] of JSON, or for a reader that answers only if it is.
+    pub(crate) fn keeps_keys_of_json(&self, json: &[u8]) -> bool {
+        self.governs_none(|| crate::yy::names::json_lacks_dangerous(json))
+    }
+
+    /// Whether the policy leaves every key alone, or `lacks` tells that no built-in one is there.
+    #[inline]
+    fn governs_none(&self, lacks: impl Fn() -> bool) -> bool {
+        self.on_dangerous_key == AzaJsonDangerousKeyPolicy::Keep
+            || self.custom_dangerous_keys.is_empty() && lacks()
+    }
+
+    /// Whether these are the settings of a selected call the foundation reads.
+    pub(crate) fn names_values(&self) -> bool {
+        #[cfg(feature = "select")]
+        return self.skip.selected.is_some();
+        #[cfg(not(feature = "select"))]
+        false
+    }
+
+    /// Whether this parser carries a selector, without compiling it.
+    pub(crate) fn selects(&self) -> bool {
+        !self.skip.is_empty()
+    }
+
+    /// Whether a setting may change the text of a string that `source` spells.
+    pub(crate) fn may_change_text(&self, source: &[u8]) -> bool {
+        #[cfg(feature = "safe-text")]
+        return self.safe_text && crate::chars::plain_to(source) < source.len();
+        #[cfg(not(feature = "safe-text"))]
+        {
+            let _ = source;
+            false
+        }
+    }
+
+    /// Whether some keys do not stay as they arrive.
+    pub(crate) fn acts_on_keys(&self) -> bool {
+        self.duplicate_keys != AzaJsonDuplicateKeys::Keep
+            || self.on_dangerous_key != AzaJsonDangerousKeyPolicy::Keep
+    }
+
+    /// Whether an error ends the read, so that one is told as soon as it arrived.
+    pub(crate) fn stops_at_errors(&self) -> bool {
+        self.fail_fast || self.max_errors != core::num::NonZeroUsize::MAX
+    }
+
     pub(crate) fn filters_roots(&self) -> bool {
         self.object_only || !self.required_keys.is_empty()
     }
@@ -319,39 +544,25 @@ impl Parser {
     ///
     /// # Errors
     /// Returns which selector field was invalid and why.
+    #[cfg(feature = "select")]
     pub fn select(
         self,
-        paths: Vec<SelectorPath<'static>>,
-    ) -> Result<SelectedParser, SelectorFailure> {
-        let select = Compiled::compile(SelectorField::Select, paths)?;
-        let skip = if self.skip.is_empty() {
-            None
-        } else {
-            Some(Compiled::compile(
-                SelectorField::Skip,
-                self.skip.iter().cloned(),
-            )?)
-        };
-        Ok(SelectedParser {
-            parser: self,
+        paths: Vec<AzaJsonSelectorPath<'static>>,
+    ) -> Result<AzaJsonSelectedParser, AzaJsonSelectorFailure> {
+        let select = Compiled::compile(AzaJsonSelectorField::Select, paths)?;
+        let skip = self.skip.asked().transpose()?;
+        let skip = skip.map(|leaves| leaves.compiled().clone());
+        Ok(AzaJsonSelectedParser {
+            raw_limit: crate::get::raw_limit(&self),
+            parser: {
+                let mut parser = self;
+                parser.skip.selected =
+                    Some(crate::selector::Selected::new(select.followed.clone()));
+                parser
+            },
             selection: Selection::new(Some(select), skip),
+            occurrences: false,
         })
-    }
-
-    /// Compiles the selectors this parser carries, or `None` when it carries none.
-    ///
-    /// Separate from the scan so the failure surfaces BEFORE any input is read: options that cannot
-    /// be compiled describe a parser that cannot exist, and reading bytes under them would answer a
-    /// question nobody asked. The TypeScript side reaches the same point through `initParser`.
-    ///
-    /// # Errors
-    /// A `skip` path that does not end in a key. See [`SelectorReason`](crate::selector::SelectorReason).
-    pub fn selection(&self) -> Result<Option<Selection<'static>>, SelectorFailure> {
-        if self.skip.is_empty() {
-            return Ok(None);
-        }
-        let skip = Compiled::compile(SelectorField::Skip, self.skip.iter().cloned())?;
-        Ok(Some(Selection::new(None, Some(skip))))
     }
 
     /// Whether this key is one the dangerous-key policy governs.
@@ -360,29 +571,98 @@ impl Parser {
     /// ordinary data.
     #[must_use]
     pub fn is_dangerous_key(&self, key: &str) -> bool {
-        self.is_dangerous_string(&JsonString::from(key))
+        // The fixed set compared as `&str` (length first), with no string wrapper built per key:
+        // the tree walks settling a policy call this once per key of the input.
+        if self.custom_dangerous_keys.is_empty() {
+            return DANGEROUS_KEYS.contains(&key);
+        }
+        self.is_dangerous_string(&AzaJsonString::from(key))
     }
 
-    pub(crate) fn is_dangerous_string(&self, key: &JsonString<'_>) -> bool {
+    /// [`Self::is_dangerous_key`] for a key held as WTF-8 bytes.
+    pub(crate) fn is_dangerous_bytes(&self, key: &[u8]) -> bool {
+        DANGEROUS_KEYS.iter().any(|name| name.as_bytes() == key)
+            || self
+                .custom_dangerous_keys
+                .iter()
+                .any(|name| name.bytes() == key)
+    }
+
+    pub(crate) fn is_dangerous_string(&self, key: &AzaJsonString<'_>) -> bool {
+        self.dangerous_key_index(key).is_some()
+    }
+
+    pub(crate) fn dangerous_key_index(&self, key: &AzaJsonString<'_>) -> Option<usize> {
         DANGEROUS_KEYS
             .iter()
-            .any(|name| JsonString::from(*name) == *key)
-            || self.custom_dangerous_keys.iter().any(|name| name == key)
+            .position(|name| AzaJsonString::from(*name) == *key)
+            .or_else(|| {
+                self.custom_dangerous_keys
+                    .iter()
+                    .position(|name| name == key)
+                    .map(|at| DANGEROUS_KEYS.len() + at)
+            })
+    }
+
+    #[cfg(feature = "report")]
+    pub(crate) fn dangerous_key_name(&self, index: usize) -> AzaJsonString<'static> {
+        // Indices come only from this parser's immutable configured-name list.
+        match DANGEROUS_KEYS.get(index) {
+            Some(name) => AzaJsonString::from(*name),
+            None => self.custom_dangerous_keys[index - DANGEROUS_KEYS.len()].clone(),
+        }
     }
 }
 
-impl SelectedParser {
+impl AzaJsonSelectedParser {
+    /// Stops once the root qualifies and every selector has a completed match, and reports where.
+    ///
+    /// For a caller reading a few fields near the start of a large input: nothing after the stop
+    /// is read, so nothing after it is checked, and the outcome says so in
+    /// [`AzaJsonCompletion::unchecked_from`](crate::AzaJsonCompletion::unchecked_from) instead of
+    /// reading as an ordinary complete parse. Each selector answers with its FIRST match (a later
+    /// repeat or wildcard hit while waiting for other matches or required keys cannot replace it), and damage after the stop cannot
+    /// change or refuse the result, and `more` stays `false` because no later value is looked for. Without this option the whole input is read and checked, so a
+    /// selected read always equals reading the whole value and then the path. Whole-input direct
+    /// calls only: a stream reads every chunk it is given.
+    #[must_use]
+    pub fn stop_after_matches(mut self) -> Self {
+        self.selection.stop_when_matched = true;
+        self
+    }
+
+    /// Preserves every selected source occurrence, even beneath a later duplicate ancestor.
+    #[must_use]
+    pub fn occurrences(mut self) -> Self {
+        // Keep policy on the parser so direct Rust calls and transport operations cannot diverge.
+        self.occurrences = true;
+        self
+    }
+
     /// Changes stream delivery from complete selected values to bounded scalar fragments.
-    pub fn fragments(self) -> Result<FragmentedParser, SelectorFailure> {
+    pub fn fragments(self) -> Result<AzaJsonFragmentedParser, AzaJsonSelectorFailure> {
         if self.parser.filters_roots() {
-            return Err(SelectorFailure {
-                field: SelectorField::Fragments,
-                reason: SelectorReason::RootFilter,
+            return Err(AzaJsonSelectorFailure {
+                field: AzaJsonSelectorField::Fragments,
+                reason: AzaJsonSelectorReason::RootFilter,
             });
         }
-        Ok(FragmentedParser {
+        Ok(AzaJsonFragmentedParser {
             parser: self.parser,
             selection: self.selection,
+            sourcing: false,
+        })
+    }
+
+    /// Changes stream delivery to bounded pieces of each selected scalar's ORIGINAL spelling
+    /// (quotes and escapes kept), for copying an oversized scalar without assembling it. The
+    /// pieces leave when decoded fragments would; the type is reported at the end.
+    pub fn source_fragments(self) -> Result<AzaJsonSourceFragmentedParser, AzaJsonSelectorFailure> {
+        self.fragments().map(|parser| {
+            AzaJsonSourceFragmentedParser(AzaJsonFragmentedParser {
+                sourcing: true,
+                ..parser
+            })
         })
     }
 }

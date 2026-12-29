@@ -121,9 +121,19 @@ import { parseStream as yieldStream, select as yieldSelect, ANY as yieldAny, dia
         if (!recovery || !Array.isArray(recovery.value) || recovery.value.length === 0)
           throw new Error("stream host yield lost unread recovery: " + phase);
         const all = [...values, ...recovery.value];
-        if (all.some((match, index) => match.value.id !== index) ||
-            (phase === "eof" ? all.length !== count : all.length >= count))
+        if (phase === "eof" ? all.length !== count : all.length >= count)
           throw new Error("stream host yield lost, repeated or invented selected values: " + phase);
+        for (const [index, match] of all.entries()) {
+          if (match.path.length !== 2 || match.path[0] !== "items" || match.path[1] !== index)
+            throw new Error("stream host yield changed selected order: " + phase);
+          if (match.value.id === index && Reflect.ownKeys(match.value).length === 1) continue;
+          // A stopped slice may expose the last open object, never an unfinished numeric value.
+          const cut = recovery.cut;
+          if (phase !== "chunk" || index !== all.length - 1 || recovery.complete ||
+              cut?.path[0] !== "items" || cut.path[1] !== index ||
+              Reflect.ownKeys(match.value).length !== 0)
+            throw new Error("stream host yield invented selected content: " + phase);
+        }
         if ((terminal.diagnostics !== undefined) !== report ||
             (report && terminal.diagnostics.counts.repairs === 0))
           throw new Error("stream host yield lost requested recovery diagnostics: " + phase);
@@ -140,8 +150,10 @@ import { parseStream as yieldStream, select as yieldSelect, ANY as yieldAny, dia
         this.port1.start = () => { throw cause; };
       }
     } });
+    // Force delivery work, not a yield after cheap padding that a time budget may finish inline.
+    const count = 600;
     const source = new ReadableStream({
-      start(controller) { controller.enqueue('{"ready":1}' + ' '.repeat(2000)); },
+      start(controller) { controller.enqueue(Array.from({ length: count }, (_, index) => '{"ready":' + index + '}').join(' ')); },
       cancel() { cancelled = true; return cancellation; },
     });
     const stream = yieldStream(source);
@@ -149,11 +161,25 @@ import { parseStream as yieldStream, select as yieldSelect, ANY as yieldAny, dia
       let terminal, delivered = 0;
       for await (const outcome of stream) {
         if (terminal !== undefined) throw new Error("failed host yield replayed output after failure");
-        if (outcome.ok) delivered++;
+        if (outcome.ok) {
+          if (outcome.value.ready !== delivered) throw new Error("host yield changed completed root order");
+          delivered++;
+        }
         else terminal = outcome.failure;
       }
-      if (!cancelled || delivered !== 1 || terminal?.kind !== "scheduling-failed" ||
-          terminal.cause !== cause || terminal.recovered !== undefined)
+      const recovery = terminal?.recovered;
+      // A slice can stop inside the NEXT root; retaining it is not replaying a delivered root.
+      if (recovery !== undefined) {
+        const value = recovery.value;
+        if (typeof value !== "object" || value === null || Array.isArray(value))
+          throw new Error("failed host yield changed unread root shape");
+        const keys = Reflect.ownKeys(value);
+        if (keys.length === 0 ? recovery.complete || recovery.cut === undefined :
+            keys.length !== 1 || keys[0] !== "ready" || value.ready !== delivered)
+          throw new Error("failed host yield replayed or invented unread root content");
+      }
+      if (!cancelled || delivered >= count || terminal?.kind !== "scheduling-failed" ||
+          terminal.cause !== cause || (delivered === 0 && recovery === undefined))
         throw new Error("failed host yield waited for reader cleanup or replayed completed recovery");
     } finally {
       releaseCancel();

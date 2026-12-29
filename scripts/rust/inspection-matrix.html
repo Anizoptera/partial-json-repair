@@ -1,0 +1,769 @@
+<script>
+  // Whether the reader opened the mark key: every matrix re-render rebuilds it closed otherwise.
+  let matrixKeyOpen = false;
+  // Rows by two axes, one cell per pair: the tab's measure folded, heat-shaded against the best
+  // cell it may be compared with, because columns (inputs, operations) differ in scale and a
+  // measure may compare only within one value of a field (`measure.within`).
+  function* matrixView(t, rows, { down, across, fold, by, share: asShare, open, each }, selected) {
+    const box = $("#matrix");
+    const label = (key) => t.axes.find(([k]) => k === key)?.[1] ?? key;
+    const measure = t.measure;
+    const format = measure?.format ?? fmt;
+    // Sums and counts shade by size: red when more of the measure is worse (differences,
+    // failing calls), blue when it is a plain count. Best, median and worst shade by closeness
+    // to the column's best, in the matched green.
+    const amount = fold === "count" || fold === "sum";
+    const better = amount ? "high" : (measure?.better ?? "high");
+    const heat = !amount ? "" : measure?.better === "low" ? "heat-bad" : "heat-plain";
+    // History ratios share a 1× only within one runtime, Throughput rates only within one result
+    // kind and one delivery: a fold or shade across those would rank what the page says cannot
+    // be ranked. Shade along the axis holding those fields fixed, or the whole column when a
+    // filter leaves one value of each. Otherwise draw one band of rows per combination of the values
+    // that vary within a column (`draw`), so no cell folds two and each band's column ranks one
+    // comparison.
+    const vary = amount ? [] : active.vary;
+    // Fields on neither axis split the job's grid into bands (`draw`); a field on an axis already
+    // separates its rows or columns, so figures compare only along the other axis, or, with a
+    // field on each axis (History runtime by input), nowhere: every cell is its own comparison.
+    const split = vary.some((k) => k !== down && k !== across);
+    const downVaries = down !== across && vary.includes(down);
+    const along = downVaries ? (vary.includes(across) ? "cell" : "row") : "column";
+    const sharing = asShare && !amount;
+    // Expanded calls can exceed their group's median or worst. Rounding
+    // must not turn a nonzero share into zero or a near match into a tie.
+    const percent = (share, best) => {
+      const rounded = Math.round(share * 100);
+      if (rounded === 0 && share > 0) return "<1%";
+      if (rounded === 100 && !best) return share > 1 ? ">100%" : "<100%";
+      return rounded + "%";
+    };
+    // Unrated rows pass the same filters and search as the table's rows, so a reason shows
+    // only in a cell the reader's filters reach.
+    const query = active.q.trim().toLowerCase();
+    const absentRows = t.gaps
+      ? t.gaps.rows.filter(
+          (r) => r.search.includes(query) && facets.matches(r.axes, active.selection, t.keys),
+        )
+      : [];
+    // A group row's id in the URL (`open`): its heading, its comparability values when split,
+    // its side when split by side; readable, so a shared link says what it opens.
+    const groupId = (key) => {
+      const [value, variant] = facets.variantOf(key);
+      return [value, variant === undefined ? null : withinText(variant), facets.keySide(key)[1]]
+        .filter((part) => part != null)
+        .join(" / ");
+    };
+    // One table per job: document parsers and stream readers never meet in one grid, which would be
+    // mostly blanks with each job's rivals buried under the other's. Where the producer names each
+    // value's kind of work (`valueInfo` `work`: Throughput inputs), the tables are those kinds, in
+    // the field's order: inferred from shared figures (`facets.blocks`), a filter that left one
+    // library split its own JSON Lines figure into a third table, since nothing else linked it to
+    // the documents. Without that fact, split rows sharing no column form separate tables; unsplit,
+    // every row compares, so one table.
+    const rated = (r) => measure?.of(r) != null;
+    const workAxis = [across, down].find((axis) => t.valueInfo[axis]);
+    const infoOf = (r) => t.valueInfo[workAxis]?.(r.axes[workAxis]);
+    // The pivot orders each axis. Only the jobs themselves need ordering here.
+    const all = [...rows, ...absentRows];
+    const parts = workAxis
+      ? [...Map.groupBy(all, (r) => infoOf(r)?.work).values()].sort(
+          (a, b) => byColumn(a, b) || firstRank(a) - firstRank(b),
+        )
+      : split
+        ? facets.blocks(
+            rows.filter(rated),
+            [...rows.filter((r) => !rated(r)), ...absentRows],
+            facets.splitBy(
+              (r) => r.axes[down],
+              (r) => withinOf(t, r),
+            ),
+            (r) => r.axes[across],
+          )
+        : [all];
+    function firstRank(part) {
+      return part.reduce((rank, r) => Math.min(rank, infoOf(r)?.rank ?? Infinity), Infinity);
+    }
+    // Ordered by a column (`by`), the tables and bands holding its figures come first, best figure
+    // first: rows rank only inside their band, so a column empty in the top band would sort rows
+    // nobody sees while its figures stay below.
+    function bestIn(rows) {
+      const figures = rows
+        .filter((r) => [].concat(r.axes[across]).includes(by))
+        .map((r) => measure?.of(r))
+        .filter((v) => v != null);
+      if (!figures.length) return null;
+      return better === "high" ? Math.max(...figures) : Math.min(...figures);
+    }
+    function byColumn(a, b) {
+      // Unsorted (the default view): no figure scan per comparison.
+      if (!by) return 0;
+      const x = bestIn(a),
+        y = bestIn(b);
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return better === "high" ? y - x : x - y;
+    }
+    // The fallback caption (a tab whose columns carry no `work`): the comparability values that tell
+    // a table from the others, only from a field whose values never repeat between tables
+    // (Throughput's Returns; "parse only" is in both jobs, so Work timed names nothing).
+    const valuesIn = (part, k) => new Set(part.filter(rated).map((r) => r.axes[k]));
+    const telling =
+      workAxis || parts.length < 2
+        ? []
+        : withinKeys(t).filter((k) => {
+            const sets = parts.map((part) => valuesIn(part, k));
+            return sets.every((set, i) =>
+              [...set].every((v) => sets.every((other, j) => j === i || !other.has(v))),
+            );
+          });
+    // A column key is the Input value; its words come from the producer (`valueInfo`): a stream
+    // column reads "3.6 KB, 16-char chunks", never its job name.
+    const columnText = (c) => t.valueInfo[across]?.(c)?.label ?? c;
+    // Gathered over every table: the picker's columns, the legend's facts, and the group ids
+    // "Every implementation" opens (a toggle folding one group keeps the others open).
+    const columns = [];
+    const unmeasured = new Set();
+    const groupIds = [];
+    // Whether any cell's figure came from one of ours: the hint explains blue only when shown.
+    let ownFigure = false;
+    // Whether a figure is boxed as the selected row's: the legend names the box only when shown.
+    let boxed = false;
+    // Whether a figure stands alone in its comparison: untinted, the legend says why.
+    let unpeered = false;
+    let sided = false;
+    const absentSet = new Set(absentRows);
+    // `within`: the comparability values every row of one band shares (`values`, field-value
+    // pairs) and their words, once that band is one comparison; undefined on the first pass.
+    const colKey = (r) => r.axes[across];
+    function* draw(part, within) {
+      const rows = part.filter((r) => !absentSet.has(r));
+      const absentRows = part.filter((r) => absentSet.has(r));
+      // One band, one comparison: when a column holds figures of different comparability values
+      // (what the caller gets, delivery: even one JSON Lines column mixes batches and trees), the part becomes one labelled band of rows per value combination, the
+      // commonest first, all under the job's one heading row. Rows interleaved without bands
+      // showed several "bests" per column and shaded against sets the reader could not see.
+      const measured = rows.filter(rated);
+      const perColumn = (k) => {
+        const seen = new Map();
+        for (const r of measured) {
+          const v = r.axes[k];
+          for (const c of [].concat(r.axes[across])) {
+            if (!seen.has(c)) seen.set(c, v);
+            else if (seen.get(c) !== v) return false;
+          }
+        }
+        return true;
+      };
+      const rowFields =
+        split && within === undefined
+          ? vary.filter((k) => k !== across && k !== down && !perColumn(k))
+          : [];
+      if (rowFields.length) {
+        const rowWithin = (r) => rowFields.map((k) => r.axes[k]).join(WITHIN);
+        const counted = (sub) => sub.filter(rated).length;
+        const tables = [...Map.groupBy(part, rowWithin).values()].sort(
+          (a, b) => byColumn(a, b) || counted(b) - counted(a),
+        );
+        // One grid for the whole job: every band draws under the same column headings, at the
+        // same x and width, so an input reads down one column across every comparison. Separate
+        // tables per band laid out on their own: one input sat at different x and widths, and a
+        // band with one column stretched across the window, reading as a filtered view.
+        const columnsOfJob = facets.pivot(rows, {
+          down: () => "",
+          across: colKey,
+          measure: (r) => measure?.of(r),
+          aggregate: fold,
+          better: measure?.better ?? "high",
+          absent: t.gaps && { rows: absentRows, gap: t.gaps.gap },
+          rank: { across: t.order[across] },
+        }).columns;
+        // A band names only the values that tell it from the other bands; a value every band
+        // shares goes once into the caption.
+        const differs = rowFields.filter((k) => new Set(tables.map((s) => s[0].axes[k])).size > 1);
+        const common = rowFields
+          .filter((k) => !differs.includes(k))
+          .map((k) => label(k) + ": " + tables[0][0].axes[k]);
+        const shared = { columns: columnsOfJob, table: null, common, bands: tables.length };
+        for (const sub of tables) {
+          const values = rowFields.map((k) => [k, sub[0].axes[k]]);
+          // Values only on the strip (each names itself: "bun 1.5.0", "JS string"); the field names
+          // sit in its tooltip.
+          const words = differs.map((k) => sub[0].axes[k]).join(" · ");
+          const title = differs.map((k) => label(k) + ": " + sub[0].axes[k]).join("\n");
+          yield* draw(sub, { words, title, values, shared });
+        }
+        return;
+      }
+      yield;
+      // A heading holding both ours and rivals (an Engine "yyjson": the rival and our copy of it)
+      // splits into one row per side (`facets.bySide`), so ours stays visible where a rival leads.
+      // Keep every implementation reachable beside the aggregate, including
+      // a public call that never supplies the group's fastest observation.
+      const grouping = facets.bySide(
+        part,
+        (r) => r.axes[down],
+        (r) => r.side,
+        t.unit
+          ? {
+              unit: (r) => r.axes[t.unit],
+              across: colKey,
+              open: (group) => each || open.includes(groupId(group)),
+            }
+          : undefined,
+      );
+      // Each row's matrix keys, computed once: the pivot and the heading pass below both read them.
+      const keysOf = new Map(part.map((r) => [r, grouping.down(r)]));
+      yield;
+      const m = facets.pivot(rows, {
+        down: (r) => keysOf.get(r),
+        across: colKey,
+        measure: (r) => measure?.of(r),
+        aggregate: fold,
+        better: measure?.better ?? "high",
+        absent: t.gaps && { rows: absentRows, gap: t.gaps.gap },
+        rank: {
+          down: t.order[down],
+          across: t.order[across],
+        },
+      });
+      const shared = within?.shared;
+      // Bands of one job share its table and its column list (`shared`); a later band only adds
+      // its rows.
+      const cols = shared?.columns ?? m.columns;
+      const fresh = !shared?.table;
+      const table = shared?.table ?? el("table", null, "matrix");
+      if (shared) shared.table = table;
+      // The column count sizes the grid's minimum width (`table.matrix` in the stylesheet).
+      table.style.setProperty("--columns", cols.length);
+      yield;
+      // Swapping the axes must leave the job name intact.
+      const caption =
+        infoOf(part[0])?.work ??
+        telling.map((k) => label(k) + ": " + [...valuesIn(rows, k)].join(", ")).join(" · ");
+      // What every row of this table shares, so its shades and outlines read as one comparison.
+      const context = shared
+        ? [parts.length > 1 && caption, ...shared.common]
+        : [parts.length > 1 && caption, within?.words];
+      if (fresh && context.filter(Boolean).length)
+        table.createCaption().textContent = context.filter(Boolean).join(" — ");
+      for (const c of m.columns) if (!columns.includes(c)) columns.push(c);
+      for (const name of m.unmeasured) unmeasured.add(name);
+      // Headings run horizontally and wrap, so a column is as wide as its figures. A compound value
+      // takes two lines, its group spanning the columns that share it ("3.6 KB document" over three
+      // chunk lengths): nine rotated names such as
+      // "stream-34k-c256" cost a tall header and still said nothing a reader knew.
+      const headingOf = (value) => {
+        const info = t.valueInfo[across]?.(value);
+        return { value, group: info?.group, short: info?.short ?? value };
+      };
+      const headings = cols.map(headingOf);
+      // The comparability values this band holds fixed, as data on its rows' group: field names
+      // and their values.
+      const body = table.createTBody();
+      body.dataset.rowFields = (within?.values ?? []).map(([k]) => k).join(",");
+      body.dataset.variant = (within?.values ?? []).map(([, v]) => v).join(WITHIN);
+      if (shared && shared.bands > 1) {
+        const band = body.insertRow();
+        band.className = "comparison";
+        const th = el("th", within.words, "comparison");
+        th.title = within.title;
+        th.colSpan = cols.length + 1;
+        band.append(th);
+      }
+      const thead = fresh ? table.createTHead() : el("thead");
+      const top = thead.insertRow();
+      const twoLines = headings.some((h) => h.group !== undefined);
+      // Compound headers use native column spans.
+      if (!shared && !twoLines && cols.length && !t.valueInfo[across]) {
+        table.classList.add("progressive");
+        table.style.setProperty("--columns", cols.length);
+      }
+      const corner = el("th", label(down) + " \\ " + label(across), "corner");
+      if (twoLines) corner.rowSpan = 2;
+      top.append(corner);
+      const second = twoLines ? thead.insertRow() : null;
+      // A column heading ranks the rows by that column, best first, and a second click restores
+      // the default order: the gesture every row-view heading uses. It was a filter chip, so a
+      // reader clicking it to sort was left a one-column matrix still in name order; keeping one
+      // value stays in the field menu. Same `by` state as the "Order rows" select.
+      const sortHeading = (h) => {
+        const th = el("th");
+        th.dataset.value = h.value;
+        const button = el("button", h.short);
+        button.type = "button";
+        button.title = describe(across, h.value) ?? "";
+        markName(button, sideOfValue(active?.t, across, h.value));
+        button.onclick = () => change({ by: by === h.value ? "" : h.value }, true);
+        if (by === h.value)
+          th.setAttribute("aria-sort", better === "low" ? "ascending" : "descending");
+        th.append(button);
+        return th;
+      };
+      let spanning = null;
+      headings.forEach((h, i) => {
+        if (h.group === undefined) {
+          spanning = null;
+          const th = sortHeading(h);
+          // The column's position: with two heading lines, DOM order is not column order.
+          th.dataset.column = i;
+          if (twoLines) th.rowSpan = 2;
+          top.append(th);
+          return;
+        }
+        if (spanning && headings[i - 1]?.group === h.group) spanning.colSpan += 1;
+        else {
+          spanning = el("th", h.group, "group");
+          top.append(spanning);
+        }
+        const th = sortHeading(h);
+        th.dataset.column = i;
+        second.append(th);
+      });
+      const value = (r, c) => m.cells.get(r + "\0" + c)?.value;
+      // A member row repeats a figure its group row already holds: ranked down a column, the pair
+      // would count twice and outline a lone figure as a best. Columns rank group rows only; a
+      // member shades against its column's best all the same.
+      const parents = m.rows.filter((r) => facets.keyUnit(r) === undefined);
+      const peakOf = facets.peaks(along === "column" ? { ...m, rows: parents } : m, better, along);
+      // Best first on one column with empty cells last, name order, or (the default) grouped by
+      // the columns each row fills, so readers doing one job form one block. Every row of a table
+      // is one comparison, so a ranking never interleaves figures that may not be compared.
+      const ranking = m.columns.includes(by);
+      const ranked = ranking
+        ? m.rows.toSorted((a, b) => {
+            const x = value(a, by),
+              y = value(b, by);
+            if (x == null || y == null) return Number(x == null) - Number(y == null);
+            return better === "high" ? y - x : x - y;
+          })
+        : by === "name"
+          ? m.rows
+          : facets.byCoverage(m);
+      const order = ranked.filter((r) => facets.keyUnit(r) === undefined);
+      // Every row of one heading (its sides) sits together where the first of them falls: the
+      // reader finds a Library by its name, so a split must nest under the heading, never scatter
+      // it among other headings; ours before rival. Not under a column order: there the reader
+      // asked for best first.
+      if (!ranking) {
+        const heading = (r) => facets.variantOf(r)[0];
+        const first = new Map();
+        order.forEach((r, i) => {
+          if (!first.has(heading(r))) first.set(heading(r), i);
+        });
+        const rank = (r) => ["ours", "rival"].indexOf(facets.keySide(r)[1] ?? "");
+        order.sort((x, y) => first.get(heading(x)) - first.get(heading(y)) || rank(x) - rank(y));
+      }
+      // Each open group's members follow its row, in the same order the groups take.
+      const children = Map.groupBy(
+        ranked.filter((r) => facets.keyUnit(r) !== undefined),
+        facets.keyGroup,
+      );
+      const shown = order.flatMap((r) => [r, ...(children.get(r) ?? [])]);
+      if (order.some((r) => facets.keySide(r)[1] !== undefined)) sided = true;
+      // Use the pivot's actual membership, including expanded groups and split sides.
+      const selectedRows = keysOf.get(selected) ?? [];
+      const selectedColumns = selected ? [].concat(colKey(selected)) : [];
+      // Each heading's side: its split side, else the one side every row under it shares (a
+      // Library heading of a rival, the Engine of ours' default parse), else none (a mixed heading
+      // the split left whole because only one side is rated, or a tab without sides).
+      // Gathered in one pass through the keys the pivot itself used (`keysOf`): asking `under` per
+      // heading scanned every row for every matrix row, most of a re-render's time.
+      const heads = new Map();
+      for (const [row, keys] of keysOf)
+        for (const key of keys) {
+          if (!heads.has(key))
+            heads.set(key, { sides: new Set(), kinds: new Set(), word: row.axes[t.side] });
+          heads.get(key).sides.add(row.side);
+          if (t.unitKind) heads.get(key).kinds.add(row.axes[t.unitKind]);
+        }
+      const sideOfHeading = (r) => {
+        const sides = heads.get(r)?.sides;
+        return sides?.size === 1 ? [...sides][0] : undefined;
+      };
+      // The side as the tab's own word (its side field's value on a row under the heading), so a
+      // tag reads like the filter value a click keeps.
+      const sideWord = (r) => (t.side ? heads.get(r)?.word : facets.keySide(r)[1]);
+      // How many implementations each group row folds (`facets.bySide` counts them, rated or
+      // not), and the ids of the groups holding more than one: "Every implementation" opens those.
+      const membersOf = (r) => grouping.members.get(r)?.size ?? 0;
+      groupIds.push(...order.filter((r) => membersOf(r) > 1).map(groupId));
+      if (m.rows.length && !table.isConnected) box.append(table);
+      yield;
+      // A heading split into several rows (per variant, an open group's members) is named once,
+      // on the first of its adjacent rows; the rest carry only their tag, so an open group reads
+      // as one heading over its named implementations. A split by side names every row (below).
+      let previous;
+      for (const r of shown) {
+        const tr = body.insertRow();
+        const th = el("th");
+        const [rowValue, variant] = facets.variantOf(r);
+        // The row's identity as data, since a repeated heading shows no chip to read it from.
+        tr.dataset.heading = rowValue;
+        const unit = facets.keyUnit(r);
+        if (unit !== undefined) tr.dataset.unit = unit;
+        const owner = sideOfHeading(r);
+        markRow(th, owner);
+        // Named on the first of its adjacent rows, and again on each row of a heading split by side
+        // (an engine holding ours and a rival): colour marks ours on every row, so a "Rival" tag
+        // on one split row and none on rival-only rows read as two kinds of rival.
+        if (rowValue !== previous || (unit === undefined && facets.keySide(r)[1] !== undefined)) {
+          const heading = chip(down, rowValue);
+          markName(heading, owner);
+          th.append(heading);
+          // Its languages beside every name: a reader does not know what language each library
+          // is written in, and a name alone gave no hint (the hover says the rest, `aboutValues`).
+          const kinds = heads.get(r)?.kinds;
+          if (
+            t.unitKind &&
+            down !== t.unitKind &&
+            kinds?.size &&
+            !(kinds.size === 1 && kinds.has(rowValue))
+          )
+            th.append(el("span", [...kinds].join(", "), "unit-kind"));
+        }
+        previous = rowValue;
+        const side = facets.keySide(r)[1];
+        // The same row identifies filled, missing and never-owed cells.
+        const rowTitle = [
+          label(down) + " " + rowValue,
+          variant === undefined ? "" : withinText(variant),
+          unit !== undefined ? label(t.unit) + " " + unit : side === undefined ? "" : sideWord(r),
+          label(across),
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        if (unit !== undefined) {
+          // One implementation of an open group: named, in its own side's colour, indented under
+          // the group row whose best it is part of.
+          tr.classList.add("member");
+          const tag = markName(el("span", unit, "side-tag unit"), owner);
+          // What this call does differently from its siblings is in its own description.
+          const about = describe(t.unit, unit);
+          tag.title =
+            (about ? about + "\n" : "") +
+            label(t.unit) +
+            " " +
+            unit +
+            ": one of the implementations the row above folds.";
+          // Its language (`unitKind`) where the group mixes languages: the TypeScript package's
+          // `parse` and the Rust crate's `parse · &str` are different code under one Library.
+          const kinds = heads.get(r)?.kinds;
+          if (kinds?.size && (heads.get(facets.keyGroup(r))?.kinds.size ?? 0) > 1) {
+            const kind = el("span", [...kinds].join(", "), "unit-kind");
+            kind.title = label(t.unitKind);
+            tag.append(kind);
+          }
+          th.append(tag);
+        }
+        // The group spans inputs. Only the cell knows how many calls were measured there.
+        const members = unit === undefined ? membersOf(r) : 0;
+        if (members > 1) {
+          const isOpen = each || open.includes(groupId(r));
+          const toggle = el(
+            "button",
+            // Short: the row label column is the matrix's widest, and every input column needs room.
+            (isOpen ? "▾ " : "▸ ") + members + " calls",
+            "group-toggle",
+          );
+          toggle.type = "button";
+          toggle.setAttribute("aria-expanded", String(isOpen));
+          toggle.title =
+            "This row folds " +
+            members +
+            " implementations (" +
+            label(t.unit) +
+            "). Cells show the " +
+            fold +
+            " for each column. " +
+            (isOpen ? "Hide them." : "List each under this row.");
+          toggle.onclick = () => {
+            const params = new URLSearchParams(location.hash.slice(1));
+            // Folding one group while every group is open keeps the others open.
+            const ids = each ? groupIds : open;
+            const next = isOpen ? ids.filter((id) => id !== groupId(r)) : [...ids, groupId(r)];
+            params.delete("each");
+            params.delete("open");
+            for (const id of next) params.append("open", id);
+            history.replaceState(null, "", "#" + params);
+            render();
+          };
+          th.append(toggle);
+        }
+        tr.append(th);
+        cols.forEach((c) => {
+          const cell = m.cells.get(r + "\0" + c);
+          const title = rowTitle + " " + columnText(c);
+          const td = el("td", null, "heat " + heat);
+          if (cell) {
+            const peak = peakOf(r, c);
+            // A rounded percentage can hide a loss. Decide equality on the stored
+            // figures, including an exact tie at zero where division cannot help.
+            const best = cell.value === peak.best;
+            const share = best ? 1 : facets.shareOfBest(cell.value, peak.best, better);
+            // The only figure in its comparison ranks against nothing: a full shade and an
+            // outline would crown it (a reader alone on an input or in its band).
+            const alone = peak.cells < 2;
+            if (sharing) td.textContent = alone ? "alone" : percent(share, best);
+            else td.textContent = fold === "count" ? fmt(cell.value) : format(cell.value);
+            // A ranked figure never fades to white (floor 0.13): white means only "nothing to
+            // compare with", so a lone best cannot read as its column's loser. `explorer-check.ts`
+            // asserts this floor as its visibility bar: move both together.
+            const tint = 0.13 + 0.87 * Math.max(0, Math.min(1, share));
+            if (!alone) td.style.setProperty("--h", tint.toFixed(3));
+            else if (!sharing) unpeered = true;
+            // The best cell in its comparison is outlined; a largest sum or count is no winner.
+            // A member row's best is its group row's figure, already outlined there.
+            if (!amount && !alone && best && unit === undefined) td.classList.add("top");
+            // The pivot keeps one source for the tooltip. Every tied member
+            // supplies the same extreme, regardless of iteration order.
+            const won =
+              unit !== undefined &&
+              cell.from !== undefined &&
+              m.cells.get(facets.keyGroup(r) + "\0" + c)?.value === cell.value;
+            if (won) td.classList.add("won");
+            // The cell holding the selected row (the one Rows view lists and details), so the
+            // reader sees where their place lies and finds it again after switching back.
+            if (selectedRows.includes(r) && selectedColumns.includes(c)) {
+              td.classList.add("here");
+              boxed = true;
+            }
+            // A best or worst is one row's figure: name that row. Its value of `measure.within`
+            // needs no mention because an axis, a filter or the split row already fixes it.
+            const source = cell.from === undefined ? null : rows[cell.from];
+            // A median or count has no single source. Attribute it only
+            // when the entire heading has one owner.
+            const figureOwner = source?.side ?? owner;
+            markName(td, figureOwner);
+            if (figureOwner === "ours") ownFigure = true;
+            td.title =
+              title +
+              (source
+                ? "\n" +
+                  fold[0].toUpperCase() +
+                  fold.slice(1) +
+                  ": " +
+                  display(source.cells[0]) +
+                  // Rows of several runtimes rank together, so name the one this figure ran on.
+                  (down !== "runtime" && across !== "runtime" && source.axes?.runtime
+                    ? " on " + source.axes.runtime
+                    : "")
+                : "") +
+              (alone
+                ? along === "cell"
+                  ? "\nUnshaded: its " +
+                    label(down) +
+                    " and " +
+                    label(across) +
+                    " make it its own comparison."
+                  : "\nUnshaded: nothing else in this " +
+                    along +
+                    (within ? " of this band" : "") +
+                    " compares with it."
+                : "") +
+              "\n" +
+              cell.count +
+              " row" +
+              (cell.count === 1 ? "" : "s") +
+              " · click to list them";
+            td.onclick = () => {
+              let params = new URLSearchParams(location.hash.slice(1));
+              const keep = (axis, v) =>
+                facets.pick(facets.pick(params, axis, v, "clear"), axis, v, "only");
+              params = keep(down, rowValue);
+              params = keep(across, c);
+              // A cell lists only the rows its figure came from: its band's fixed values too.
+              for (const [k, v] of within?.values ?? []) params = keep(k, v);
+              // A side's cell lists only that side's rows, through the field that names it, and an
+              // implementation's cell only that implementation's rows.
+              if (facets.keySide(r)[1] !== undefined && t.side) params = keep(t.side, sideWord(r));
+              if (unit !== undefined) params = keep(t.unit, unit);
+              params.delete("view");
+              params.delete("id");
+              history.pushState(null, "", "#" + params);
+              render();
+            };
+            // Reachable from the keyboard like every other control that filters.
+            td.tabIndex = 0;
+            td.onkeydown = (e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              td.onclick();
+            };
+          } else {
+            // No figure: say why in the cell, in the shared verdict words, so an unsupported
+            // input, a different result and an untimed call never read as the same blank.
+            const reasons = m.gaps.get(r + "\0" + c);
+            if (reasons) {
+              const top = throughput.VERDICTS[reasons[0].kind];
+              td.className = "gap " + (top?.tone ?? "");
+              // The commonest reason only (`facets` sorts by count); the hover lists every reason when
+              // several readers fold into this cell, and the absence list beside the matrix ranks
+              // unexplained differences first. A "+1" here told nobody anything.
+              td.textContent = top?.short ?? reasons[0].kind;
+              td.title =
+                title +
+                reasons
+                  .map(
+                    ({ kind, why, count, seen }) =>
+                      "\n" +
+                      (throughput.VERDICTS[kind]?.label ?? kind) +
+                      (count > 1 ? " (" + count + " rows)" : "") +
+                      ": " +
+                      why +
+                      // What the run saw: the answer to "differs how?" or "failed with what?".
+                      (seen ?? []).map((s) => "\n  seen: " + s).join(""),
+                  )
+                  .join("");
+            } else {
+              // Hatched "never owed" only where the tab's unmeasured rows are complete (`gaps`);
+              // elsewhere a blank may be a figure that is owed and missing, so it stays a plain,
+              // unhatched blank and says only what is known.
+              td.className = t.gaps ? "none" : "blank";
+              td.title =
+                title +
+                (t.gaps
+                  ? "\nNothing owed: among the rows the filters keep, no record lists this pair."
+                  : "\nNo row here has a figure.");
+            }
+          }
+          tr.append(td);
+        });
+        yield;
+      }
+    }
+    for (const part of parts) yield* draw(part);
+    // The pickers and the legend live outside the scrolling table, so they stay in view while
+    // the reader scrolls a matrix wider or taller than the window.
+    const pickers = $("#matrix-tools");
+    const select = (name, value, options) => {
+      const node = el("select");
+      node.setAttribute("aria-label", name);
+      choices(node, options, value);
+      return node;
+    };
+    const axisOptions = t.axes.map(([key, text]) => [key, text]);
+    const rowsPick = select("Rows", down, axisOptions);
+    rowsPick.onchange = () => change({ down: rowsPick.value }, true);
+    const colsPick = select("Columns", across, axisOptions);
+    colsPick.onchange = () => change({ across: colsPick.value }, true);
+    const foldPick = select(
+      "Cell value",
+      fold,
+      foldsOf(t).map((a) => [
+        a,
+        a === "count" ? "Row count" : a[0].toUpperCase() + a.slice(1) + " " + measure.label,
+      ]),
+    );
+    foldPick.onchange = () => change({ fold: foldPick.value }, true);
+    const byPick = select("Order rows", columns.includes(by) || by === "name" ? by : "", [
+      ["", "Rows grouped by filled columns"],
+      ["name", "Rows by name"],
+      ...columns.map((c) => [c, "Best on " + columnText(c) + " first"]),
+    ]);
+    byPick.onchange = () => change({ by: byPick.value }, true);
+    const showPick = select("Cell text", sharing ? "share" : "", [
+      ["", "Figures"],
+      ["share", "% of best"],
+    ]);
+    showPick.disabled = amount;
+    showPick.onchange = () => change({ show: showPick.value }, true);
+    const swap = el("button", "⇄ Swap", "act");
+    swap.type = "button";
+    swap.onclick = () => change({ down: across, across: down }, true);
+    // Each label travels with its controls: the row wraps between these units, never inside
+    // one, so a narrow window cannot leave "Order" at a line's end and its select on the next.
+    const unit = (name, ...controls) => {
+      const node = el("span", null, "pick fold-body");
+      node.append(el("label", name), ...controls);
+      return node;
+    };
+    // The narrow-window summary names the pivot, so the folded pickers still say what the grid is.
+    const summary = el("button", label(down) + " × " + label(across), "fold-summary");
+    summary.type = "button";
+    summary.setAttribute("aria-expanded", String(pickers.classList.contains("unfolded")));
+    pickers.replaceChildren(
+      summary,
+      unit("Rows", rowsPick, swap),
+      unit("Columns", colsPick),
+      unit("Cells", foldPick, showPick),
+      unit("Order", byPick),
+    );
+    // Every group open at once, or just its aggregate (the default): the full picture is
+    // one choice away, and a single group opens from its own row.
+    if (t.unit) {
+      const eachPick = select("Implementations", each ? "all" : "", [
+        ["", "Group calls"],
+        ["all", "Every implementation"],
+      ]);
+      eachPick.onchange = () => change({ each: eachPick.value, open: null }, true);
+      pickers.append(unit("Show", eachPick));
+    }
+    if (!box.childElementCount)
+      box.append(
+        el(
+          "p",
+          rows.length
+            ? "No row here has a " +
+                measure.label +
+                " figure. Count rows instead, or widen the filters."
+            : "No rows pass the filters. Clear one in the menus above.",
+          "warn",
+        ),
+      );
+    // What the cells mean, each blank kind included, beside the pickers that change them. The
+    // unit line stays in view; the mark key folds under it, since five lines of it pushed the
+    // grid down on every visit. Its open state survives re-renders (`matrixKeyOpen`).
+    const head =
+      (fold === "count"
+        ? "Rows per cell."
+        : fold[0].toUpperCase() +
+          fold.slice(1) +
+          " " +
+          measure.label +
+          " per cell, " +
+          (measure.better === "high" ? "higher" : "lower") +
+          " is better.") +
+      (unmeasured.size ? " No figure: " + [...unmeasured].join(", ") + "." : "");
+    const marks =
+      // One sentence per mark the tables show, in the order a reader meets them; a mark not on
+      // screen gets no sentence.
+      (along === "cell" && !amount
+        ? "Each figure is its own comparison: rows and columns both change what is measured, so none is shaded or outlined."
+        : (amount
+            ? "Darker means larger in each "
+            : "Darker means closer to the best observed in each ") +
+          along +
+          // The scope words follow `split`, the switch that bands the rows: shading and outlines
+          // rank within a band then, and a retyped "of its table" outlived the bands.
+          (split ? " of its band; each band of rows is one comparison, named in its label" : "") +
+          (amount
+            ? "."
+            : ". Outlines show each " +
+              along +
+              "'s leaders" +
+              (split ? " in its band" : "") +
+              ", including ties.") +
+          (unpeered
+            ? " An untinted figure has nothing to compare with" + (split ? " in its band." : ".")
+            : "")) +
+      (t.gaps
+        ? " A word instead of a figure says why there is none (hover for details); a hatched cell: no reader of that row takes that input."
+        : "") +
+      (ownFigure ? " Blue figures are ours." : "") +
+      (boxed ? " A dashed ring marks the row selected in the Rows view." : "") +
+      (sided ? " A name holding ours and rivals has one row per side." : "") +
+      (groupIds.length
+        ? " Expand a group to see its calls." +
+          (fold === "best" || fold === "worst"
+            ? " Underlines mark every call matching the group’s " + fold + "."
+            : "")
+        : "") +
+      " Click a figure to list its rows.";
+    const key = el("details", null, "hint");
+    key.open = matrixKeyOpen;
+    key.ontoggle = () => (matrixKeyOpen = key.open);
+    const line = el("summary", head + " ");
+    line.append(el("span", "How to read the marks", "act"));
+    key.append(line, el("p", marks));
+    pickers.append(key);
+  }
+</script>

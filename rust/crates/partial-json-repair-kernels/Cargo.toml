@@ -1,0 +1,37 @@
+[package]
+name = "partial-json-repair-kernels"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Byte kernels for partial-json-repair: how far a string body, whitespace or digit run extends, and 64-byte class bitmaps."
+
+[features]
+# Off by default so the crate builds under `forbid(unsafe_code)`. The core crate leaves it off: no
+# unsafe tier has yet beaten the safe arrays in a paired whole-parse A/B (see each backend's doc).
+# Every unsafe backend (NEON, SSE2, AVX2) compiles only under this feature.
+simd = []
+# NEON stage 1 of the structural index (`stage1_masks`, `stage1_masks_with`) and up to sixteen digits
+# of a number at once (`leading_digits`), the end of a string (`string_stop`) and the counts of lines
+# and UTF-16 units (`newlines`, `utf16_units`), with every other kernel on its safe tier. Separate from
+# `simd` because the tiers are judged per kernel: stage 1
+# measured 1.5 against 5.2 instructions per byte for the safe tier on an Apple M4, and converting a
+# string of 1 KB took half the instructions with `string_stop`. The core crate turns it on for aarch64.
+simd-index = []
+# UTF-8 validation (`utf8_text`) by `simdutf8`, the validator sonic-rs runs: `ours:transcript/1024` read
+# 5.82/B on it against 5.93/B on our own NEON lookup check, so it is the one validator here.
+simd-utf8 = ["dep:simdutf8"]
+# NEON JSON string escaping alone (`escape_into`), judged as its own tier like `simd-index`.
+escape-neon = []
+# Runtime CPU detection for AVX2 needs `std::is_x86_feature_detected!` and `std::sync::OnceLock`.
+std = []
+
+[dependencies]
+simdutf8 = { version = "0.1.5", optional = true }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

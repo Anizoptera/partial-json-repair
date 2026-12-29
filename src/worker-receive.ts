@@ -1,28 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Restore caller-side values and stop causes after structured clone has crossed the worker boundary.
-import type { ExactNumber } from "./exact-number";
+import type { AzaJsonExactNumber } from "./exact-number";
 import type { WorkerEnvelope } from "./worker-message";
 import type { Outcome } from "./parser-outcome";
 import { recovered } from "./parser-outcome";
-import type { AbortedFailure, Cut, RepairFailure, SignalFailure } from "./types";
+import type {
+  AzaJsonAbortedFailure,
+  AzaJsonCut,
+  AzaJsonLimited,
+  AzaJsonRepairFailure,
+  AzaJsonSignalFailure,
+} from "./types";
 
 export const restoreWorkerStop = (
   value: unknown,
-  stopped: AbortedFailure | SignalFailure | undefined,
+  stopped: AzaJsonAbortedFailure | AzaJsonSignalFailure | undefined,
 ): unknown => {
   if (stopped === undefined) return value;
   // Only library-produced outcomes reach this seam. Projected success must request the worker's
   // retained source recovery before reaching it; text and spans are not recovered source values.
   const result = value as Outcome<
     unknown,
-    RepairFailure | AbortedFailure | SignalFailure,
-    { cut?: Cut }
+    AzaJsonRepairFailure | AzaJsonAbortedFailure | AzaJsonSignalFailure,
+    { cut?: AzaJsonCut; limited?: readonly AzaJsonLimited[] }
   >;
   if (result.ok)
     return {
       ok: false,
-      failure: { ...stopped, recovered: recovered(result.value, result.cut) },
+      failure: { ...stopped, recovered: recovered(result.value, result.cut, result.limited) },
       ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
     };
   if (result.failure.kind !== "aborted") return value;
@@ -32,7 +38,7 @@ export const restoreWorkerStop = (
 
 export const restoreWorkerValue = (
   envelope: WorkerEnvelope,
-  numberType: typeof ExactNumber,
+  numberType: typeof AzaJsonExactNumber,
   deferred?: object[],
 ): unknown => {
   // Use the caller's constructor to initialize its brand even in a fresh receiver. One instance

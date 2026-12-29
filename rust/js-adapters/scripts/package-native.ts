@@ -5,7 +5,7 @@
 
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { NATIVE_TARGETS, nativeTargetsForHost } from "../../src/native-targets";
+import { NATIVE_TARGETS, nativeTargetsForHost } from "../src/native-targets";
 
 type Manifest = {
   readonly license: string;

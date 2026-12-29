@@ -9,7 +9,7 @@ struct Configuration: Decodable {
     let url: String
     let library: String?
     let calls: Int
-    let interval: Int
+    let batches: [Int]
     let operationMs: Int
 }
 struct ProbeError: Error { let message: String }
@@ -68,12 +68,9 @@ func measure(_ config: Configuration) throws -> [String: Any] {
     if let library = config.library {
         let name = String(data: try JSONSerialization.data(withJSONObject: library, options: .fragmentsAllowed), encoding: .utf8)!
         _ = try evaluate("return subject.select(\(name))")
-        var completed = 0
-        while completed < config.calls {
-            let count = completed == 0 ? 1 : min(config.interval, config.calls - completed)
+        for count in config.batches {
             _ = try evaluate("return subject.advance(\(count))")
             peak = max(peak, try rss())
-            completed += count
         }
         guard let valid = try evaluate("return subject.validate(\(config.calls))") as? Bool, valid else {
             throw ProbeError(message: "Wrong final value or parse count: \(library)")

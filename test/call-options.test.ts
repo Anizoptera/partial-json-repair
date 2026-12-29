@@ -3,7 +3,7 @@
 /** Per-call settings must change one operation without reconfiguring another consumer. */
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
-import type { ParserOptions } from "../src/index";
+import type { AzaJsonParserOptions } from "../src/index";
 import {
   findJsonSpan,
   createStreamParser,
@@ -32,7 +32,8 @@ const nonenumerable = <Options extends object>(options: Options): Options => {
 it("honors nonenumerable limits through constructors, wrappers and per-call overrides", async () => {
   const input = '{"a":[1]}';
   const options = nonenumerable({ maxDepth: 1 });
-  const failure = { ok: false, failure: { kind: "limit-reached", resource: "depth" } };
+  // The cut drops `a`, which only a honoured `maxDepth: 1` does.
+  const failure = { ok: true, value: {} };
   expect(parse(input, options)).toMatchObject(failure);
   expect(parse(input, initParser(options))).toMatchObject(failure);
   expect(parse(input, initParser(), options)).toMatchObject(failure);
@@ -97,23 +98,24 @@ it("refuses null execution instead of silently choosing automatic execution", as
 });
 
 it.each(["maxDepth", "maxScalar", "maxErrors", "maxBuffer", "maxRetained"] as const)(
-  "refuses a null %s instead of silently replacing the requested bound",
+  "treats a null %s as unset, as an omitted option is",
   async (field) => {
-    const options = { [field]: null } as never;
-    const defaults: ParserOptions = { [field]: 1 };
-    const expected = { kind: "invalid-options", field, reason: "positive-integer" };
-    for (const call of [
-      () => parse("[[1]]", options),
-      () => initParser(options),
-      () => parse("[[1]]", initParser(defaults), options),
-      () => createStreamParser(options),
-    ])
-      expect(configurationCause(call)).toEqual(expected);
-    expect(
-      await rejectedCause(parseAsync("[[1]]", { execution: auto, [field]: null } as never)),
-    ).toEqual(expected);
+    // `null` means absent on every public input (src/AGENTS.md): callers get it from JSON and
+    // databases, and an unset limit runs at its cap, so nothing a caller asked for is lost.
+    const options = { [field]: null } as AzaJsonParserOptions;
+    expect(parse("[[1]]", options)).toMatchObject({ ok: true, value: [[1]] });
+    expect(parse("[[1]]", initParser(options))).toMatchObject({ ok: true, value: [[1]] });
+    createStreamParser(options).close();
+    expect(await parseAsync("[[1]]", { execution: auto, ...options })).toMatchObject({ ok: true });
   },
 );
+
+it("keeps a configured limit under a null override, as under an omitted one", () => {
+  const shallow = initParser({ maxDepth: 1, diagnostics });
+  const cut = parse("[[1]]", shallow, { maxDepth: null });
+  expect(cut).toMatchObject({ ok: true, value: [] });
+  expect(cut.diagnostics?.repairs.map((r) => r.kind)).toEqual(["depth-cut"]);
+});
 
 it("overrides a recovery flag for one call without changing the configured parser", () => {
   const parser = initParser({ diagnostics });
@@ -128,7 +130,7 @@ it("keeps the parser's setting when a call passes `undefined` for it, sync and a
   // limit to the package default; that loosened `maxDepth: 1` to 512 and parsed `[[1]]`.
   // A JavaScript caller, or TypeScript without `exactOptionalPropertyTypes`, can pass `undefined`.
   const unset = { maxDepth: undefined } as never;
-  const depth = { ok: false, failure: { kind: "limit-reached", resource: "depth" } };
+  const depth = { ok: true, value: [] };
   expect(parse("[[1]]", initParser({ maxDepth: 1 }), unset)).toMatchObject(depth);
   const asyncParser = initAsyncParser({ execution: auto, maxDepth: 1 });
   expect(await parseAsync("[[1]]", asyncParser, unset)).toMatchObject(depth);
@@ -171,7 +173,7 @@ it("uses the same effective options for every one-shot verb", () => {
   } as const;
   const built = initParser(base);
   const input = '{"a":[1,],"b":2}';
-  const cases: ParserOptions[] = [
+  const cases: AzaJsonParserOptions[] = [
     { recover: {}, diagnostics: false },
     { select: select([["a"]]), locations },
     { skip: skip([["b"]]), diagnostics: diagnostics({ scope: "all" }) },
@@ -193,7 +195,7 @@ it("throws on invalid overrides before reading input", () => {
   // A detached byte buffer cannot be read; the configuration error must take precedence.
   const input = new Uint8Array([49]);
   structuredClone(input.buffer, { transfer: [input.buffer] });
-  const refused = { kind: "invalid-options", field: "maxDepth", reason: "positive-integer" };
+  const refused = { kind: "invalid-options", field: "maxDepth", reason: "limit" };
   expect(configurationCause(() => parse(input, built, { maxDepth: 0 }))).toEqual(refused);
   expect(configurationCause(() => repair(input, built, { maxDepth: 0 }))).toEqual(refused);
   expect(configurationCause(() => findJsonSpan(input, built, { maxDepth: 0 }))).toEqual(refused);
@@ -218,7 +220,7 @@ it("refuses options that are not a plain object instead of reading them as none"
   ])
     expect(configurationCause(() => parse("[[1]]", options as never))).toEqual(notObject);
   // Plain from another realm, and with no prototype at all, are still options.
-  const depthOne = { ok: false, failure: { kind: "limit-reached", resource: "depth" } };
+  const depthOne = { ok: true, value: [] };
   expect(parse("[[1]]", runInNewContext("({ maxDepth: 1 })") as never)).toMatchObject(depthOne);
   const bare = Object.assign(Object.create(null) as object, { maxDepth: 1 });
   expect(parse("[[1]]", bare as never)).toMatchObject(depthOne);
@@ -249,10 +251,7 @@ it("reports resolved settings that callers cannot rewrite", async () => {
     }
     expect(settings.maxDepth).toBe(2);
   }
-  expect(parse("[[[1]]]", sync)).toMatchObject({ ok: false, failure: { kind: "limit-reached" } });
-  expect(await parseAsync("[[[1]]]", asyncParser)).toMatchObject({
-    ok: false,
-    failure: { kind: "limit-reached" },
-  });
+  expect(parse("[[[1]]]", sync)).toMatchObject({ ok: true, value: [[]] });
+  expect(await parseAsync("[[[1]]]", asyncParser)).toMatchObject({ ok: true, value: [[]] });
   asyncParser.close();
 });

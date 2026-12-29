@@ -4,22 +4,36 @@
 
 import { Reader } from "./engine-wire-reader";
 import type { EngineOutcome } from "./engine-wire-reader";
+import type { EngineOperation } from "./engine-request";
 import type {
-  AbortedFailure,
-  ConfigurationFailure,
-  EngineBoundaryFailure,
-  Match,
-  ParseFailure,
-  RepairFailure,
-  Result,
-  Snapshot,
-  SnapshotFailure,
-  Span,
-  StreamFailure,
-  StreamSummary,
-  Value,
-} from "./types";
-export type { EngineBoundaryFailure } from "./types";
+  AzaJsonAbortedFailure as AbortedFailure,
+  AzaJsonConfigurationFailure as ConfigurationFailure,
+  AzaJsonMatch as Match,
+  AzaJsonParseFailure as ParseFailure,
+  AzaJsonRepairFailure as RepairFailure,
+  AzaJsonResult as Result,
+  AzaJsonSnapshot as Snapshot,
+  AzaJsonSnapshotFailure as SnapshotFailure,
+  AzaJsonSpan as Span,
+  AzaJsonStreamFailure as StreamFailure,
+  AzaJsonStreamSummary as StreamSummary,
+  AzaJson as Value,
+} from "../../../src/types";
+
+// A corrupt transport is distinct from damaged JSON recovered by the core.
+export type EngineBoundaryFailure = {
+  readonly kind: "engine-protocol-failed";
+  readonly reason: "invalid-boundary" | "internal-failure" | "malformed-response";
+};
+
+/**
+ * Only `configureResolved` can refuse a setting with no matching field or repair bit.
+ * Dropping it would silently run the wrong call.
+ */
+export type EngineUnsupportedOption = {
+  readonly kind: "engine-unsupported-option";
+  readonly option: string;
+};
 
 export type EngineParseOutcome = EngineOutcome<
   Value,
@@ -33,29 +47,73 @@ export type EngineSpanOutcome = EngineOutcome<
   Span | readonly Match<Span>[],
   ParseFailure | AbortedFailure | EngineBoundaryFailure
 >;
-export type EngineStreamOutcome = EngineOutcome<unknown, StreamFailure | EngineBoundaryFailure>;
+export type EngineStreamOutcome = EngineOutcome<
+  unknown,
+  StreamFailure | ConfigurationFailure | EngineBoundaryFailure | EngineUnsupportedOption
+>;
 export type EngineStreamItem = EngineStreamOutcome | StreamSummary;
+export type EngineStreamState = { closed: boolean };
+export type EngineOperationStep =
+  | { readonly kind: "checkpoint" }
+  | { readonly kind: "complete" }
+  | {
+      readonly kind: "item";
+      readonly outcome: EngineParseOutcome | EngineRepairOutcome | EngineSpanOutcome;
+      readonly complete: boolean;
+    };
+const STREAM_FINISHED = 0x80;
 export type EngineSnapshotOutcome = Result<
   Snapshot | undefined,
   SnapshotFailure | EngineBoundaryFailure
 >;
 
+export type EngineStopOutcome = Extract<EngineParseOutcome, { ok: false }> & {
+  readonly failure: AbortedFailure | EngineBoundaryFailure;
+};
+
+/** A stop must be an aborted receipt, never a view or a successfully finalized value. */
+export const decodeEngineStopResponse = (
+  bytes: Uint8Array,
+  context = DEFAULT_ENGINE_DECODE_CONTEXT,
+): EngineStopOutcome => {
+  const stopped = decodeEngineResponse(bytes, context);
+  return !stopped.ok && stopped.failure.kind === "aborted"
+    ? { ...stopped, failure: stopped.failure }
+    : malformed();
+};
+
 export type EngineDecodeContext = {
   readonly nullPrototype: boolean;
+  /** The caller's `locations`: an outcome keeps its own span only when asked (Rust also computes it for selections, whose matches need spans). */
+  readonly locations: boolean;
   readonly selected: boolean;
 };
 
 export const DEFAULT_ENGINE_DECODE_CONTEXT: EngineDecodeContext = {
   nullPrototype: false,
+  locations: false,
   selected: false,
 };
+
+// Stream values are unbounded; decoded selection metadata identifies matches without revalidating data.
+export const isEngineMatch = (value: unknown): value is Match =>
+  typeof value === "object" &&
+  value !== null &&
+  "valueIndex" in value &&
+  typeof value.valueIndex === "number" &&
+  "value" in value &&
+  "path" in value &&
+  Array.isArray(value.path) &&
+  "selectors" in value &&
+  Array.isArray(value.selectors) &&
+  "span" in value;
 
 export const decodeEngineResponse = (
   bytes: Uint8Array,
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
 ): EngineParseOutcome => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
     const outcome = readOutcome(reader);
     if (!reader.done()) throw new RangeError("trailing response bytes");
@@ -70,7 +128,7 @@ export const decodeEngineManyResponse = (
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
 ): readonly EngineParseOutcome[] => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
     reader.expect(6);
     const outcomes: EngineParseOutcome[] = [];
@@ -83,20 +141,62 @@ export const decodeEngineManyResponse = (
   }
 };
 
+// Read 4 appends terminal state to the existing outcome frame, so its payload codec stays shared.
+export const decodeEngineOperationResponse = (
+  bytes: Uint8Array,
+  operation: EngineOperation,
+  context: EngineDecodeContext,
+  state: EngineStreamState,
+): EngineOperationStep => {
+  const failed = (): EngineOperationStep => {
+    state.closed = true;
+    return { kind: "item", outcome: malformed(), complete: true };
+  };
+  const terminal = bytes.at(-1);
+  if (bytes.length < 3 || (terminal !== 0 && terminal !== 1)) return failed();
+  const frame = bytes.subarray(0, -1);
+  const complete = terminal === 1;
+  if (frame[1] === 6) {
+    const items = decodeEngineManyResponse(frame, context);
+    if (items.length === 0) {
+      state.closed = complete;
+      return { kind: complete ? "complete" : "checkpoint" };
+    }
+    const outcome = items[0];
+    if (operation !== "parseMany" || items.length !== 1 || outcome === undefined) return failed();
+    state.closed = complete || (!outcome.ok && outcome.failure.kind === "engine-protocol-failed");
+    return { kind: "item", outcome, complete: state.closed };
+  }
+  if (operation === "parseMany" || !complete) return failed();
+  const outcome =
+    operation === "repair"
+      ? decodeEngineRepairResponse(frame, context)
+      : operation === "findJsonSpan"
+        ? decodeEngineSpanResponse(frame, context)
+        : decodeEngineResponse(frame, context);
+  state.closed = true;
+  return { kind: "item", outcome, complete: true };
+};
+
 export const decodeEngineStreamResponse = (
   bytes: Uint8Array,
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
-): readonly EngineStreamItem[] => {
+  state?: EngineStreamState,
+): EngineStreamItem[] => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
-    reader.expect(6);
+    const batch = reader.byte();
+    if ((batch & ~STREAM_FINISHED) !== 6) throw new RangeError("invalid stream batch");
     const outcomes: EngineStreamItem[] = [];
     const count = reader.length();
     for (let i = 0; i < count; i++) outcomes.push(readStreamOutcome(reader.byte(), reader));
     if (!reader.done()) throw new RangeError("trailing response bytes");
+    // Publish control state only after validating the complete response; payload arrays are owned.
+    if (state !== undefined) state.closed = (batch & STREAM_FINISHED) !== 0;
     return outcomes;
   } catch {
+    if (state !== undefined) state.closed = true;
     return [malformed()];
   }
 };
@@ -106,7 +206,7 @@ export const decodeEngineRepairResponse = (
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
 ): EngineRepairOutcome => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
     const tag = reader.byte();
     let outcome: EngineRepairOutcome;
@@ -119,8 +219,7 @@ export const decodeEngineRepairResponse = (
       const value = reader.value();
       if (typeof value !== "string") throw new RangeError("repair response is not text");
       outcome = reader.success(value);
-    } else if (tag === 7) outcome = reader.failed(reader.nonJsonValue());
-    else {
+    } else {
       const parsed = readConfiguredParseOutcome(tag, reader);
       if (parsed.ok) throw new RangeError("invalid repair success tag");
       outcome = parsed;
@@ -137,7 +236,7 @@ export const decodeEngineSpanResponse = (
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
 ): EngineSpanOutcome => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
     const tag = reader.byte();
     let outcome: EngineSpanOutcome;
@@ -180,7 +279,7 @@ export const decodeEngineSnapshotResponse = (
   context = DEFAULT_ENGINE_DECODE_CONTEXT,
 ): EngineSnapshotOutcome => {
   try {
-    const reader = new Reader(bytes, context.nullPrototype);
+    const reader = new Reader(bytes, context.nullPrototype, context.locations);
     reader.expect(1);
     const tag = reader.byte();
     let outcome: EngineSnapshotOutcome;
@@ -215,21 +314,17 @@ const readConfiguredParseOutcome = (tag: number, reader: Reader): EngineParseOut
 const readParseOutcome = (tag: number, reader: Reader): EngineParseOutcome => {
   if (tag === 0) return reader.success(reader.value());
   if (tag === 1) return reader.failed({ kind: "no-json-found" });
-  if (tag === 2) {
-    const encoding = ["utf-16be", "utf-16le", "utf-32be", "utf-32le"] as const;
-    const selected = encoding[reader.byte()];
-    if (selected === undefined) throw new RangeError("invalid encoding tag");
-    return reader.failed({ kind: "unsupported-encoding", encoding: selected });
-  }
   if (tag === 3) return reader.failed(reader.limit());
   if (tag === 4) {
-    if (reader.byte() > 6) throw new RangeError("invalid boundary reason");
+    if (reader.byte() > 7) throw new RangeError("invalid boundary reason");
     return { ok: false, failure: { kind: "engine-protocol-failed", reason: "invalid-boundary" } };
   }
   if (tag === 5)
     return { ok: false, failure: { kind: "engine-protocol-failed", reason: "internal-failure" } };
   throw new RangeError("invalid outcome tag");
 };
+
+const SCALAR_KINDS = ["string", "number", "literal"] as const;
 
 const readStreamOutcome = (tag: number, reader: Reader): EngineStreamItem => {
   if (tag === 10) return reader.failed({ kind: "stream-closed" });
@@ -242,21 +337,31 @@ const readStreamOutcome = (tag: number, reader: Reader): EngineStreamItem => {
     for (let i = 0; i < count; i++) unmatched.push(reader.length());
     return { kind: "summary", complete, roots, matches, unmatched };
   }
-  if (tag === 15) {
+  if (tag === 15 || tag === 21) {
     const id = reader.length();
     const valueIndex = reader.length();
     const path = reader.path();
     const selectors: number[] = [];
     const count = reader.length();
     for (let i = 0; i < count; i++) selectors.push(reader.length());
-    const scalar = ["string", "number", "literal"] as const;
-    const kind = scalar[reader.byte()];
+    if (tag === 21) return reader.success({ kind: "start", id, valueIndex, path, selectors });
+    const kind = SCALAR_KINDS[reader.byte()];
     if (kind === undefined) throw new RangeError("invalid fragment scalar tag");
     return reader.success({ kind: "start", id, valueIndex, path, selectors, scalar: kind });
   }
   if (tag === 16)
     return reader.success({ kind: "data", id: reader.length(), text: reader.stringValue() });
-  if (tag === 17) return reader.success({ kind: "end", id: reader.length(), span: reader.span() });
+  if (tag === 17 || tag === 22) {
+    const id = reader.length();
+    const span = reader.span();
+    const complete = reader.boolean();
+    if (tag === 17) return reader.success({ kind: "end", id, span, complete });
+    const scalarTag = reader.byte();
+    const kind = SCALAR_KINDS[scalarTag - 1];
+    if (scalarTag > 3 || (scalarTag === 0 && complete))
+      throw new RangeError("invalid fragment end scalar tag");
+    return reader.success({ kind: "end", id, span, scalar: kind ?? "missing", complete });
+  }
   const outcome = readExtendedOutcome(tag, reader);
   return outcome;
 };

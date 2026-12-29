@@ -156,6 +156,82 @@ const nonAscii = (text: string): boolean => {
   return false;
 };
 
+/** A function's name: a declaration, or a variable holding an arrow or function expression. */
+const functionName = (node: ts.Node): string | undefined => {
+  if (ts.isFunctionDeclaration(node)) return node.name?.text;
+  if (
+    ts.isVariableDeclaration(node) &&
+    ts.isIdentifier(node.name) &&
+    node.initializer !== undefined &&
+    (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+  ) {
+    return node.name.text;
+  }
+  return undefined;
+};
+
+/** Whether the function's statement starts with a `// recursion bounded: <why>` comment. */
+const bounded = (source: ts.SourceFile, node: ts.Node | undefined): boolean => {
+  if (node === undefined) return false;
+  const statement = ts.isVariableDeclaration(node) ? node.parent.parent : node;
+  const comments = ts.getLeadingCommentRanges(source.text, statement.getFullStart()) ?? [];
+  return comments.some(({ pos, end }) =>
+    source.text.slice(pos, end).includes("recursion bounded:"),
+  );
+};
+
+/**
+ * Recursion over input or schema depth costs one host stack frame per level, so deep enough input
+ * throws `RangeError` instead of answering (`src/AGENTS.md` "No function recurses"). The schema
+ * walks recursed for exactly that reason while the rule existed only as prose, and the cycles were
+ * mutual (`check` → `fits` → `check`), so a self-call test alone would miss them. This builds the
+ * file's call graph of named functions (a call inside a callback counts for the named function around
+ * it) and reports every cycle. Names are matched within one file; a cycle across modules is not seen.
+ * A cycle whose depth does not grow with input (re-reading one byte, a retry after `await`) is lawful
+ * and the graph cannot tell it apart, so its function carries a leading `// recursion bounded: <why>`
+ * comment stating the bound, for a reviewer to check.
+ */
+const recursion = (source: ts.SourceFile, at: (node: ts.Node, message: string) => void): void => {
+  const calls = new Map<string, Set<string>>();
+  const declared = new Map<string, ts.Node>();
+  const walk = (node: ts.Node, owner: string | undefined): void => {
+    const name = functionName(node);
+    if (name !== undefined) {
+      declared.set(name, node);
+      calls.set(name, calls.get(name) ?? new Set());
+    }
+    const current = name ?? owner;
+    if (current !== undefined && ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      calls.get(current)?.add(node.expression.text);
+    }
+    // Braced: `forEachChild` stops at the first callback that returns a truthy value.
+    ts.forEachChild(node, (child) => {
+      walk(child, current);
+    });
+  };
+  walk(source, undefined);
+  const done = new Set<string>();
+  const onPath: string[] = [];
+  const search = (name: string): void => {
+    const loop = onPath.indexOf(name);
+    if (loop !== -1) {
+      const cycle = [...onPath.slice(loop), name];
+      if (cycle.some((member) => bounded(source, declared.get(member)))) return;
+      at(
+        declared.get(name) ?? source,
+        `recursion ${cycle.join(" → ")} — deep input would throw RangeError; walk with an explicit stack of frames (src/AGENTS.md "No function recurses")`,
+      );
+      return;
+    }
+    if (done.has(name) || !declared.has(name)) return;
+    onPath.push(name);
+    for (const callee of calls.get(name) ?? []) search(callee);
+    onPath.pop();
+    done.add(name);
+  };
+  for (const name of declared.keys()) search(name);
+};
+
 const problems: string[] = [];
 let files = 0;
 
@@ -214,6 +290,7 @@ for (const entry of readdirSync(SRC, { recursive: true, withFileTypes: true })) 
     ts.forEachChild(node, visit);
   };
   visit(source);
+  recursion(source, at);
   if (!IMPORT_EFFECT_ENTRIES.has(entry.name))
     for (const st of source.statements) importWork(st, at);
 }
@@ -234,5 +311,5 @@ if (problems.length > 0) {
   process.exit(1);
 }
 console.log(
-  `invariants: no \`export *\`, no regex, no import-time work, no non-ASCII literal, over ${files} files in src/`,
+  `invariants: no \`export *\`, no regex, no import-time work, no non-ASCII literal, no unmarked recursion, over ${files} files in src/`,
 );

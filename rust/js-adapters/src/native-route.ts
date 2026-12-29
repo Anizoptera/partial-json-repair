@@ -4,11 +4,14 @@
 
 import { loadBunFfi } from "./bun-ffi";
 import { loadDenoFfi } from "./deno-ffi";
-import { NativeEngine } from "./native-engine";
+import { NativeEngine, rejectStartup } from "./native-engine";
 import type { NativeEngineLoadFailure } from "./native-engine";
 import { loadNodeFfi } from "./node-ffi";
 import { nativeTargetsForHost } from "./native-targets";
-import type { Result } from "./types";
+import { EngineLadder } from "./engine-ladder";
+import type { EngineCarrier } from "./engine-ladder";
+import type { WasmEngine } from "./wasm-engine";
+import type { AzaJsonResult as Result } from "../../../src/types";
 
 type HostProcess = {
   readonly arch?: string;
@@ -26,6 +29,12 @@ type NativeLoaders<Candidate extends ClosableNativeCandidate> = {
   readonly bunFfi: (url: URL) => Result<Candidate, NativeEngineLoadFailure>;
   readonly denoFfi: (url: URL) => Result<Candidate, NativeEngineLoadFailure>;
   readonly nodeFfi: (url: URL) => Result<Candidate, NativeEngineLoadFailure>;
+};
+type NativeCarrier = keyof NativeLoaders<NativeEngine>;
+const carrierOrder: Readonly<Record<NativeHost, readonly NativeCarrier[]>> = {
+  node: ["napi", "nodeFfi"],
+  bun: ["bunFfi", "napi"],
+  deno: ["denoFfi", "napi"],
 };
 
 export const selectNativeCandidate = <Candidate extends ClosableNativeCandidate>(
@@ -45,16 +54,18 @@ export const selectNativeCandidate = <Candidate extends ClosableNativeCandidate>
       continue;
     }
     if (!loaded.ok) {
+      if (loaded.failure.reason === "teardown") return loaded;
       failure = loaded.failure;
       continue;
     }
-    if (accepts(loaded.value)) return loaded;
-    if (!loaded.value.close())
-      return {
-        ok: false,
-        failure: { kind: "native-engine-load-failed", reason: "teardown" },
-      };
-    failure = { kind: "native-engine-load-failed", reason: "initialization" };
+    try {
+      if (accepts(loaded.value)) return loaded;
+      failure = { kind: "native-engine-load-failed", reason: "initialization" };
+    } catch (cause) {
+      failure = { kind: "native-engine-load-failed", reason: "initialization", cause };
+    }
+    const rejected = rejectStartup(loaded.value, failure);
+    if (rejected.failure.reason === "teardown") return rejected;
   }
   return { ok: false, failure };
 };
@@ -70,21 +81,10 @@ export const loadNativeFrom = <Candidate extends ClosableNativeCandidate>(
       ok: false,
       failure: { kind: "native-engine-load-failed", reason: "target" },
     };
-  const routeLoaders =
-    host === "node"
-      ? [
-          (artifact: NativeArtifact) => loaders.napi(artifact.specifier),
-          (artifact: NativeArtifact) => loaders.nodeFfi(artifact.url),
-        ]
-      : host === "bun"
-        ? [
-            (artifact: NativeArtifact) => loaders.bunFfi(artifact.url),
-            (artifact: NativeArtifact) => loaders.napi(artifact.specifier),
-          ]
-        : [
-            (artifact: NativeArtifact) => loaders.denoFfi(artifact.url),
-            (artifact: NativeArtifact) => loaders.napi(artifact.specifier),
-          ];
+  const routeLoaders = carrierOrder[host].map(
+    (name) => (artifact: NativeArtifact) =>
+      name === "napi" ? loaders.napi(artifact.specifier) : loaders[name](artifact.url),
+  );
   return selectNativeCandidate(
     routeLoaders.flatMap((load) => artifacts.map((artifact) => () => load(artifact))),
     accepts,
@@ -159,3 +159,42 @@ export const loadNative = (): Result<NativeEngine, NativeEngineLoadFailure> => l
 /** Load the first native route that can run controlled work away from the host event loop. */
 export const loadNativeBackground = (): Result<NativeEngine, NativeEngineLoadFailure> =>
   load((engine) => engine.supportsAsyncRoute());
+
+let processCarriers: readonly EngineCarrier<NativeCarrier>[] | undefined;
+
+export const createNativeLadder = (
+  loadWasm: () => ReturnType<typeof WasmEngine.load>,
+  forced?: NativeCarrier | "wasm",
+): EngineLadder<NativeCarrier | "wasm"> => {
+  // Stable loader identities share demotion across configurations and parser instances. Native
+  // package resolution remains inside the selected loader; a forced WASM call performs none.
+  const portable: EngineCarrier<"wasm"> = { name: "wasm", load: loadWasm };
+  if (forced === "wasm") return new EngineLadder([portable], forced);
+  // Hosts without native discovery retain the portable route without probing packages.
+  if (forced === undefined && !("process" in globalThis)) return new EngineLadder([portable]);
+  if (processCarriers === undefined) {
+    // Host metadata is optional native discovery, never a reason to lose portable recovery.
+    const packages = (() => {
+      try {
+        return { ok: true, value: installedNativePackages() } as const;
+      } catch (cause) {
+        return {
+          ok: false,
+          failure: { kind: "native-engine-load-failed", reason: "target", cause },
+        } as const;
+      }
+    })();
+    processCarriers = carrierOrder[host()].flatMap((name) =>
+      packages.ok
+        ? packages.value.map((specifier) => ({
+            name,
+            load: () =>
+              name === "napi"
+                ? loaders.napi(specifier)
+                : loaders[name](new URL(import.meta.resolve(specifier))),
+          }))
+        : [{ name, load: () => packages }],
+    );
+  }
+  return new EngineLadder([...processCarriers, portable], forced);
+};

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { CleanupFailure } from "./types";
+import type { AzaJsonCleanupFailure } from "./types";
 import type { WorkerChannel, WorkerLike } from "./worker-message";
 
 // Startup, active calls and termination share one lifetime; failed release retains ownership.
@@ -20,7 +20,7 @@ export type Host = {
   readonly thread: OwnedWorker;
 };
 export type WorkerFailure = "failed" | "unsupported";
-export type StartupResult = Host | WorkerFailure | CleanupFailure;
+export type StartupResult = Host | WorkerFailure | AzaJsonCleanupFailure;
 export type Startup = {
   readonly kind: "starting";
   readonly result: Promise<StartupResult>;
@@ -31,6 +31,6 @@ export type Startup = {
 export type Termination = {
   readonly kind: "terminating";
   readonly thread: OwnedWorker;
-  readonly result: Promise<CleanupFailure | undefined>;
+  readonly result: Promise<AzaJsonCleanupFailure | undefined>;
   pending: boolean;
 };

@@ -1,0 +1,2195 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-inline';style-src 'unsafe-inline';base-uri 'none';form-action 'none'"
+  />
+  <title>Partial JSON Repair · Evidence explorer</title>
+  <header>
+    <div class="brand">
+      <!-- No subtitle: the window title names the explorer, and on a laptop the subtitle pushed
+           the first tabs out of the bar. -->
+      <span class="mark">{…}</span>Partial JSON Repair
+    </div>
+    <!-- The tabs sit in the brand bar: a bar of their own cost every view a line of figures. -->
+    <nav aria-label="Evidence"></nav>
+    <small id="source"></small>
+  </header>
+  <main>
+    <div id="stats-fold" data-narrow-fold>
+      <button type="button" class="fold-summary" aria-expanded="false">Totals</button>
+      <div id="stats" class="fold-body"></div>
+    </div>
+    <!-- The title folds with the guide on a narrow window: the open tab already names the view,
+         and a phone cannot spare a line for both. -->
+    <div class="guide" data-narrow-fold>
+      <button type="button" class="fold-summary" aria-expanded="false">About this view</button>
+      <h1 class="fold-body"></h1>
+      <!-- The capture source, shown here only while the bar's own copy is folded away. -->
+      <small class="capture fold-body"></small>
+      <p id="guide" class="fold-body"></p>
+    </div>
+    <!-- Search and the Rows/Matrix switch stay on every window; order, colour, details and clear
+         fold on narrow ones (`data-narrow-fold`), where the full row took four lines. -->
+    <div class="tools" data-narrow-fold>
+      <input
+        type="search"
+        aria-label="Search rows"
+        placeholder="Find a setting, example ID or rival   /"
+      />
+      <button type="button" class="fold-summary" aria-expanded="false">Options</button>
+      <select id="sort" class="fold-body" aria-label="Order"></select>
+      <select id="colour" class="fold-body" aria-label="Colour rows by"></select>
+      <div class="segmented" role="group" aria-label="View">
+        <button id="as-rows" type="button">Rows</button
+        ><button id="as-matrix" type="button" title="Pivot the filtered rows by any two fields">
+          Matrix
+        </button>
+      </div>
+      <button id="layout" class="fold-body">Hide details</button
+      ><button
+        id="clear"
+        class="fold-body"
+        title="Clear every field filter and the search; the view stays as set"
+      >
+        Clear filters
+      </button>
+    </div>
+    <!-- The count and summary describe what the filters leave, so they follow the filters. -->
+    <!-- `data-narrow-fold`: on a narrow window a block's `fold-body` parts fold behind its
+         `fold-summary` button, which states what is set, so the controls stop pushing the answer
+         below the first screen yet stay one tap away. One mechanism for every such block. -->
+    <div class="filterbar" data-narrow-fold>
+      <button type="button" id="filters-toggle" class="fold-summary" aria-expanded="false">
+        Filters
+      </button>
+      <div id="facets" class="facets fold-body" aria-label="Filter by field" hidden></div>
+      <small id="range" role="status"></small>
+    </div>
+    <div id="matrix-tools" class="matrix-tools" data-narrow-fold hidden></div>
+    <div class="split" id="work">
+      <section>
+        <table id="list">
+          <thead></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div id="matrix" hidden></div>
+        <div id="absent" hidden></div>
+      </section>
+      <aside aria-label="Selected evidence" tabindex="0"></aside>
+    </div>
+    <details>
+      <summary>Sources, gaps &amp; replay</summary>
+      <div id="notes"></div>
+    </details>
+  </main>
+  <!--evidence-->
+  <script>
+    "use strict";
+    // Derive every view from the same snapshot. Keep routing and filtering independent of the DOM.
+    const routes = {
+      typescript: "TypeScript",
+      rust: "Rust binding",
+      nativeRecovery: "Rust native",
+    };
+    const precision = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 });
+    const fmt = (x) =>
+      x == null
+        ? "—"
+        : typeof x !== "number"
+          ? String(x)
+          : Number.isInteger(x)
+            ? x.toLocaleString("en-US")
+            : precision.format(x);
+    // Keep the unit with the raw quantity. Sorting a rounded label loses close comparisons.
+    const quantity = (value, unit) => (value == null ? null : { value: Number(value), unit });
+    const ratio = (x) => quantity(x, "×");
+    const display = (x) =>
+      x === Infinity ? "unlimited" : x?.unit ? fmt(x.value) + x.unit : fmt(x);
+    const raw = (x) => (typeof x === "string" ? x : JSON.stringify(x));
+    const sum = (counts) => Object.values(counts || {}).reduce((a, b) => a + b, 0);
+    // Missing evidence and a wrong answer can coexist. Only positive
+    // comparisons on every required route justify a match.
+    function comparison(x, repair) {
+      const matrix = repair ? x.counts : x.effects;
+      if (x.unavailable) return "Capability gap";
+      if (x.direct || x.writer) return "Direct control";
+      if (!matrix) return "No comparison";
+      const expected = sum(matrix.typescript);
+      const incomplete =
+        x.unpaired ||
+        !expected ||
+        Object.keys(routes).some((key) => {
+          const c = matrix[key];
+          return !c || c.pending || c.blocked || c.missing || c.matched + c.differs !== expected;
+        });
+      if (Object.values(matrix).some((c) => c.differs)) {
+        return (repair ? "Calls differ" : "Effect differs") + (incomplete ? " · incomplete" : "");
+      }
+      if (incomplete) return "Incomplete";
+      return repair ? "Calls match" : "Effect matched";
+    }
+    const defaults = (r) =>
+      Object.keys(routes).map((_, i) => {
+        const v = r.defaults[i];
+        if (v == null) return null;
+        if (v === "18446744073709551615" || v === "unlimited") return Infinity;
+        if (
+          typeof v === "number" ||
+          (typeof v === "string" && v !== "" && Number.isFinite(Number(v)))
+        )
+          return Number(v);
+        return typeof v === "string" && v ? v : raw(v);
+      });
+    function catalog(d) {
+      const tabs = {};
+      /*
+       * `spec` declares what a reader can slice the tab by, so every tab gets the same filters,
+       * value picks, colours and matrix (`facets.ts`):
+       *   axes     [key, label, of(row)] — `of` returns a label or a list of labels;
+       *   columns  { column label: axis key } — cells whose text is that axis value, so a cell can
+       *            filter by itself;
+       *   measure  { label, of(row), better: "high" | "low", total?, within?, format? } — the
+       *            figure the matrix folds and the count line sums (`total`) or ranks; `within`
+       *            names the field, or list of fields, it may be compared within only (one
+       *            runtime's 1×; one kind of result and Returns);
+       *   bars     column labels whose figures get a bar (measures, never configured values);
+       *   gaps     { rows, gap(row) → { kind, why } } — rows with no figure, kept out of the
+       *            table, each with its reason (a `verdicts.ts` kind); the matrix writes that
+       *            reason into the cell instead of leaving it blank. Declare it only when the
+       *            rows are complete (every owed pair present), since a blank cell then means
+       *            nothing was owed there;
+       *   colour   the axis rows are coloured by until the reader picks another;
+       *   side     the field holding each row's side as words (Ours, Rival);
+       *   unit     the field naming one implementation (Throughput: Reader): a matrix heading
+       *            whose cells fold several shows the selected aggregate and expands
+       *            into one named row per implementation (`facets.bySide`), so no
+       *            figure is credited to a heading that names no implementation;
+       *   unitKind the field a member row names beside its implementation when its group's
+       *            members differ in it (Throughput: Language), so TypeScript `parse` and Rust
+       *            `parse · &str` never read as one call.
+       */
+      // URL parameters the page itself owns; a field named like one would read the wrong value.
+      const RESERVED = new Set([
+        "tab",
+        "q",
+        "sort",
+        "id",
+        "wide",
+        "view",
+        "down",
+        "across",
+        "fold",
+        "by",
+        "show",
+        "colour",
+        "open",
+        "each",
+      ]);
+      function tab(name, title, guide, columns, rows, spec = {}) {
+        const axes = spec.axes ?? [];
+        // A spec names columns and fields by string; a typo there would silently drop a filter
+        // button, a bar or a comparability rule. Refuse it at load, where the fixture check
+        // (`explorer-check.ts --fixture`) turns it into a failed commit naming the fix.
+        const keys = new Set(axes.map(([key]) => key));
+        const refuse = (what, value, among) => {
+          throw new Error(
+            name +
+              ": " +
+              what +
+              " " +
+              JSON.stringify(value) +
+              " is not one of " +
+              JSON.stringify([...among]),
+          );
+        };
+        for (const key of keys)
+          if (RESERVED.has(key))
+            refuse("field (a page parameter)", key, ["a name not in RESERVED"]);
+        for (const [label, key] of Object.entries(spec.columns ?? {})) {
+          if (!columns.includes(label)) refuse("spec.columns label", label, columns);
+          if (!keys.has(key)) refuse("spec.columns field", key, keys);
+          // The header and the field's menu, pills and sidebar row name one field; two names on
+          // one screen read as two fields (a "Runtime" column once showed the field the sidebar
+          // called "Version", beside a different field the sidebar called "Runtime").
+          const named = axes.find(([k]) => k === key)[1];
+          if (named !== label)
+            refuse("column header for field " + key + " (rename one to match the other)", label, [
+              named,
+            ]);
+        }
+        for (const label of spec.bars ?? [])
+          if (!columns.includes(label)) refuse("spec.bars label", label, columns);
+        for (const key of [
+          ...[].concat(spec.measure?.within ?? []),
+          spec.colour,
+          spec.side,
+          spec.unit,
+          spec.unitKind,
+          ...(spec.matrix ?? []),
+          ...Object.keys(spec.valueInfo ?? {}),
+        ])
+          if (key !== undefined && !keys.has(key)) refuse("field", key, keys);
+        // Field values are labels: a record flag (`false`) or count becomes its text, and a
+        // missing value reads "—" rather than vanishing from the menus.
+        const axesOf = (r) =>
+          Object.fromEntries(
+            axes.map(([key, , of]) => {
+              const value = of(r);
+              return [
+                key,
+                Array.isArray(value)
+                  ? value.map(String)
+                  : value == null || value === ""
+                    ? "—"
+                    : String(value),
+              ];
+            }),
+          );
+        // The index and its comparisons share row identity across filters and sorts.
+        rows.forEach((r, i) => {
+          r.i = i;
+          r.search = [...r.cells.map(display), r.status, r.extra].join(" ").toLowerCase();
+          r.axes = axesOf(r);
+        });
+        // Rows kept out of the table for having no figure, with their recorded reason: the
+        // matrix places them by the same fields so a blank cell can say why it is blank.
+        for (const r of spec.gaps?.rows ?? []) {
+          r.axes = axesOf(r);
+          r.search = [...Object.values(r.axes).flat(), spec.gaps.gap(r)?.why, r.extra]
+            .join(" ")
+            .toLowerCase();
+        }
+        tabs[name] = {
+          title,
+          guide,
+          columns,
+          rows,
+          axes,
+          keys: axes.map(([key]) => key),
+          cellAxes: columns.map((label) => spec.columns?.[label] ?? null),
+          bars: columns.map((label) => spec.bars?.includes(label) === true),
+          distinct: new Map(
+            axes.map(([key]) => [key, new Set(rows.flatMap((r) => [].concat(r.axes[key]))).size]),
+          ),
+          measure: spec.measure ?? null,
+          gaps: spec.gaps ?? null,
+          // The field holding each row's side as words (Throughput: Side): a matrix row split by
+          // side is tagged with that word, and a click on its cell keeps only that side's rows.
+          side: spec.side ?? null,
+          unit: spec.unit ?? null,
+          unitKind: spec.unitKind ?? null,
+          colour: spec.colour ?? axes[0]?.[0] ?? null,
+          matrix: spec.matrix ?? [axes[0]?.[0], axes[1]?.[0]],
+          // What the producer knows about a field's values, by field key: `rank` (its typed order,
+          // `facets.Rank`; by name, `stream-1m` led `stream-4k`), `group` and `short` (a two-line
+          // matrix heading), `work` (the kind of job, a matrix table's caption) and `about` (hover).
+          // A field without one sorts by name and shows its value as is.
+          valueInfo: spec.valueInfo ?? {},
+          order: Object.fromEntries(
+            Object.entries(spec.valueInfo ?? {}).map(([key, info]) => [key, (v) => info(v)?.rank]),
+          ),
+        };
+      }
+      // The verdict a route reached on a call, named by the route, for Failures' per-route axes.
+      const verdictAxes = Object.entries(routes).map(([route, label]) => [
+        route,
+        label + " verdict",
+        (r) => r.x.judgment?.[route] ?? "not judged",
+      ]);
+      // Which kind of evidence stands behind a setting or repair, read from the record's flags in
+      // the order `comparison()` trusts them.
+      const evidenceOf = ({ x }) =>
+        x.unavailable
+          ? "capability gap"
+          : x.direct
+            ? "direct call"
+            : x.writer
+              ? "writer check"
+              : x.effects
+                ? "paired control"
+                : x.counts
+                  ? "whole calls"
+                  : "none";
+      // The routes whose calls differed, for slicing repairs and settings by where they bite.
+      const differsOn = ({ x }) =>
+        Object.entries(x.counts ?? {})
+          .filter(([, c]) => c?.differs)
+          .map(([route]) => routes[route]);
+      const options = [],
+        repairs = [];
+      for (const x of d.items) {
+        const repair = x.name.startsWith("repair:");
+        const count = Object.values((repair ? x.counts : x.effects) ?? {}).reduce(
+          (a, b) => a + b.differs,
+          0,
+        );
+        const status = comparison(x, repair);
+        const cells = repair
+          ? [
+              x.name.slice(7),
+              ...Object.keys(routes).map((k) => x.counts?.[k]?.differs),
+              x.counts?.typescript ? sum(x.counts.typescript) : null,
+              status,
+            ]
+          : [x.name, ...defaults(x), status];
+        const extra = [
+          x.group,
+          ...x.examples.map((e) => e.id),
+          ...d.items.filter((y) => y.group === x.name).map((y) => y.name),
+        ];
+        (repair ? repairs : options).push({ x, cells, status, extra, weight: count });
+      }
+      tab(
+        "Settings",
+        "What changes when I set an option?",
+        "Defaults from the local build. A dash means no separate default is recorded.",
+        ["Option", "TypeScript", "Binding", "Native", "Comparison"],
+        options,
+        {
+          axes: [
+            ["comparison", "Comparison", (r) => r.status],
+            ["group", "Group switch", (r) => r.x.group ?? "none"],
+            ["preset", "Changed by preset", (r) => Object.keys(r.x.variants)],
+            ["evidence", "Evidence", evidenceOf],
+          ],
+          columns: { Comparison: "comparison" },
+          measure: { label: "differences", of: (r) => r.weight, better: "low", total: true },
+          matrix: ["evidence", "comparison"],
+        },
+      );
+      const variants = [];
+      for (const name of d.presets) {
+        const changes = options.filter((r) => Object.hasOwn(r.x.variants, name));
+        for (const { x } of changes)
+          variants.push({
+            x,
+            status: name,
+            cells: [x.name, name, ...defaults({ defaults: x.variants[name] })],
+          });
+        if (!changes.length)
+          variants.push({ status: name, cells: ["Same as default", name, null, null, null] });
+      }
+      tab(
+        "Presets",
+        "Which defaults does each preset change?",
+        "Only changed fields appear.",
+        ["Option", "Preset", "TypeScript", "Binding", "Native"],
+        variants,
+        {
+          axes: [
+            ["preset", "Preset", (r) => r.status],
+            ["option", "Option", (r) => r.cells[0]],
+          ],
+          columns: { Option: "option", Preset: "preset" },
+        },
+      );
+      tab(
+        "Repairs",
+        "Which calls needed each repair?",
+        "Counts are whole calls that differed on each route; one call can need several repairs.",
+        ["Required repair", "TS Δ", "Binding Δ", "Native Δ", "TS calls", "Comparison"],
+        repairs,
+        {
+          axes: [
+            ["comparison", "Comparison", (r) => r.status],
+            ["differs", "Differs on", differsOn],
+            ["evidence", "Evidence", evidenceOf],
+          ],
+          columns: { Comparison: "comparison" },
+          measure: { label: "differences", of: (r) => r.weight, better: "low", total: true },
+          bars: ["TS Δ", "Binding Δ", "Native Δ", "TS calls"],
+          matrix: ["differs", "comparison"],
+        },
+      );
+      tab(
+        "Failures",
+        "Where did a caller get a different answer?",
+        "One short example per combination of operation, readers and verdicts. The last column counts deliveries in that group.",
+        ["Operation", "Binding / native reader", "Example", "Calls"],
+        d.losses.map((x) => ({
+          x,
+          cells: [x.surface, [x.bindingRoute, x.nativeRoute].join(" / "), x.id, x.count],
+          status: x.surface,
+          weight: x.count,
+          extra: Object.values(x.judgment),
+        })),
+        {
+          axes: [
+            ["operation", "Operation", (r) => r.x.surface],
+            ["binding", "Binding reader", (r) => r.x.bindingRoute],
+            ["native", "Native reader", (r) => r.x.nativeRoute],
+            ...verdictAxes,
+          ],
+          columns: { Operation: "operation" },
+          measure: { label: "calls", of: (r) => r.weight, better: "low", total: true },
+          bars: ["Calls"],
+          matrix: ["operation", "nativeRecovery"],
+        },
+      );
+      tab(
+        "Bench checks",
+        "Did the benchmark return the expected result?",
+        "Checked outside timing. Missing replay means the archive lacks a current job. Internal controls have a different job.",
+        ["Job", "Source", "Build", "Check"],
+        d.jobs.concat(d.missing).map((x) => ({
+          x,
+          cells: [[].concat(x.job).join(" / "), x.file, x.build, x.kind.replace("benchmark ", "")],
+          status: x.kind,
+          weight: +x.kind.includes("differs"),
+        })),
+        {
+          axes: [
+            ["check", "Check", (r) => r.cells[3]],
+            ["build", "Build", (r) => r.x.build],
+            ["source", "Source", (r) => r.x.file],
+          ],
+          columns: { Source: "source", Build: "build", Check: "check" },
+          matrix: ["source", "check"],
+        },
+      );
+      const evidenceFor = costEvidence(
+        d.jobs,
+        d.candidates,
+        d.revision,
+        d.summary.revision,
+        d.incompleteCache,
+      );
+      tab(
+        "Rust costs",
+        "What does the same work cost?",
+        "Blue marks our implementations. A peer ratio appears only when both calls delivered the same checked result and repeated stably." +
+          (d.incompleteCache
+            ? " Counts are reused from the saved page: the count cache no longer holds this revision."
+            : ""),
+        ["Call", "Input", "Suite", "Instructions", "Cycles", "vs peer", "Result"],
+        d.subjects.map(({ spec, build, measurement }) => {
+          const evidence = evidenceFor(spec, build, measurement);
+          const x = evidence.current;
+          const status = evidence.status;
+          const gap = evidence.ratio;
+          const colon = spec.indexOf(":");
+          return {
+            ...instructionCall(spec),
+            x,
+            spec,
+            build,
+            evidence,
+            cells: [
+              colon < 0 ? spec : spec.slice(0, colon),
+              colon < 0 ? "—" : spec.slice(colon + 1),
+              build,
+              quantity(x?.ours > 0 ? x.ours : null, x?.unit),
+              quantity(x?.current.cyc > 0 ? x.current.cyc / (x.bytes ?? 1) : null, x?.unit),
+              ratio(gap),
+              status,
+            ],
+            status,
+            extra: [spec, evidence.reason, x?.model, x?.result.detail, d.candidates[spec]],
+            weight: gap ?? 0,
+          };
+        }),
+        {
+          axes: [
+            ["call", "Call", (r) => r.cells[0]],
+            ["input", "Input", (r) => r.cells[1]],
+            ["suite", "Suite", (r) => r.build],
+            ["side", "Side", (r) => throughput.SIDE_LABEL[r.side]],
+            ["role", "Role", (r) => r.role],
+            ["result", "Result", (r) => r.status],
+          ],
+          columns: { Call: "call", Input: "input", Suite: "suite", Result: "result" },
+          side: "side",
+          measure: {
+            label: "vs peer",
+            within: ["input", "suite", "call"],
+            of: (r) => r.cells[5]?.value,
+            better: "low",
+            format: (v) => display(ratio(v)),
+          },
+          bars: ["Instructions", "Cycles", "vs peer"],
+          colour: "result",
+          matrix: ["call", "input"],
+        },
+      );
+      const sample = d.local;
+      const allThroughput = sample ? throughput.throughputRows(sample, d.pins) : null;
+      // What each Input value is (its order, two-line heading, kind of work, hover sentence), from
+      // the one table that names inputs (`throughput-rows.ts` `inputNames`).
+      const inputNames = throughput.inputNames(sample?.bytes);
+      // One readable line per runner that produced nothing; the raw failure text is a log.
+      // `versionGaps`: rows no pin versions, derived at render (`versionsOf` in `inspection.ts`).
+      const gaps = [
+        ...Object.entries(sample?.gaps ?? {}).map(
+          ([key, reason]) => key + ": " + throughput.gapLine(reason),
+        ),
+        ...d.versionGaps,
+      ];
+      if (gaps.length) $("#notes").append(fold("Throughput: missing evidence", gaps));
+      tab(
+        "Throughput",
+        "Throughput by input and reader",
+        sample
+          ? "MB/s measured on this machine. A streamed read counts only when every partial result it delivered was checked. " +
+              // The capture records its fork count (`inspection.ts`): one fork per runner moves
+              // absolute rates up to 2x, a full baseline run gives the median of several.
+              (!sample.scheduled
+                ? "Saved medians; their separate processes were not kept. "
+                : sample.forks > 1
+                  ? "Median of " + sample.forks + " processes per runner. "
+                  : "One process per runner. Repeatability unknown. ") +
+              "Blue rows are ours: this package's public calls and its copies of rival engines (a copy's name says so); the rest are rivals. " +
+              sample.cpu +
+              " · " +
+              sample.revision +
+              // The count only: the full list (every runner that produced nothing, every row no
+              // pin versions) once ran inline here and grew this intro to a screen and more with
+              // a few dozen gaps. It lives in full under Sources, gaps & replay (below).
+              (gaps.length
+                ? ". Missing evidence for " +
+                  gaps.length +
+                  " runs or rows: listed under Sources, gaps & replay"
+                : "")
+          : "No local measurements: evidence/throughput.json is missing. Run bun bench/prior-art/baseline.ts (or --inspection for a one-process look), then rebuild this page with bun scripts/rust/gap-view.ts <archive> --html <revision>. History shows rounded ratios only.",
+        throughput.COLUMNS.map(([label]) => label),
+        // Every axis comes from the reader's record through `throughput-rows.ts`. Only rated
+        // cells enter the table; cells without a rate are listed below it by `absencesOf`.
+        sample
+          ? allThroughput
+              .filter((row) => row.rate !== null)
+              .map((row) => ({
+                row,
+                side: row.side,
+                status: row.axes.input,
+                weight: row.rate ?? -1,
+                extra: throughput.searchTermsOf(row),
+                cells: throughput.cellsOf(row),
+              }))
+          : [],
+        {
+          axes: throughput.AXES.map(([key, label]) => [key, label, (r) => r.row.axes[key]]),
+          columns: {
+            Reader: "call",
+            Runtime: "runtime",
+            Input: "input",
+            "Work timed": "timed",
+            Returns: "delivery",
+            Representation: "representation",
+          },
+          measure: {
+            label: "MB/s",
+            of: (r) => r.row.rate,
+            better: "high",
+            // Ranked within what the caller gets, its delivery and its input; runtime, input type,
+            // copies and reuse are named on each row (`throughput.COMPARED` says why).
+            within: [...throughput.COMPARED, "input"],
+            format: (v) => fmt(throughput.roundRate(v)),
+          },
+          bars: ["MB/s"],
+          // `auditRates` adds a row for every pair a reader's record owes, so the unrated rows
+          // are complete and a matrix cell with none of them owed nothing.
+          gaps: {
+            rows: (allThroughput ?? [])
+              .filter((row) => row.rate === null && row.absent)
+              .map((row) => ({
+                row,
+                side: row.side,
+                extra: throughput.searchTermsOf(row),
+              })),
+            gap: (r) => r.row.absent,
+          },
+          colour: "family",
+          side: "side",
+          unit: "call",
+          unitKind: "language",
+          valueInfo: {
+            input: inputNames.ofLabel,
+            // What each library, engine and call is (`aboutValues`), as its heading's hover.
+            ...Object.fromEntries(
+              ["library", "engine", "call"].map((axis) => {
+                const about = throughput.aboutValues(allThroughput ?? [], axis);
+                return [axis, (v) => ({ about: about.get(v) })];
+              }),
+            ),
+          },
+          matrix: ["library", "input"],
+        },
+      );
+      tabs.Throughput.absent = allThroughput;
+      const speed = [];
+      // Inputs in the Throughput tab's words and order, from their one owner, never the job key.
+      const historyInputs = throughput.inputNames();
+      for (const [runtime, libs] of Object.entries(d.throughput)) {
+        const host = throughput.runtimeOf(runtime);
+        const comparison = throughput.savedComparison(runtime, libs);
+        const { calibrated, ids, jobs } = comparison;
+        const reference = comparison.reference ?? "unknown reference";
+        const who = throughput.savedReaders(runtime, [...ids]);
+        for (const test of jobs) {
+          const { call, values, peers, own, rival } = comparison.forJob(test);
+          speed.push({
+            values,
+            who,
+            peers,
+            test,
+            call,
+            calibrated,
+            reference,
+            status: host.family,
+            runner: runtime,
+            cells: [
+              host.runtime,
+              historyInputs.ofJob(test).label,
+              call,
+              ratio(own?.[1]),
+              ratio(rival?.[1]),
+              calibrated ? reference : "Missing " + reference,
+            ],
+            extra: [
+              runtime,
+              ...values.filter(([, rate]) => rate != null).map(([lib]) => who.get(lib).label),
+            ],
+          });
+        }
+      }
+      tab(
+        "History",
+        "Historical ratios · limited to the calls in the saved baseline",
+        "1× = the parser in the last column on clean JSON; 0.63× = 63% of its bytes per second, rounded to fixed steps, so close figures show as equal. Best rival: the fastest other library doing the same work as our call. A streamed read counts only when every partial result it delivered was checked. — means no comparable rate.",
+        // "Our call ratio", never "Ours": the figure is one call's, while every implementation in
+        // this package is ours, so a bare "Ours" read as the package's best.
+        ["Runtime", "Input", "Our call", "Our call ratio", "Best rival", "1× clean"],
+        speed,
+        {
+          axes: [
+            ["family", "Environment", (r) => r.status],
+            ["runtime", "Runtime", (r) => r.cells[0]],
+            ["input", "Input", (r) => r.cells[1]],
+            ["call", "Our call", (r) => r.call ?? "none"],
+            ["reference", "1× clean", (r) => r.cells[5]],
+          ],
+          columns: {
+            Runtime: "runtime",
+            Input: "input",
+            "Our call": "call",
+            "1× clean": "reference",
+          },
+          bars: ["Our call ratio", "Best rival"],
+          measure: {
+            label: "our call ratio",
+            of: (r) => r.cells[3]?.value,
+            better: "high",
+            // Each clean reference calibrates one runtime. Inputs change the caller job.
+            within: ["runtime", "input"],
+            format: (v) => display(ratio(v)),
+          },
+          colour: "family",
+          matrix: ["runtime", "input"],
+          valueInfo: { input: historyInputs.ofLabel },
+        },
+      );
+      tab(
+        "Bundle",
+        "What ships to the caller?",
+        "Bytes by entry and bundler. Package archive " + fmt(d.bundle.tarball) + " bytes.",
+        ["Entry × bundler", "Initial", "Total", "Gzip total", "Brotli total"],
+        Object.entries(d.bundle.rows).map(([name, x]) => {
+          // The bundler is the recorded tool (`d.bundle.tools`) the row key ends with, so an
+          // entry name containing the separator cannot split wrongly.
+          const bundler =
+            Object.keys(d.bundle.tools ?? {}).find((tool) => name.endsWith(" × " + tool)) ??
+            "unknown";
+          return {
+            x,
+            cells: [name, x.initial.raw, x.total.raw, x.total.gzip, x.total.brotli],
+            weight: x.total.raw,
+            status: bundler,
+            entry: bundler === "unknown" ? name : name.slice(0, -(" × " + bundler).length),
+          };
+        }),
+        {
+          axes: [
+            ["bundler", "Bundler", (r) => r.status],
+            ["entry", "Entry", (r) => r.entry],
+          ],
+          measure: { label: "bytes total", of: (r) => r.x.total.raw, better: "low" },
+          bars: ["Initial", "Total", "Gzip total", "Brotli total"],
+          colour: "bundler",
+          matrix: ["entry", "bundler"],
+        },
+      );
+      return tabs;
+    }
+    const names = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+    // Both directions keep blanks last and preserve the unit groups.
+    function compare(a, b, direction) {
+      if (a == null || b == null) return Number(a == null) - Number(b == null);
+      const left = a.value ?? a,
+        right = b.value ?? b;
+      if (typeof left !== typeof right) return typeof left === "number" ? -1 : 1;
+      if (typeof left === "string") return direction * names.compare(left, right);
+      return (
+        names.compare(a.unit ?? "", b.unit ?? "") || direction * (left === right ? 0 : left - right)
+      );
+    }
+    // Signed one-based column, with zero reserved for the view's default order.
+    // `rank` is the sorted column's typed order (`facets.Rank`), when its field has one: ranked
+    // values compare by it, so an Input column sorts by size, never `stream-1m` before `stream-4k`.
+    function ordered(rows, sort, rank) {
+      const index = Math.abs(sort) - 1;
+      const direction = Math.sign(sort);
+      return rows.toSorted((a, b) => {
+        const x = rank?.(a.cells[index]),
+          y = rank?.(b.cells[index]);
+        if (x !== undefined && y !== undefined) return direction * (x - y);
+        return compare(a.cells[index], b.cells[index], direction);
+      });
+    }
+    // How a matrix cell may fold a tab's measure, the default first: a total (differences, calls)
+    // adds up, while a rate or cost has a best and a worst.
+    const foldsOf = (t) =>
+      !t.measure
+        ? ["count"]
+        : t.measure.total
+          ? ["sum", "median", "count"]
+          : ["best", "median", "worst", "count"];
+    function project(tabs, params, previous) {
+      const tab = Object.hasOwn(tabs, params.get("tab")) ? params.get("tab") : "Settings";
+      const t = tabs[tab],
+        q = params.get("q") || "";
+      const order = params.get("sort") || "";
+      const column = order === "name" ? 1 : order === "floor" ? -5 : Number(order);
+      const sort = Number.isInteger(column) && Math.abs(column) <= t.columns.length ? column : 0;
+      // One axis selection for the whole tab, read from the URL like every other control, so the
+      // table, its menus, the matrix and the sidebar always agree (`facets.ts`).
+      const selection = facets.selectionOf(params, t.keys);
+      // Labels can themselves contain commas and query separators.
+      const picked = JSON.stringify(
+        Object.entries(selection).map(([axis, values]) => [axis, ...values]),
+      );
+      // Moving the selection leaves the filtered order intact.
+      let rows = previous?.rows;
+      if (
+        previous?.t !== t ||
+        previous.q !== q ||
+        previous.order !== order ||
+        previous.picked !== picked
+      ) {
+        const query = q.trim().toLowerCase();
+        rows = t.rows.filter(
+          (r) => r.search.includes(query) && facets.matches(r.axes, selection, t.keys),
+        );
+        if (sort) rows = ordered(rows, sort, t.order[t.cellAxes[Math.abs(sort) - 1]]);
+        else if (order !== "source" && rows[0]?.weight != null)
+          rows.sort((a, b) => b.weight - a.weight);
+      }
+      const id = params.get("id");
+      const index =
+        id === null
+          ? 0
+          : Math.max(
+              0,
+              rows.findIndex((r) => String(r.i) === id),
+            );
+      const colour =
+        params.get("colour") === "none"
+          ? null
+          : t.keys.includes(params.get("colour"))
+            ? params.get("colour")
+            : t.colour;
+      const down = t.keys.includes(params.get("down")) ? params.get("down") : t.matrix[0];
+      const across = t.keys.includes(params.get("across")) ? params.get("across") : t.matrix[1];
+      const folds = foldsOf(t);
+      const fold = folds.includes(params.get("fold")) ? params.get("fold") : folds[0];
+      return {
+        tab,
+        t,
+        q,
+        order,
+        sort,
+        rows,
+        index,
+        // Navigation and recolouring leave the comparison unchanged.
+        vary: rows === previous?.rows ? previous.vary : facets.comparison(rows, withinKeys(t)),
+        picked,
+        selection,
+        colour,
+        matrix:
+          params.get("view") === "matrix" && down && across
+            ? {
+                down,
+                across,
+                fold,
+                by: params.get("by") ?? "",
+                share: params.get("show") === "share",
+                // Groups of implementations shown expanded: each by its readable id, or all.
+                open: params.getAll("open"),
+                each: params.get("each") === "all",
+              }
+            : null,
+        wide: params.has("wide"),
+      };
+    }
+  </script>
+  <script>
+    const $ = (s) => document.querySelector(s);
+    const d = JSON.parse($("#data").textContent),
+      tabs = catalog(d);
+    function el(tag, text, cls) {
+      const node = document.createElement(tag);
+      if (text != null) node.textContent = fmt(text);
+      if (cls) node.className = cls;
+      return node;
+    }
+    // A row's side (`sideOf` in `inspection-scope.ts`: ours, every copy of a rival's engine
+    // included, or rival) shows in exactly two ways on every surface: a blue band behind a row or
+    // heading (`markRow`) and a blue name or figure (`markName`); a rival carries neither. One pair
+    // of marks, so the table, the sidebar, the absence list, the matrix and the bars cannot each
+    // invent their own, and blue means ours and nothing else among the data (selection and focus
+    // are ink). Whether an implementation of ours is the public call or a copy is no side: its name
+    // and the Call field say so.
+    function markRow(node, side) {
+      if (side === "ours") node.dataset.side = side;
+      return node;
+    }
+    function markName(node, side) {
+      if (side === "ours") node.classList.add("side-ours");
+      return node;
+    }
+    // A benchmark verdict takes its tone from the shared vocabulary. Other tabs' statuses carry no
+    // typed verdict, so they are judged by exact status words, never by substring: a status ends in
+    // its verdict ("Effect differs", "Rust binding · differs", "Capability gap") or is a whole
+    // phrase ("No comparison"), while a name that merely contains one ("missing-comma",
+    // "recover.missing-quote") is one word and stays untoned. The first " · " part with a tone wins.
+    const STATUS_PHRASES = new Map([
+      ["no comparison", "warn"],
+      ["no measurement", "warn"],
+      ["not measured", "warn"],
+    ]);
+    const STATUS_WORDS = new Map([
+      ...["differs", "differ", "disputed", "failed", "blocked"].map((w) => [w, "bad"]),
+      ...["matched", "match", "observed"].map((w) => [w, "ok"]),
+      ...["gap", "missing", "pending", "incomplete"].map((w) => [w, "warn"]),
+    ]);
+    const color = (x) =>
+      throughput.toneOf(x) ??
+      String(x)
+        .split(" · ")
+        .map((part) => part.trim().toLowerCase())
+        .map((part) => STATUS_PHRASES.get(part) ?? STATUS_WORDS.get(part.split(" ").at(-1)))
+        .find((tone) => tone !== undefined) ??
+      "";
+    function meter(fraction, cls) {
+      const bar = el("div", null, "track");
+      const part = el("b", null, cls);
+      part.style.width = Math.min(100, 100 * fraction) + "%";
+      bar.append(part);
+      return bar;
+    }
+    function headings(head, labels, sort, onSort) {
+      const row = el("tr");
+      labels.forEach((label, i) => {
+        const col = i + 1,
+          th = el("th"),
+          button = el("button", label);
+        // Lets CSS align a heading with its column by meaning, never by position.
+        th.dataset.label = label;
+        if (Math.abs(sort) === col)
+          th.setAttribute("aria-sort", sort > 0 ? "ascending" : "descending");
+        button.onclick = () => onSort(sort === col ? -col : col);
+        th.append(button);
+        row.append(th);
+      });
+      const focus = head.contains(document.activeElement);
+      head.replaceChildren(row);
+      if (focus) row.querySelector("[aria-sort] button")?.focus({ preventScroll: true });
+    }
+    function cell(value, tone = color(value)) {
+      const td = el("td", display(value), tone);
+      if (typeof value === "number" || value?.unit) td.classList.add("quantity");
+      return td;
+    }
+    function grid(labels, rows, decorate, initialSort = 0, remember) {
+      const table = el("table"),
+        head = table.createTHead(),
+        body = table.createTBody();
+      const items = rows.map((cells, i) => {
+        const row = body.insertRow();
+        for (const v of cells) row.append(cell(v));
+        decorate?.(row, i);
+        return { cells, row };
+      });
+      function sortBy(sort) {
+        remember?.(sort);
+        headings(head, labels, sort, sortBy);
+        body.replaceChildren(...ordered(items, sort).map((item) => item.row));
+      }
+      sortBy(initialSort);
+      return table;
+    }
+    function counts(matrix) {
+      return grid(
+        ["Route", "Match", "Differ", "Blocked", "Missing", "Pending"],
+        Object.entries(matrix).map(([k, v]) => [
+          routes[k],
+          v.matched,
+          v.differs,
+          v.blocked,
+          v.missing,
+          v.pending,
+        ]),
+      );
+    }
+    function fold(title, x) {
+      const node = el("details");
+      node.append(el("summary", title));
+      // Closed evidence should cost no serialization; retain the opened content.
+      node.ontoggle = () => {
+        if (!node.open) return;
+        node.append(el("pre", JSON.stringify(x, null, 2)));
+        node.ontoggle = null;
+      };
+      return node;
+    }
+    const code = (x, cls) => el("pre", raw(x) ?? "No observation", cls);
+    function example(box, e) {
+      const source = d.inputs[e.id];
+      if (source) {
+        box.append(el("h3", "Input · " + e.id), code(source.input.text ?? source.input, "source"));
+        if (e.control)
+          box.append(
+            el("small", "Control · " + e.control),
+            code(d.inputs[e.control]?.requested ?? {}),
+          );
+        box.append(el("small", "Requested"), code(source.requested ?? {}));
+      }
+      if (e.judgment && typeof e.judgment === "object") {
+        box.append(
+          el("h3", "Expected"),
+          code(e.expected === "null" ? "No complete target recorded" : e.expected),
+        );
+        for (const [k, v] of Object.entries(e.judgment)) {
+          box.append(el("h3", routes[k] + " · " + v, color(v)), code(e.actual[k]));
+        }
+      } else if (e.expected !== undefined) {
+        if (e.control) box.append(el("p", "Each pair reads from control to changed call."));
+        box.append(
+          el("h3", "Expected"),
+          code(e.expected),
+          el("h3", "Received"),
+          code(Object.hasOwn(e, "actual") ? e.actual : e.output),
+        );
+      } else box.append(code(e));
+      if (source)
+        box.append(
+          el("small", "Full record in the local archive"),
+          code("bun scripts/rust/gap-view.ts " + quote(d.archivePath) + " --id " + quote(e.id)),
+        );
+      box.append(fold("Record details", e));
+    }
+    // Fixture IDs and paths are data even when pasted into a shell.
+    function quote(value) {
+      return "'" + value.replaceAll("'", "'\\''") + "'";
+    }
+    function inspectItem(box, x) {
+      const paired = d.items.filter((y) => y.group === x.name && y.name.startsWith("recover."));
+      if (paired.length)
+        box.append(el("p", "Group switch for " + paired.map((y) => y.name.slice(8)).join(", ")));
+      const gap = d.gaps.find((g) => g.name === x.name);
+      if (gap)
+        box.append(el("p", ["Rust", gap.rust, gap.available].filter(Boolean).join(" · "), "warn"));
+      if (x.name.startsWith("repair:"))
+        box.append(
+          el(
+            "p",
+            x.defaults.length > 1
+              ? "Switch defaults (TS / binding / native) · " + defaults(x).map(display).join(" / ")
+              : "Report only · no independent recovery switch",
+          ),
+        );
+      if (x.unpaired) box.append(el("p", "No isolated control for this setting.", "warn"));
+      if (x.effects) box.append(el("h3", "Changed setting vs control"), counts(x.effects));
+      if (x.counts && !x.effects)
+        box.append(
+          el("h3", x.writer || x.direct ? "Direct checks" : "Calls requiring this repair"),
+          counts(x.counts),
+        );
+      const examples = x.examples.length
+        ? [...x.examples].sort(
+            (a, b) => Number(b.kind.endsWith("differs")) - Number(a.kind.endsWith("differs")),
+          )
+        : x.writer
+          ? d.writers.filter((e) => e.form)
+          : x.direct
+            ? d.streams.filter((e) => e.setting === x.name)
+            : [];
+      if (x.writer || (x.direct && x.name !== "builtinParsers"))
+        box.append(code((x.writer ? d.writers : d.streams)[0]?.text, "source"));
+      if (!examples.length) box.append(el("p", "No example recorded", "warn"));
+      else showExamples(box, examples);
+      if (x.counts && x.effects)
+        box.append(
+          el("h3", "Whole calls · other settings can also affect the result"),
+          counts(x.counts),
+        );
+      if (x.observed)
+        box.append(el("h3", "Calls with a recorded repair witness"), counts(x.observed));
+    }
+    function showExamples(box, examples) {
+      const pick = el("select"),
+        content = el("div");
+      pick.id = "pick";
+      pick.setAttribute("aria-label", "Example");
+      examples.forEach((e, i) =>
+        pick.add(
+          new Option(
+            [
+              i + 1,
+              e.side === "Rust" && e.control ? "Rust binding" : e.side,
+              e.surface ?? e.form,
+              e.kind,
+              e.request ?? e.id,
+            ]
+              .filter((v) => v != null)
+              .join(" · "),
+            i,
+          ),
+        ),
+      );
+      const show = () => {
+        const e = examples[pick.selectedIndex];
+        content.replaceChildren();
+        if (e.duplicate_keys)
+          content.append(code({ duplicate_keys: e.duplicate_keys, for_writing: e.for_writing }));
+        example(content, e);
+      };
+      pick.onchange = show;
+      box.append(el("h3", "Examples · " + examples.length), pick, content);
+      show();
+    }
+    // The selected row's value on every field of its tab, each a button that filters by it, so a
+    // reader can go from one row to all rows sharing any of its properties in one click.
+    function fieldsOf(t, r) {
+      const record = el("dl", null, "record fields");
+      for (const [axis, label] of t.axes) {
+        const values = [].concat(r.axes[axis]);
+        const dd = el("dd");
+        if (!values.length) dd.append(el("span", "none", "muted"));
+        for (const value of values) dd.append(chip(axis, value));
+        record.append(el("dt", label), dd);
+      }
+      return record;
+    }
+    // Select `target`, widening only the filters that would hide it (its value added to a kept
+    // set, removed from a hidden one), so a jump from the sidebar never lands on a missing row.
+    function selectRow(target) {
+      // `facets.widen` decides what to loosen (tested headless); the page only navigates.
+      const params = facets.widen(
+        new URLSearchParams(location.hash.slice(1)),
+        target,
+        active.t.keys,
+      );
+      params.set("id", target.i);
+      history.pushState(null, "", "#" + params);
+      render();
+    }
+    // One row's figure against its siblings along one axis, as a bar list the reader can click to
+    // move the selection there: the selected row varied along a single dimension.
+    function across(title, rows, current, valueOf, labelOf, format) {
+      const box = el("div", null, "across");
+      const shown = rows.filter((r) => valueOf(r) != null);
+      if (shown.length < 2) return box;
+      const peak = Math.max(...shown.map(valueOf));
+      box.append(el("h3", title));
+      for (const r of rows) {
+        const v = valueOf(r);
+        const line = el("button", null, "line-bar" + (r === current ? " current" : ""));
+        line.type = "button";
+        line.style.setProperty("--f", v == null ? 0 : v / peak);
+        markRow(line, r.side);
+        line.append(
+          el("span", labelOf(r), "label"),
+          el("span", v == null ? "—" : format(v), "figure"),
+        );
+        line.onclick = () => selectRow(r);
+        box.append(line);
+      }
+      return box;
+    }
+    function inspect(box, tab, r) {
+      box.replaceChildren();
+      // An empty tab and an over-filtered one need different acts: say which.
+      if (!r)
+        return box.append(
+          el(
+            "p",
+            tabs[tab]?.rows.length
+              ? "No rows match. Clear the search or reset the filters."
+              : "Nothing recorded for this tab. " + tabs[tab]?.guide,
+          ),
+        );
+      box.append(el("h2", r.cells[0]));
+      // Throughput leads with the rate and places the fields itself.
+      if (tab !== "Throughput") box.append(fieldsOf(tabs[tab], r));
+      if (tab === "Presets") {
+        if (r.x)
+          box.append(
+            grid(
+              ["Configuration", ...Object.values(routes)],
+              [
+                ["Default", ...defaults(r.x)],
+                [r.status, ...r.cells.slice(2)],
+              ],
+            ),
+          );
+      } else if (tab === "Settings" || tab === "Repairs") inspectItem(box, r.x);
+      else if (tab === "Rust costs") inspectCost(box, r);
+      else if (tab === "Throughput") return inspectSpeed(box, r);
+      else if (tab === "History") {
+        const ours = throughput.OUR_CALL_ID;
+        // The Throughput tab's words for the same input, from their one owner (`inputNames`).
+        const input = throughput.inputNames().ofJob(r.test);
+        box.append(
+          el("strong", input.label),
+          ...(input.about ? [el("p", input.about)] : []),
+          el(
+            "p",
+            !r.calibrated
+              ? "Missing clean reference. Rates withheld."
+              : "1× = " +
+                  r.reference +
+                  " on clean JSON here. Bars compare calls with the same declared work.",
+          ),
+        );
+        box.append(el("small", "Benchmark runner · " + r.runner));
+        const bands = Map.groupBy(r.peers, ([, rate]) => rate);
+        const other = r.values.filter((entry) => !r.peers.includes(entry));
+        // One band per rate; each name in it carries its own side, since ours and a rival can tie,
+        // and the meter is ours when any name in the band is.
+        for (const [rate, entries] of bands) {
+          const band = el(
+            "div",
+            (rate == null ? "No rate" : display(ratio(rate))) + "  ·  ",
+            "band",
+          );
+          entries.forEach(([lib], i) => {
+            const { label, side } = r.who.get(lib);
+            if (i > 0) band.append(", ");
+            band.append(markName(el("span", lib === ours && r.call ? r.call : label), side));
+          });
+          box.append(band);
+          const sides = new Set(entries.map(([lib]) => r.who.get(lib).side));
+          if (rate != null)
+            box.append(meter(rate / r.peers[0][1], sides.has("ours") ? "side-ours" : ""));
+        }
+        if (other.length) {
+          box.append(el("h3", "Other calls · outside this comparison"));
+          for (const [id, rate] of other) {
+            const { label, side } = r.who.get(id);
+            const result = rate == null ? "No rate" : display(ratio(rate));
+            box.append(markName(el("div", label + " · " + result), side));
+          }
+        }
+        box.append(
+          el("h3", "Our call on each runner · " + input.label),
+          el("p", "Each runner uses its own 1×. These ratios cannot rank runners."),
+          grid(
+            ["Runtime", "Call", "1× clean", "Our call ratio"],
+            tabs.History.rows
+              .filter((row) => row.test === r.test && row.call)
+              .map(({ cells }) => [cells[0], cells[2], cells[5], cells[3]]),
+          ),
+          el(
+            "p",
+            "TS = TypeScript. TS stream uses createStreamParser with sharedView. Rust parse uses the default byte parser; Rust streams have no single call of ours, so their rows name none and list every Rust stream reader above. Other calls and copies of rival engines are ours. Separate observations lack a matching public call or measure different work. Python and C/C++ runs contain rivals only.",
+          ),
+          el(
+            "p",
+            "No rate means the baseline lacks a result. It cannot distinguish an absent run from an answer that failed the comparison.",
+          ),
+        );
+        const costs = el("button", "Inspect Rust variants by instruction count →");
+        costs.onclick = () => restart("Rust costs");
+        box.append(costs);
+      } else if (tab === "Bench checks") {
+        const { shared, input, expected, actual, ...job } = r.x;
+        const fixture = d.fixtures[shared];
+        box.append(code(job));
+        if (input != null || fixture)
+          box.append(el("h3", "Input"), code(input ?? fixture.text, "source"));
+        if (expected != null || fixture)
+          box.append(el("h3", "Expected"), code(expected ?? fixture.expected));
+        if (actual != null) box.append(el("h3", "Recorded result"), code(actual));
+        if (fixture) box.append(fold("Shared fixture", fixture));
+      } else if (tab === "Bundle") {
+        box.append(
+          grid(
+            ["Bytes", "Initial", "Total"],
+            Object.keys(r.x.total).map((k) => [k, r.x.initial[k], r.x.total[k]]),
+          ),
+          fold("Tools and compression", {
+            tools: d.bundle.tools,
+            compression: d.bundle.compression,
+          }),
+        );
+      } else example(box, r.x);
+    }
+    function change(values, replace = false) {
+      const params = new URLSearchParams(location.hash.slice(1));
+      for (const [key, value] of Object.entries(values)) {
+        if (value == null || value === "") params.delete(key);
+        else params.set(key, value);
+      }
+      history[replace ? "replaceState" : "pushState"](null, "", "#" + params);
+      render();
+    }
+    function choices(node, options, current) {
+      node.replaceChildren(
+        ...options.map(([value, label]) => new Option(label, value, false, value === current)),
+      );
+    }
+    /*
+     * Colour: one categorical palette slot per value of the colour axis, most frequent value
+     * first, counted over the rows the filters leave. Counting over the whole tab kept colours
+     * fixed across filters but gave a 30-library axis eight colours and grey for the rest, so a
+     * filtered view of a few libraries could be all grey; telling apart what is on screen wins.
+     * A value that is a verdict keeps its verdict tone instead, so green and red always mean
+     * matched and differs.
+     */
+    const PALETTE = 8;
+    const slotCache = new WeakMap();
+    // The side code (ours, rival) a value of the tab's side field names, read from a row
+    // holding it: the field shows words (`SIDE_LABEL`), the marks key on the code.
+    const sideOfValue = (t, axis, value) =>
+      axis === t?.side ? t.rows.find((r) => r.axes[axis] === value)?.side : undefined;
+    function colourOf(t, axis, value) {
+      // A side has one colour on every surface, so colouring by the side field uses it, never a
+      // palette slot that would paint ours another hue than its band; a rival is grey.
+      if (axis === t.side)
+        return sideOfValue(t, axis, value) === "ours" ? "var(--ours-bar)" : "var(--c-none)";
+      const tone = color(String(value));
+      if (tone === "ok" || tone === "bad" || tone === "warn") return "var(--" + tone + "-c)";
+      const rows = active?.t === t ? active.rows : t.rows;
+      if (!slotCache.has(rows)) slotCache.set(rows, new Map());
+      const slots = slotCache.get(rows);
+      if (!slots.has(axis))
+        slots.set(
+          axis,
+          facets.colourSlots(
+            rows.map((r) => r.axes),
+            axis,
+            PALETTE,
+          ),
+        );
+      const slot = slots.get(axis).get(value);
+      return slot == null ? "var(--c-none)" : "var(--c" + slot + ")";
+    }
+    const describe = (axis, value) =>
+      active?.t.valueInfo[axis]?.(value)?.about || throughput.EXPLAIN[value] || "";
+    const PICK_HINT = "Click: show only this · ⌘/Ctrl-click: add · ⇧-click: hide";
+    // A value as a button that filters the tab by it; `render` keeps its pressed state current.
+    function chip(axis, value, text = value) {
+      const button = el("button", text, "v");
+      button.type = "button";
+      button.dataset.axis = axis;
+      button.dataset.value = value;
+      const about = describe(axis, value);
+      button.title = (about ? about + "\n" : "") + PICK_HINT;
+      if (axis === active?.colour) {
+        button.classList.add("dot");
+        button.style.setProperty("--c", colourOf(active.t, axis, value));
+      }
+      // A verdict reads in its tone wherever it appears, coloured axis or not; a side value in
+      // its side's colour, like the rows it keeps.
+      const tone = color(String(value));
+      if (tone) button.classList.add(tone);
+      markName(button, sideOfValue(active?.t, axis, value));
+      return button;
+    }
+    const modeOf = (e) => (e.shiftKey ? "hide" : e.metaKey || e.ctrlKey ? "add" : "only");
+    function pickValue(axis, value, mode) {
+      const params = facets.pick(new URLSearchParams(location.hash.slice(1)), axis, value, mode);
+      // Keep the selected row while it still passes; project() falls back to the first row.
+      history.pushState(null, "", "#" + params);
+      render();
+    }
+    function chipStates(selection) {
+      for (const button of document.querySelectorAll("button.v")) {
+        const { axis, value } = button.dataset;
+        button.setAttribute("aria-pressed", String(selection[axis]?.has(value) === true));
+        button.classList.toggle("out", selection["-" + axis]?.has(value) === true);
+        // Colours follow the listed rows, so a value kept on screen across a filter re-tints.
+        const dot = axis === active.colour;
+        button.classList.toggle("dot", dot);
+        if (dot) button.style.setProperty("--c", colourOf(active.t, axis, value));
+      }
+    }
+    // One menu per axis over the tab's whole row set. Each offers the values the other menus leave
+    // reachable, with counts, and keeps picked values listed (and removable) so they can be cleared.
+    function facetBar(t, selection) {
+      const bar = $("#facets");
+      bar.hidden = !t.axes.length;
+      // The narrow-window summary of the field menus says how many are set, so a folded filter
+      // never narrows the rows unseen.
+      const toggle = $("#filters-toggle");
+      const set = Object.keys(selection).length;
+      toggle.hidden = bar.hidden;
+      toggle.textContent = set ? "Filters · " + set + " set" : "Filters";
+      const open = new Set([...bar.querySelectorAll("details[open]")].map((n) => n.dataset.axis));
+      const typed = new Map(
+        [...bar.querySelectorAll("details[open] input[type=search]")].map((n) => [
+          n.closest("details").dataset.axis,
+          n.value,
+        ]),
+      );
+      const values = t.rows.map((r) => r.axes);
+      // What each closed menu would offer under the other menus' filters, in one pass.
+      const offered = facets.reachable(values, selection, t.keys);
+      bar.replaceChildren(
+        ...t.axes.flatMap(([axis, label]) => {
+          // The closed menu needs only the picked values; the value list (counts over every row)
+          // is built when the menu opens, since building all of them cost about 5 ms per render.
+          const picked = [
+            ...[...(selection[axis] ?? [])].map((value) => [value, 0, "in"]),
+            ...[...(selection["-" + axis] ?? [])].map((value) => [value, 0, "out"]),
+          ];
+          // A field with one value across the whole tab filters nothing; the sidebar still shows it.
+          if (!picked.length && t.distinct.get(axis) < 2) return [];
+          const menu = el("details", null, picked.length ? "chosen" : "");
+          menu.dataset.axis = axis;
+          menu.open = open.has(axis);
+          const summary = el("summary");
+          summary.append(el("span", label, "axis"));
+          // Unfiltered shows only how many values the menu holds: no pill and no blue border already
+          // say nothing is picked, so "All ·" on every menu cost width that wrapped the bar.
+          if (!picked.length) {
+            const count = el("span", String(offered.get(axis)), "all");
+            count.title = offered.get(axis) + " values, none picked: every row passes";
+            summary.append(count);
+          }
+          for (const [value, , state] of picked) {
+            const remove = el("button", (state === "out" ? "≠ " : "") + value, "pill " + state);
+            remove.type = "button";
+            remove.title = "Remove this filter";
+            remove.onclick = (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              pickValue(axis, value, "clear");
+            };
+            summary.append(remove);
+          }
+          if (axis === active.colour) summary.append(el("span", "●", "colour-axis"));
+          const pop = el("div", null, "pop");
+          menu.append(summary, pop);
+          // On the opening click itself: `toggle` fires a task later, after which a fast click on a
+          // value would find no list yet. Keyboard opening (Enter, Space) clicks the summary too.
+          summary.addEventListener("click", () => {
+            if (!menu.open && !pop.firstChild) fill();
+          });
+          if (menu.open) fill();
+          return menu;
+          function fill() {
+            const options = facets.facet(values, selection, t.keys, axis, t.order[axis]);
+            const list = el("div", null, "list");
+            const find = el("input");
+            find.type = "search";
+            find.placeholder = "Find " + label.toLowerCase();
+            find.value = typed.get(axis) ?? "";
+            const peak = Math.max(1, ...options.map(([, count]) => count));
+            for (const [value, count, state] of options) {
+              const option = el("div", null, "option " + state);
+              option.dataset.value = value.toLowerCase();
+              const box = el("input");
+              box.type = "checkbox";
+              box.checked = state === "in";
+              box.indeterminate = state === "out";
+              box.onchange = () => pickValue(axis, value, state === "out" ? "clear" : "add");
+              const name = el("label");
+              name.append(box, el("span", value, "name"));
+              name.title = describe(axis, value);
+              if (axis === active.colour) name.style.setProperty("--c", colourOf(t, axis, value));
+              const n = el("span", count, "count");
+              n.style.setProperty("--f", count / peak);
+              const only = el("button", "only", "act");
+              only.type = "button";
+              only.title = "Show only " + value;
+              only.onclick = () => pickValue(axis, value, "only");
+              const hide = el("button", state === "out" ? "show" : "hide", "act");
+              hide.type = "button";
+              hide.title = (state === "out" ? "Stop hiding " : "Hide ") + value;
+              hide.onclick = () => pickValue(axis, value, "hide");
+              // Shown over the row's right end on hover or focus only (`.acts`): a column kept
+              // for them stood empty beside every value and squeezed the names out.
+              const acts = el("span", null, "acts");
+              acts.append(only, hide);
+              option.append(name, n, acts);
+              list.append(option);
+            }
+            const filterList = () => {
+              const needle = find.value.trim().toLowerCase();
+              for (const option of list.querySelectorAll(".option"))
+                option.hidden = !option.dataset.value.includes(needle);
+            };
+            find.oninput = filterList;
+            find.onkeydown = (e) => {
+              if (e.key !== "Enter") return;
+              const first = list.querySelector(".option:not([hidden]) .act");
+              first?.click();
+            };
+            filterList();
+            const foot = el("div", null, "foot");
+            const clear = el("button", "Clear", "act");
+            clear.type = "button";
+            clear.disabled = !picked.length;
+            clear.onclick = () => change({ [axis]: null, ["-" + axis]: null });
+            foot.append(el("span", options.length + " values", "muted"), clear);
+            pop.append(...(options.length > 8 ? [find] : []), list, foot);
+            if (typed.has(axis)) find.focus({ preventScroll: true });
+            // A list as wide as its longest name can pass the window's right edge from a menu
+            // near it; it then opens leftwards from the menu's right edge. Measured once the
+            // menu is open, since a closed one has no box.
+            requestAnimationFrame(() => {
+              pop.classList.remove("leftward");
+              if (pop.getBoundingClientRect().right > document.documentElement.clientWidth - 4)
+                pop.classList.add("leftward");
+            });
+          }
+        }),
+      );
+    }
+    // What the filtered rows add up to: how many, and the measure's best and median.
+    // Only the matrix needs a compound key to place otherwise identical headings.
+    const WITHIN = "\u0004";
+    const withinKeys = (t) => [].concat(t.measure?.within ?? []);
+    const withinOf = (t, r) =>
+      withinKeys(t)
+        .map((k) => [].concat(r.axes[k]).join(", "))
+        .join(WITHIN);
+    const withinText = (value) => value.split(WITHIN).join(" · ");
+    function digest(t, rows, vary, matrix) {
+      const box = $("#range");
+      const counted =
+        rows.length === t.rows.length
+          ? rows.length + " rows"
+          : rows.length + " of " + t.rows.length;
+      const values = t.measure
+        ? rows.map((r) => t.measure.of(r)).filter((v) => v != null && Number.isFinite(v))
+        : [];
+      if (!values.length || (values.length === 1 && !t.measure.total))
+        return (box.textContent = counted);
+      if (t.measure.total)
+        return box.replaceChildren(
+          el("span", counted),
+          el(
+            "span",
+            " · " + fmt(values.reduce((a, b) => a + b, 0)) + " " + t.measure.label,
+            "muted",
+          ),
+        );
+      // The matrix splits incomparable figures into their own rows, columns and tables and its
+      // legend says so; the filter buttons below would repeat the field menus in three more lines
+      // above it, so there the line keeps only the count.
+      if (matrix && vary.length) return (box.textContent = counted);
+      if (vary.length) {
+        // A best or median across values that cannot be compared would rank them anyway, so name
+        // each field whose values differ here; each name opens that field's menu, which already
+        // lists and counts every value. Copying the values here repeated the menus directly above
+        // in five more lines. One click still reaches a comparable set: `like` keeps the most common
+        // COMBINATION of the mixed fields' values (each field's own most common value can leave no
+        // row in common), where the old per-value buttons took a click per field.
+        const like = el("button", "Rank like with like", "act like");
+        like.type = "button";
+        like.title =
+          "Ranks here mix values that cannot be compared. Keep the largest set of rows that share every one of these values";
+        like.onclick = () => {
+          const combo = (r) => JSON.stringify(vary.map((key) => r.axes[key]));
+          const top = JSON.parse(facets.tally(rows.map(combo))[0][0]);
+          let params = new URLSearchParams(location.hash.slice(1));
+          vary.forEach((key, n) => (params = facets.pick(params, key, top[n], "only")));
+          history.pushState(null, "", "#" + params);
+          render();
+        };
+        // The names sit in one inline span: as separate children of the flex line, its gap pushed
+        // every comma away from the name before it. They fold with the menus they open
+        // (`fold-body`): on a narrow window the menus are folded away, and a name opening a
+        // hidden menu did nothing while costing three lines.
+        const fields = el("span", null, "fold-body");
+        fields.append(
+          ...vary.flatMap((key, n) => {
+            const open = el("button", t.axes.find(([k]) => k === key)?.[1] ?? key, "act");
+            open.type = "button";
+            open.title = "Pick one value to rank like with like";
+            open.onclick = () => {
+              const menu = document.querySelector(`#facets details[data-axis="${key}"]`);
+              // Through the summary's own click: it builds the value list the menu opens with.
+              const summary = menu?.querySelector("summary");
+              if (!summary || menu.open) return;
+              summary.click();
+              summary.focus();
+            };
+            return [el("span", n ? ", " : "", "muted"), open];
+          }),
+        );
+        return box.replaceChildren(
+          el("span", counted),
+          // Folded with the menus: the button's tooltip carries the same warning on a short window.
+          el("span", " · ranks mix different", "muted fold-body"),
+          fields,
+          el("span", " · ", "muted"),
+          like,
+        );
+      }
+      values.sort((a, b) => a - b);
+      const format = t.measure.format ?? fmt;
+      const best = t.measure.better === "high" ? values.at(-1) : values[0];
+      const mid = values[values.length >> 1];
+      box.replaceChildren(
+        el("span", counted),
+        el(
+          "span",
+          " · best " + format(best) + " · median " + format(mid) + " " + t.measure.label,
+          "muted",
+        ),
+      );
+    }
+    // Hover text for a throughput row: the reader's record, the input, the timed work, and the
+    // reason behind an empty rate.
+    function explain(tr, row) {
+      const reader = row.reader;
+      tr.cells[0].title = reader
+        ? reader.about + "\n" + reader.call
+        : "No record: add one to READERS in bench/prior-art/inspection-scope.ts";
+      for (const td of tr.cells)
+        if (throughput.EXPLAIN[td.textContent]) td.title ||= throughput.EXPLAIN[td.textContent];
+      const at = throughput.columnOf;
+      tr.cells[at("Input")].title = describe("input", row.axes.input);
+      if (reader)
+        tr.cells[at("Work timed")].title =
+          "Copy: " +
+          reader.timed.copy +
+          "\nReused across calls: " +
+          reader.timed.reuse +
+          "\nResult: " +
+          reader.timed.result;
+      tr.cells[at("MB/s")].classList.add("rate");
+      tr.cells[at("Work timed")].classList.add("timed");
+    }
+    // Cells without a rate, one line per reason naming its readers, in harm order, under the table.
+    function* absentList(all, selection, q) {
+      const box = $("#absent");
+      const groups = all ? throughput.absencesOf(all, selection ?? {}, q) : [];
+      box.hidden = groups.length === 0;
+      if (box.hidden) return box.replaceChildren();
+      box.replaceChildren(el("h2", "Missing or excluded rates"));
+      let kind;
+      for (const g of groups) {
+        if (g.kind !== kind) {
+          kind = g.kind;
+          const verdict = throughput.VERDICTS[kind];
+          const head = el("h3", verdict.label);
+          head.dataset.kind = kind;
+          box.append(head, el("p", verdict.why, "why"));
+        }
+        const line = el("p", null, "absent");
+        line.dataset.kind = kind;
+        // A group's own reason, when it says more than its kind's explanation above; a generic one
+        // repeated it word for word under every heading.
+        if (g.why !== throughput.VERDICTS[kind].why) line.append(el("b", g.why), " · ");
+        g.inputs.forEach((input, n) => line.append(n ? ", " : "", chip("input", input)));
+        line.append(" · ");
+        g.readers.forEach((r, n) => {
+          const who = chip("call", r.label);
+          markName(who, r.side);
+          line.append(n ? ", " : "", who);
+          // Runtimes appear only where the reason holds on some of the reader's runtimes.
+          if (r.runtimes.length) {
+            line.append(" (");
+            r.runtimes.forEach((runtime, k) =>
+              line.append(k ? ", " : "", chip("runtime", runtime)),
+            );
+            line.append(")");
+          }
+          // The excluded timings stay visible as one range per reader, not one line per cell.
+          if (r.recorded) {
+            const [lo, hi] = r.recorded.map(throughput.roundRate);
+            line.append(` ${lo === hi ? lo : lo + "–" + hi} MB/s timed`);
+          }
+          // What the runs saw for this reader (its error, where its answer departs): the answer to
+          // "failed with what?" and "differs how?", beside the reader it belongs to.
+          if (r.seen.length) line.append(" ", el("span", "(" + r.seen.join("; ") + ")", "muted"));
+        });
+        box.append(line);
+        yield;
+      }
+    }
+    let active,
+      shown = null,
+      filling,
+      applyScope;
+    // Sticky at the pane's top-right however far its content scrolls (`.pane-close`).
+    const closer = el("div", null, "pane-close");
+    const closeButton = el("button", "×");
+    closeButton.type = "button";
+    closeButton.title = "Hide details (Show details in the toolbar brings them back)";
+    closeButton.setAttribute("aria-label", "Hide details");
+    closeButton.onclick = () => change({ wide: 1 });
+    closer.append(closeButton);
+    // A row table turns into blocks (`section.reflow`) exactly when its content cannot fit its
+    // columns: the table is wider than its box, or some cell holds an unbreakable unit (a word, or
+    // a whole `nowrap` label) wider than its column. No window or fixed width can know that (a
+    // 925 px minimum scrolled tables sideways on 1440 px desktops; a 640 px threshold let History
+    // overflow at 1200 px). Units are measured from TEXT on a canvas, never from laid-out cells:
+    // text exists for every row, including rows `content-visibility` has not laid out, so one pass
+    // per render covers the whole table, costs no layout, and nothing changes while the reader
+    // scrolls. The same widest unit sizes every block cell, so a label stays over its value and
+    // no token breaks mid-word. A box resize reuses the units; only the column widths are re-read.
+    const ruler = document.createElement("canvas").getContext("2d");
+    let units = null; // per column: widest unbreakable unit in px (padding included), per render
+    let fittedWidth = -1;
+    function measureUnits(list) {
+      const first = list.querySelector("tbody tr");
+      if (!first) return [];
+      // Font and padding per column, read from the first row (valid because one builder, `build`,
+      // makes every #list row one record with every column; a heading row would break it).
+      // Whether a cell wraps at all (a `nowrap` cell's whole text is one unit) varies by the
+      // cell's class within a column (a verdict cell, `td.ok`, is `nowrap`), so it is read once per
+      // column and class: read from the first row alone, "Replay unverified" was measured word by
+      // word and spilled over its neighbour.
+      const columns = [...first.children].map((cell) => {
+        const style = getComputedStyle(cell);
+        const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+        // From longhands: the `font` shorthand serialises as "" once a longhand it cannot express is
+        // set (the tables' `font-variant-numeric: tabular-nums`), and the ruler then measured in its
+        // default 10px font, a third short, so spilling columns never reflowed.
+        const font = [style.fontStyle, style.fontWeight, style.fontSize, style.fontFamily].join(
+          " ",
+        );
+        return { font, padding, wraps: new Map(), widest: 0 };
+      });
+      const whole = (column, cell) => {
+        if (!column.wraps.has(cell.className))
+          column.wraps.set(cell.className, getComputedStyle(cell).whiteSpace === "nowrap");
+        return column.wraps.get(cell.className);
+      };
+      // Column by column, so each font is set once: assigning `font` re-parses it every time.
+      const rows = [...list.querySelectorAll("tbody tr")];
+      // Values repeat down a column ("main", a status), so each distinct unit is measured once.
+      return columns.map((column, i) => {
+        const distinct = new Set();
+        for (const tr of rows) {
+          const cell = tr.children[i];
+          if (!cell) continue;
+          // A name's " · " parts are `nowrap` (`.part`): each part, not each word, is one unit.
+          const parts = [...cell.querySelectorAll(".part")].map((part) => part.textContent);
+          const text = cell.textContent.trim();
+          for (const unit of whole(column, cell)
+            ? [text]
+            : parts.length
+              ? parts
+              : text.split(/\s+/))
+            if (unit) distinct.add(unit);
+        }
+        ruler.font = column.font;
+        for (const unit of distinct)
+          column.widest = Math.max(column.widest, ruler.measureText(unit).width);
+        return Math.ceil(column.widest + column.padding + 2);
+      });
+    }
+    // Every layout decision above the table, measured from content, never a window breakpoint
+    // (breakpoints were judged at the sizes they were tuned at and failed between them: a 760 px
+    // tall window kept a third of itself in controls). Order matters: the header's line count and
+    // the pane stacking change how far down the table starts, which decides the fold.
+    function fitChrome() {
+      // The capture source would be cut, or the tabs would scroll: the source takes its own line
+      // and the tabs the brand's whole line (`header.crowded`).
+      const header = $("header");
+      const cut = (node) => node.scrollWidth > node.clientWidth + 1;
+      // The details pane wrapped under the table (`.split` flex-wraps by content widths).
+      const work = $("#work");
+      work.classList.toggle(
+        "stacked",
+        work.classList.contains("split") && $("aside").offsetTop > $("section").offsetTop + 1,
+      );
+      // Unfolded, the blocks above the table would push it below a third of the window: a third
+      // spent on chrome made the view unusable.
+      const root = document.documentElement;
+      root.classList.remove("fold-controls");
+      header.classList.remove("crowded");
+      header.classList.toggle("crowded", cut($("#source")) || cut($("nav")));
+      root.classList.toggle("fold-controls", work.getBoundingClientRect().top > innerHeight / 3);
+      // Folded, the source line hides from the bar (it moves into "About this view"), so whether
+      // the bar is crowded is decided again from the tabs alone.
+      if (root.classList.contains("fold-controls"))
+        header.classList.toggle("crowded", cut($("nav")));
+    }
+    function fitTable(force = true) {
+      fitChrome();
+      const box = $("section");
+      const list = $("#list");
+      if (!force && box.clientWidth === fittedWidth) return;
+      fittedWidth = box.clientWidth;
+      box.classList.remove("reflow");
+      if (list.hidden) return;
+      if (force || units === null) units = measureUnits(list);
+      const first = list.querySelector("tbody tr");
+      const widths = first ? [...first.children].map((cell) => cell.clientWidth) : [];
+      const reflow =
+        list.scrollWidth > box.clientWidth + 1 || units.some((unit, i) => unit > widths[i] + 1);
+      box.classList.toggle("reflow", reflow);
+      // The name cell spans the block's first line; every other column gets its own basis (`--b1`…).
+      if (reflow)
+        units.slice(1).forEach((unit, i) => list.style.setProperty("--b" + (i + 1), unit + "px"));
+    }
+    // The ONE layout trigger: the section fills the window, so every window resize (height-only
+    // included) and every pane change reaches this observer. A second trigger runs every fit twice.
+    new ResizeObserver(() => requestAnimationFrame(() => fitTable(false))).observe($("section"));
+    // One handler for every `data-narrow-fold` block: blocks are rebuilt on each render, so a
+    // listener on the button itself would be lost, while the open state lives on the block.
+    // The guide is cut to one line; a click opens the rest in place and closes it again.
+    $("#guide").onclick = () => $("#guide").classList.toggle("open");
+    document.addEventListener("click", (e) => {
+      const summary = e.target.closest?.(".fold-summary");
+      if (!summary) return;
+      const open = summary.closest("[data-narrow-fold]").classList.toggle("unfolded");
+      summary.setAttribute("aria-expanded", String(open));
+    });
+    const nodes = new Map();
+    function render() {
+      // Only a completed view can be reused. Interruptions discard the
+      // continuation before the next selection can receive any of its rows.
+      const previous = filling == null ? active : null;
+      cancelAnimationFrame(filling);
+      const work = $("#work");
+      const steps = paint(previous);
+      function advance() {
+        // Leave most of a frame for style, layout and input. Always take
+        // one step even if the clock jumps while the browser is busy.
+        const until = performance.now() + 1.5;
+        try {
+          do {
+            if (steps.next().done) {
+              filling = null;
+              fitTable();
+              work.ariaBusy = "false";
+              return;
+            }
+          } while (performance.now() < until);
+          filling = requestAnimationFrame(advance);
+        } catch (error) {
+          work.ariaBusy = "false";
+          throw error;
+        }
+      }
+      work.ariaBusy = "true";
+      advance();
+    }
+    function* paint(previous) {
+      const params = new URLSearchParams(location.hash.slice(1));
+      active = project(tabs, params, previous);
+      remember(active.tab, params);
+      const { tab, t, q, order, sort, rows, index, wide, colour, matrix } = active;
+      // Rows are built once per tab and colour axis; filters and sorts reorder the same nodes.
+      const recolour = previous?.t !== t || previous.colour !== colour;
+      if (recolour) {
+        nodes.clear();
+        shown = null;
+      }
+      const changed = previous?.rows !== rows || recolour;
+      const switched = Boolean(previous?.matrix) !== Boolean(matrix);
+      const rebuildMatrix =
+        matrix &&
+        (changed ||
+          switched ||
+          JSON.stringify(previous?.matrix) !== JSON.stringify(matrix) ||
+          previous?.rows[previous.index] !== rows[index]);
+      if (rebuildMatrix) {
+        $("#matrix").replaceChildren();
+        $("#matrix-tools").replaceChildren();
+      }
+      const gapsChanged =
+        previous?.t !== t || previous.picked !== active.picked || previous.q !== q;
+      if (gapsChanged) $("#absent").hidden = true;
+      $("#list").hidden = Boolean(matrix);
+      $("#matrix").hidden = !matrix;
+      $("#matrix-tools").hidden = !matrix;
+      const paned = !wide && !matrix;
+      $("#work").className = paned ? "split" : "wide";
+      // The count line depends on the rows and on the view: the matrix drops its filter buttons.
+      if (changed || switched) digest(t, rows, active.vary, matrix);
+      if (changed) {
+        for (const btn of document.querySelectorAll("nav button"))
+          btn.setAttribute("aria-pressed", btn.textContent === tab);
+        // A narrow window shows the tabs as one scrolling row: keep the open tab in it, or the
+        // reader cannot see where they are. Scrolls only the row (`nearest`), never the page.
+        const current = document.querySelector('nav [aria-pressed="true"]');
+        if (current) {
+          const row = current.parentElement;
+          row.scrollLeft = Math.max(
+            0,
+            current.offsetLeft - (row.clientWidth - current.offsetWidth) / 2,
+          );
+        }
+        $("h1").textContent = t.title;
+        // The whole fold, summary included: a "Totals" button over no tiles would open nothing.
+        $("#stats-fold").hidden = ["Throughput", "History", "Rust costs", "Bundle"].includes(tab);
+        $("section").dataset.view = tab;
+        $("#guide").textContent = t.guide;
+        $("#guide").title = t.guide;
+        $("input").value = q;
+        $("input").placeholder =
+          tab === "Throughput" ? "Find a reader, runtime or input   /" : "Find in " + tab + "   /";
+        if (recolour || previous.picked !== active.picked || previous.q !== q) {
+          facetBar(t, active.selection);
+        }
+        // Colour is a way to slice, so it sits beside the order, not inside one field's menu.
+        choices(
+          $("#colour"),
+          [...t.axes.map(([key, text]) => [key, "Colour: " + text]), ["none", "No colour"]],
+          colour ?? "none",
+        );
+        const label = {
+          "Rust costs": "Highest rival ratio",
+          Settings: "Most effect differences",
+          Repairs: "Most differences",
+          Failures: "Most calls",
+          "Bench checks": "Differences first",
+          Bundle: "Largest total",
+          Throughput: "Highest rate first",
+        }[tab];
+        choices(
+          $("#sort"),
+          [
+            ...(label ? [["", label]] : []),
+            ["source", "Source order"],
+            ...(sort ? [[order, t.columns[Math.abs(sort) - 1] + (sort > 0 ? " ↑" : " ↓")]] : []),
+          ],
+          order,
+        );
+      }
+      let rest;
+      if (!matrix && (changed || switched)) {
+        $("#list").classList.toggle("progressive", tab === "Throughput" || tab === "Rust costs");
+        headings($("#list thead"), t.columns, sort, sortBy);
+        // Bars in every figure column scale to the largest figure the filtered rows hold there.
+        t.columns.forEach((_, i) => {
+          if (!t.bars[i] || rows.length < 2 || active.vary.length) return;
+          let peak = 0;
+          for (const r of rows) {
+            const v = r.cells[i]?.value ?? r.cells[i];
+            if (typeof v === "number" && Number.isFinite(v)) peak = Math.max(peak, Math.abs(v));
+          }
+          $("#list").style.setProperty("--p" + i, peak || 1);
+        });
+        // Bar lengths rank rows, so they show only where the listed rows may be ranked; the count
+        // line names the field to narrow when they are hidden.
+        $("#list").classList.toggle("no-bars", rows.length < 2 || active.vary.length > 0);
+        // Colours follow the listed rows (`colourOf`), so a cached row is re-tinted every time.
+        const tinted = (r, row) => {
+          const tint = colour && r.axes[colour];
+          if (tint != null)
+            row.style.setProperty("--c", colourOf(t, colour, [].concat(tint)[0] ?? "—"));
+          return row;
+        };
+        const build = (r) => {
+          if (nodes.has(r)) return tinted(r, nodes.get(r));
+          const row = tinted(r, el("tr")),
+            button = el("button", r.cells[0]);
+          markName(button, r.side);
+          // The whole row carries its side (`markRow`), not only its name: in a long sorted list
+          // a name's colour alone did not let a reader pick out every one of ours.
+          markRow(row, r.side);
+          // A " · " label ("Sonic copy · &[u8]") may wrap only between its parts: a line break
+          // inside "&[u8]" reads as two axes.
+          const parts = String(r.cells[0]).split(" · ");
+          if (parts.length > 1)
+            button.replaceChildren(
+              ...parts.flatMap((part, i) => [...(i ? [" · "] : []), el("span", part, "part")]),
+            );
+          row.insertCell().append(button);
+          row.onclick = () => {
+            change({ id: r.i, wide: null });
+            $("aside").focus();
+          };
+          r.cells
+            .slice(1)
+            .forEach((v, i) =>
+              row.append(cell(v, tab === "Repairs" && i < 3 && v ? "bad" : color(v))),
+            );
+          if (r.row) explain(row, r.row);
+          [...row.cells].forEach((td, i) => {
+            // A cell showing an axis value filters by it from its hover button (`.cell-pick`).
+            const axis = t.cellAxes[i];
+            const value = axis && r.axes[axis];
+            if (typeof value === "string" && value !== "—") {
+              td.dataset.axis = axis;
+              td.dataset.value = value;
+            }
+            const v = r.cells[i]?.value ?? r.cells[i];
+            if (t.bars[i] && typeof v === "number" && Number.isFinite(v)) {
+              td.classList.add("bar");
+              td.style.backgroundSize = "calc(100% * " + Math.abs(v) + " / var(--p" + i + ")) 3px";
+            }
+          });
+          nodes.set(r, row);
+          return row;
+        };
+        // Fill the viewport first. Leave room for layout between batches and
+        // keep the whole table available to browser find once it settles.
+        const first = Math.ceil(innerHeight / 24);
+        $("#rows").replaceChildren(...rows.slice(0, first).map(build));
+        rest = function* () {
+          const body = $("#rows");
+          for (let i = first; i < rows.length; i++) {
+            const node = build(rows[i]);
+            body.append(node);
+            if (i === index) node.setAttribute("aria-selected", "true");
+            yield;
+          }
+        };
+      }
+      $("#as-rows").setAttribute("aria-pressed", String(!matrix));
+      $("#as-matrix").setAttribute("aria-pressed", String(Boolean(matrix)));
+      $("#as-matrix").disabled = t.axes.length < 1;
+      // Controls the matrix ignores leave it: it has its own Order and draws no row colours, so
+      // the row sort and colour menus there cost a line and changed nothing.
+      $("#layout").hidden = Boolean(matrix);
+      $("#sort").hidden = Boolean(matrix);
+      $("#colour").hidden = Boolean(matrix) || !t.axes.length;
+      $("#layout").textContent = wide ? "Show details" : "Hide details";
+      $("#layout").onclick = () => change({ wide: wide ? null : 1 });
+      // "Clear filters" has nothing to clear without a filter or a search: say so by disabling it.
+      $("#clear").disabled = !q && Object.keys(active.selection).length === 0;
+      nodes.get(previous?.rows[previous.index])?.removeAttribute("aria-selected");
+      nodes.get(rows[index])?.setAttribute("aria-selected", "true");
+      const inspectChanged = paned && shown !== rows[index];
+      if (inspectChanged) {
+        $("aside").replaceChildren(closer);
+        yield;
+        applyScope = inspect($("aside"), tab, rows[index]);
+        // The pane closes from itself, where the reader is looking; `inspect` rebuilds its
+        // content, so the button is put back each time.
+        $("aside").prepend(closer);
+        shown = rows[index];
+      }
+      if (paned && applyScope) applyScope(active.selection);
+      // Scroll only after both panes have their final contents. Reading offsets
+      // earlier forces layout of the previous selection as well as this one.
+      if (inspectChanged) $("aside").scrollTop = 0;
+      if (!matrix && (changed || switched) && !index) $("section").scrollTop = 0;
+      yield;
+      if (rebuildMatrix) yield* matrixView(t, rows, matrix, rows[index]);
+      if (rest) yield* rest();
+      if (gapsChanged) yield* absentList(t.absent, active.selection, q);
+      chipStates(active.selection);
+      // History navigation can move within an unchanged order. Center a
+      // distant target after the gaps arrive so estimated row heights can
+      // settle without clipping it at the bottom of either scroll container.
+      if (!matrix && (rest || index !== previous?.index)) {
+        const selected = nodes.get(rows[index]);
+        if (selected && (index || !rest)) {
+          const item = selected.getBoundingClientRect();
+          const bottom = Math.min(innerHeight, $("section").getBoundingClientRect().bottom);
+          if (item.top < $("#list thead").getBoundingClientRect().bottom || item.bottom > bottom)
+            selected.scrollIntoView({ block: "center", inline: "nearest" });
+        }
+      }
+    }
+    // A key can arrive before the first batch completes. Read the current
+    // selection even when the previous view was interrupted.
+    document.onkeydown = (e) => {
+      if (e.key === "Escape") {
+        const open = document.querySelector("#facets details[open]");
+        if (open) {
+          open.open = false;
+          open.querySelector("summary").focus();
+          return;
+        }
+      }
+      if (e.altKey || e.ctrlKey || e.metaKey || e.target.matches("input,select")) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        $("input").focus();
+      }
+      if (e.target.closest("#rows") && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+        e.preventDefault();
+        const next =
+          active.rows[e.target.closest("tr").sectionRowIndex + (e.key === "ArrowUp" ? -1 : 1)];
+        if (!next) return;
+        change({ id: next.i });
+        $("#rows [aria-selected=true] button")?.focus();
+      }
+    };
+    $("#source").textContent = "Replay · " + d.archive + "   /   Costs · " + d.revision.slice(0, 8);
+    // A narrow window truncates the line to one row; the tooltip keeps all of it.
+    $("#source").title = $("#source").textContent;
+    $(".guide .capture").textContent = $("#source").textContent;
+    for (const [k, v] of Object.entries(d.summary.corpus)) {
+      const tile = el("article"),
+        line = el("div", null, "line");
+      line.append(el("b", routes[k]), el("strong", fmt(v.differs) + " differ", "bad"));
+      tile.append(
+        line,
+        meter(v.matched / sum(v)),
+        el(
+          "small",
+          fmt(v.matched) +
+            " matched · " +
+            v.blocked +
+            " blocked · " +
+            (v.pending + v.missing) +
+            " unresolved",
+        ),
+      );
+      $("#stats").append(tile);
+    }
+    const total = el("article");
+    total.append(
+      el("b", fmt(d.summary.totals.input) + " inputs"),
+      el(
+        "p",
+        (d.summary.totals["effect differs"] ?? 0) +
+          " effect differences · " +
+          d.gaps.length +
+          " recovery gaps · " +
+          Object.values(d.replayPending).reduce((sum, count) => sum + count, 0) +
+          " benchmark gaps",
+        "bad",
+      ),
+    );
+    $("#stats").append(total);
+    for (const name of Object.keys(tabs)) {
+      const button = el("button", name);
+      button.onclick = () => resume(name);
+      $("nav").append(button);
+    }
+    /*
+     * Each tab keeps its own state: fields, colours and matrix axes belong to the tab that declared
+     * them, so a switch never carries one tab's filters into another, and returning to a tab
+     * restores how it was left. The selected row is remembered for this page only: row numbers
+     * are positions in this data, and a rebuilt report would select a different row by them.
+     */
+    const MEMORY = "pjr-explorer-tabs";
+    const remembered = (() => {
+      try {
+        return JSON.parse(localStorage.getItem(MEMORY) ?? "{}");
+      } catch {
+        return {}; // storage refused (a private window, a file:// policy): remember for this page
+      }
+    })();
+    const selections = {};
+    function remember(tab, params) {
+      const kept = new URLSearchParams(params);
+      selections[tab] = kept.get("id");
+      for (const key of ["tab", "id", "wide"]) kept.delete(key);
+      remembered[tab] = kept.toString();
+      remembered.last = tab;
+      try {
+        localStorage.setItem(MEMORY, JSON.stringify(remembered));
+      } catch {}
+    }
+    // Open `tab` as it was left, or fresh; only the layout choice carries over from the current tab.
+    function resume(tab) {
+      const params = new URLSearchParams(remembered[tab] ?? "");
+      if (selections[tab] != null) params.set("id", selections[tab]);
+      restart(tab, params);
+    }
+    // `extra` may be URLSearchParams: a field kept with two values is two pairs, which an object
+    // would collapse to one.
+    function restart(tab, extra = {}) {
+      const params = new URLSearchParams(extra);
+      params.set("tab", tab);
+      if (new URLSearchParams(location.hash.slice(1)).has("wide")) params.set("wide", "1");
+      history.pushState(null, "", "#" + params);
+      render();
+    }
+    $("input").oninput = (e) => change({ q: e.target.value, id: null }, true);
+    $("#colour").onchange = (e) => change({ colour: e.target.value }, true);
+    $("#as-rows").onclick = () => change({ view: null });
+    $("#as-matrix").onclick = () => change({ view: "matrix" });
+    // One filter button for every table cell holding a field value: moved into the cell the pointer
+    // enters rather than built per cell (hundreds of rows × fields) or inferred from where in the
+    // cell a click landed. It is a real button, so its hit area is exactly what it shows.
+    const cellPick = el("button", "▽", "cell-pick");
+    cellPick.type = "button";
+    cellPick.tabIndex = -1;
+    $("#rows").addEventListener("pointerover", (e) => {
+      const td = e.target.closest?.("td[data-axis]");
+      if (!td || td === cellPick.parentElement) return;
+      cellPick.title = "Show only " + td.dataset.value + "\n" + PICK_HINT;
+      td.append(cellPick);
+    });
+    // Value buttons anywhere (sidebar, matrix headings, the not-measured list) filter the tab.
+    document.addEventListener(
+      "click",
+      (e) => {
+        const value = e.target.closest?.("button.v");
+        if (value) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (active.t.keys.includes(value.dataset.axis))
+            pickValue(value.dataset.axis, value.dataset.value, modeOf(e));
+          return;
+        }
+        // A table cell holding an axis value filters from the filter button parked in it, or on
+        // Alt-click anywhere in it; a plain click on the row still selects the row.
+        const td = e.target.closest?.("#rows td[data-axis]");
+        if (td && (e.altKey || e.target === cellPick)) {
+          e.preventDefault();
+          e.stopPropagation();
+          pickValue(td.dataset.axis, td.dataset.value, modeOf(e));
+          return;
+        }
+        // An open field menu closes when the reader clicks elsewhere.
+        for (const menu of document.querySelectorAll("#facets details[open]"))
+          if (!menu.contains(e.target)) menu.open = false;
+      },
+      true,
+    );
+    function sortBy(sort) {
+      // Only a deliberate selection should pull the reader away from the top result.
+      change({ sort });
+    }
+    $("#sort").onchange = (e) => sortBy(e.target.value);
+    // Clears what narrows the rows (field filters, search). How they are shown (rows or matrix,
+    // its axes and cells, colour, order, details) is the reader's standing choice, each with its
+    // own control, so clearing filters never undoes it. The selected row stays selected: clearing
+    // only widens the set, so it is still listed, and the reader keeps their place in it.
+    $("#clear").onclick = () => {
+      const params = new URLSearchParams(location.hash.slice(1));
+      for (const key of ["q", ...active.t.keys.flatMap((k) => [k, "-" + k])]) params.delete(key);
+      history.pushState(null, "", "#" + params);
+      render();
+    };
+    $("#notes").append(
+      el(
+        "p",
+        "Top bars show matched deliveries per route. Binding uses the host configuration. Native uses Rust recovery. A completed review can still contain wrong answers. Excerpts show original lengths in UTF-16 units. The archive holds the full records.",
+      ),
+      el(
+        "p",
+        "Throughput shows the local capture identified on its tab. History and Bundle retain the baselines embedded when the report was built. Rust costs come from a separate cached run. None times the replay.",
+      ),
+      code({
+        archive: d.archive,
+        replayRevision: d.summary.revision ?? "unknown",
+        costRevision: d.revision,
+        runnerExit: d.status,
+      }),
+      fold("Capability gaps and missing evidence", d.gaps),
+      fold("Replay summary", d.summary),
+    );
+    window.onpopstate = render;
+    // A bare page (opened from the shell) resumes the tab last used, as it was left.
+    if (!location.hash && remembered.last && Object.hasOwn(tabs, remembered.last))
+      history.replaceState(
+        null,
+        "",
+        "#tab=" +
+          encodeURIComponent(remembered.last) +
+          (remembered[remembered.last] ? "&" + remembered[remembered.last] : ""),
+      );
+    render();
+  </script>
+</html>

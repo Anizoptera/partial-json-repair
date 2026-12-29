@@ -2,14 +2,13 @@
 
 /** Load the shared native protocol through flag-enabled Node FFI. */
 
-import { encodeEngineConfiguration } from "./engine-configuration";
+import { encodeDefaultEngineConfiguration } from "./engine-configuration";
 import { createFfiBinding } from "./ffi-binding";
 import type { FfiSymbols } from "./ffi-binding";
 import { FFI_SIGNATURES } from "./ffi-signatures";
 import { NativeEngine } from "./native-engine";
 import type { NativeEngineLoadFailure } from "./native-engine";
-import { DEFAULT_OPTIONS } from "./options";
-import type { Result } from "./types";
+import type { AzaJsonResult as Result } from "../../../src/types";
 
 type NodeLibrary = { readonly functions: FfiSymbols<bigint, bigint>; readonly lib: object };
 type NodeFfi = {
@@ -55,7 +54,7 @@ export const loadNodeFfi = (path: string): Result<NativeEngine, NativeEngineLoad
         library.functions,
         { copy: (pointer, length) => new Uint8Array(ffi.toArrayBuffer(pointer, length)) },
         BigInt,
-        encodeEngineConfiguration(DEFAULT_OPTIONS),
+        encodeDefaultEngineConfiguration(),
         library.lib,
       ),
     );

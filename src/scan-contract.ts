@@ -15,7 +15,13 @@ import type { PositionAt } from "./positions";
 import type { Tally } from "./report";
 import type { FinishedRoot } from "./root-log";
 import type { Limit, Verdict } from "./scan-diagnostics";
-import type { Cut, ParseError, Recovery, Repair } from "./types";
+import type {
+  AzaJsonCut,
+  AzaJsonLimited,
+  AzaJsonParseError,
+  AzaJsonRecovery,
+  AzaJsonRepair,
+} from "./types";
 
 /**
  * A string value that has not finished arriving, and where it belongs in the innermost open
@@ -50,18 +56,18 @@ export type ScanResult = {
   /** The finished roots still held, from absolute index `first`; a stream released those before. */
   values: unknown[];
   first: number;
-  repairs: readonly Repair[];
+  repairs: readonly AzaJsonRepair[];
   /**
    * Budgets that were exhausted. Recoverable and carried in the result: a parser contracted never to
    * lose data silently must not answer an over-deep document with a thrown `RangeError`.
    */
-  errors: readonly ParseError[];
+  errors: readonly AzaJsonParseError[];
   /**
    * A root that opened and never finished because a buffer or scalar bound refused to hold more
    * input. Not in `values`, because it is not a value — it is the recovery a `limit-reached`
    * failure carries.
    */
-  open: Recovery | undefined;
+  open: AzaJsonRecovery | undefined;
   /** Half-open source extent of each root in `values`, parallel to it. */
   spans: { start: number; end: number }[];
   /**
@@ -145,16 +151,20 @@ export type Scanner = {
   /** Whether `select` was given: results are matches, and `recovery()` is the matches still held. */
   readonly selecting: boolean;
   /** What a stopped or refused root still holds for the caller; `undefined` when nothing was built. */
-  recovery(): Recovery | undefined;
+  recovery(): AzaJsonRecovery | undefined;
   /** Transfers a decoded string prefix into terminal recovery without consuming input or closing it. */
   stopPending(): void;
   /**
    * Where the open root stops right now (see `cut.ts`); meaningful only while one is open.
    * `undefined` when it is finished and held only to see whether a comma begins a list.
    */
-  cut(): Cut | undefined;
+  cut(): AzaJsonCut | undefined;
   /** Where the source ended inside a finished root, or `undefined` when the source finished it. */
-  cutAt(valueIndex: number): Cut | undefined;
+  cutAt(valueIndex: number): AzaJsonCut | undefined;
+  /** The finished root's limit cuts; see {@link AzaJsonLimited}. */
+  limitedAt(valueIndex: number): readonly AzaJsonLimited[] | undefined;
+  /** The open root's limit cuts so far, for a failure that stops inside it. */
+  openLimited(): readonly AzaJsonLimited[] | undefined;
   /** How many matches or started occurrences have been queued, and which selectors never produced one. */
   delivered(): number;
   unmatched(): number[];
@@ -185,8 +195,8 @@ export type Scanner = {
    * Requested report slots in scan order; released prefixes are empty until compaction moves
    * the report cursors. Readable mid-stream so a report is built before the next value is scanned.
    */
-  readonly repairs: readonly (Repair | undefined)[] | undefined;
-  readonly errors: readonly (ParseError | undefined)[] | undefined;
+  readonly repairs: readonly (AzaJsonRepair | undefined)[] | undefined;
+  readonly errors: readonly (AzaJsonParseError | undefined)[] | undefined;
   /** The source rewrites so far, for `repair(text)`. See `ScanResult.edits`. */
   readonly edits: RecordedEdits;
 };

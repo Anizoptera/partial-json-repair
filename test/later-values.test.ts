@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ParserOptions, Span } from "../src/index";
+import type { AzaJsonParserOptions, AzaJsonSpan } from "../src/index";
 import {
   diagnostics,
   findJsonSpan,
@@ -22,13 +22,13 @@ import { differentialInputs, slices } from "./corpus-population";
  * `parseMany` with the same options delivers after the returned value, so the oracle here is
  * `parseMany` itself rather than a hand-written expectation that could drift from detection.
  */
-const manySpans = (text: string, options: ParserOptions): Span[] => {
-  const spans: Span[] = [];
+const manySpans = (text: string, options: AzaJsonParserOptions): AzaJsonSpan[] => {
+  const spans: AzaJsonSpan[] = [];
   for (const r of parseMany(text, { ...options, locations })) if (r.ok) spans.push(r.span);
   return spans;
 };
 
-const INPUTS: readonly (readonly [text: string, options: ParserOptions])[] = [
+const INPUTS: readonly (readonly [text: string, options: AzaJsonParserOptions])[] = [
   ['{"a":1}\n{"b":2}', {}],
   ['{"a":1}{"b":2}\n[3]', {}],
   ["{a:1}\n{b:2", {}],
@@ -72,7 +72,7 @@ describe("laterValues", () => {
   it("lists byte spans for UTF-8 input, and nothing when only whitespace follows", () => {
     const bytes = (text: string) => new TextEncoder().encode(text);
     const text = '{"é":1}\n{"b":"ü"}\n';
-    const spans: Span[] = [];
+    const spans: AzaJsonSpan[] = [];
     for (const r of parseMany(bytes(text), { locations })) if (r.ok) spans.push(r.span);
     expect(spans[1]?.start).toEqual({ offset: 9, unit: "byte" });
     expect(parse(bytes(text), { diagnostics }).diagnostics.laterValues).toEqual(spans.slice(1));

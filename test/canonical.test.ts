@@ -18,6 +18,8 @@ const sparse: number[] = [];
 sparse.length = 1;
 
 class Holder {
+  // Type-only: a `declare` field emits no runtime member for the rule to find used.
+  // eslint-disable-next-line no-unused-private-class-members
   declare private readonly x: number;
 }
 

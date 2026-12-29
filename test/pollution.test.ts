@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import type { StreamItem } from "../src/index";
+import type { AzaJsonStreamItem } from "../src/index";
 import {
   createStreamParser,
   diagnostics,
@@ -123,7 +123,7 @@ describe("no dangerous key reaches a prototype, through any verb or policy", () 
             ...[
               violation(`parse ${at}`, () => void parse(text, options)),
               violation(`repair ${at}`, () => void repair(text, options)),
-              violation(`parseMany ${at}`, () => void [...parseMany(text, options)]),
+              violation(`parseMany ${at}`, () => void Array.from(parseMany(text, options))),
             ].filter((v) => v !== undefined),
           );
         }
@@ -136,26 +136,36 @@ describe("no dangerous key reaches a prototype, through any verb or policy", () 
   // document never reaches the pending path at all, so a suite of complete inputs proves nothing
   // about it.
   it("survives every truncation of every document, fed and snapshotted", () => {
-    const found: string[] = [];
+    const cases: { at: string; run: () => void }[] = [];
     for (const key of DANGEROUS_KEY_NAMES) {
       for (const text of documentsFor(key)) {
         for (const onDangerousKey of POLICIES) {
           for (const view of [ownedView, sharedView]) {
             for (let cut = 1; cut <= text.length; cut++) {
-              const at = `${key} ${onDangerousKey} ${view.mode} ${JSON.stringify(text.slice(0, cut))}`;
-              const found1 = violation(at, () => {
-                const sp = createStreamParser({ ...LLM_FULL, onDangerousKey, view });
-                void [...sp.feed(text.slice(0, cut))];
-                sp.snapshot();
-                void [...sp.end()];
-                sp.snapshot();
+              cases.push({
+                at: `${key} ${onDangerousKey} ${view.mode} ${JSON.stringify(text.slice(0, cut))}`,
+                run: () => {
+                  const sp = createStreamParser({ ...LLM_FULL, onDangerousKey, view });
+                  void Array.from(sp.feed(text.slice(0, cut)));
+                  sp.snapshot();
+                  void Array.from(sp.end());
+                  sp.snapshot();
+                },
               });
-              if (found1 !== undefined) found.push(found1);
             }
           }
         }
       }
     }
+    // One global snapshot around the whole matrix: a polluted prototype stays polluted, so this
+    // catches every case the per-case check would, and the snapshot (every global's descriptors)
+    // was most of the test's time when taken per case, pushing it past the per-case time ceiling.
+    // Only a failure re-runs each case alone, to name the combination that changed state or threw.
+    const whole = violation("matrix", () => {
+      for (const one of cases) one.run();
+    });
+    const found =
+      whole === undefined ? [] : cases.flatMap((one) => violation(one.at, one.run) ?? []);
     expect(found).toEqual([]);
   });
 });
@@ -210,7 +220,7 @@ describe("options come from the caller, never from the prototype chain", () => {
     const huge = parse("123456789012345678901234567890", { exactNumbers: true });
     if (!huge.ok || !isExactNumber(huge.value)) throw new Error("expected an exact number");
     const exact = huge.value;
-    let manual: StreamItem[] = [];
+    let manual: AzaJsonStreamItem[] = [];
     let hasSnapshot = true;
     let source: AsyncIterable<unknown> = parseStream([]);
     let whole: Promise<unknown> = Promise.resolve();

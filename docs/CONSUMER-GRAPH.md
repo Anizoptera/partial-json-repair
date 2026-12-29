@@ -104,3 +104,9 @@ Make optional features optional in the dependency graph, not merely in configura
 - [ ] Measure end-to-end build cost and material runtime cost. Repeat timing samples, not deterministic byte counts; report spread and pin versions/options.
 - [ ] Use external benchmark data to choose experiments, not winners. Record the actual benefit and compatibility cost of the selected pipeline.
 - [ ] Choose the resulting capability joint superset combination It's absolutely alright to to use bundle minifier and then other minifier on top for example, if the result is better and safe.
+
+## Judging bundle efficiency
+
+Judge bundle efficiency by what each public import lets supported bundlers remove. Fix unnecessary
+retention, initialization and dependency coupling before chasing byte counts; raw or compressed
+size alone does not prove an architectural defect. Read `docs/CONSUMER-GRAPH.md` before measuring.

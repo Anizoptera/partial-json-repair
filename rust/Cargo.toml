@@ -8,13 +8,22 @@ members = [
   "crates/conformance",
   "crates/native",
   "crates/partial-json-repair",
+  "crates/partial-json-repair-derive",
+  "crates/partial-json-repair-kernels",
+  "crates/sonic-number",
+  "crates/sonic-simd",
   "crates/wasm",
 ]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 license = "Apache-2.0"
+repository = "https://github.com/Anizoptera/partial-json-repair"
+
+[workspace.dependencies]
+# Foreign handles and cooperative result slots use the same allocator-only lock implementation.
+spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
 
 # Central policy. A member without `[lints] workspace = true` inherits NONE of this, which is the
 # quiet way a lint gate ends up covering one crate out of two.
@@ -23,6 +32,7 @@ license = "Apache-2.0"
 # crates raise this to `forbid` at their roots; `deny` still rejects authored unsafe in wrappers.
 unsafe_code = "deny"
 missing_docs = "warn"
+unexpected_cfgs = "warn"
 
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
@@ -38,3 +48,21 @@ alloc_instead_of_core = "deny"
 # budget without weakening the test lane.
 [profile.test]
 debug = 0
+
+# Shipped artifacts: the most optimisation that cannot change behaviour. Fat LTO and one codegen unit
+# let LLVM inline and specialise across crates. Panics keep unwinding: `panic = "abort"` would change
+# what a binding that catches a panic observes. Only artifact builds use this profile, never the
+# edit loop, so its build time is paid once per artifact.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Conformance replay: an edit-run loop, so build time dominates. Replay runs about 60k rows in
+# seconds even at opt-level 1; release settings made every core edit a full optimised rebuild.
+[profile.conform]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 256
+incremental = true

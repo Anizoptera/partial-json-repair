@@ -2,13 +2,12 @@
 
 /** Load the native byte protocol through latest Deno's permissioned FFI API. */
 
-import { encodeEngineConfiguration } from "./engine-configuration";
+import { encodeDefaultEngineConfiguration } from "./engine-configuration";
 import { createFfiBinding } from "./ffi-binding";
 import { FFI_SIGNATURES } from "./ffi-signatures";
 import { NativeEngine } from "./native-engine";
 import type { NativeEngineLoadFailure } from "./native-engine";
-import { DEFAULT_OPTIONS } from "./options";
-import type { Result } from "./types";
+import type { AzaJsonResult as Result } from "../../../src/types";
 
 type DenoPointer = object | null;
 type DenoSymbols = {
@@ -43,7 +42,7 @@ type DenoSymbols = {
     length: number,
   ) => DenoPointer;
   readonly pjr_ffi_stream_end: (stream: DenoPointer) => DenoPointer;
-  readonly pjr_ffi_stream_snapshot: (stream: DenoPointer) => DenoPointer;
+  readonly pjr_ffi_stream_read: (stream: DenoPointer, mode: number) => DenoPointer;
   readonly pjr_ffi_stream_summary: (stream: DenoPointer) => DenoPointer;
   readonly pjr_ffi_stream_release: (stream: DenoPointer) => void;
   readonly pjr_ffi_response_pointer: (response: DenoPointer) => DenoPointer;
@@ -101,13 +100,18 @@ export const loadDenoFfi = (path: string | URL): Result<NativeEngine, NativeEngi
         library.symbols,
         memory,
         (length) => length,
-        encodeEngineConfiguration(DEFAULT_OPTIONS),
+        encodeDefaultEngineConfiguration(),
         library,
         () => {
           library.close();
         },
         (parser, bytes, length, cancellation) =>
-          library.symbols.pjr_ffi_parser_execute_controlled(parser, bytes, length, cancellation),
+          library.symbols.pjr_ffi_parser_execute_controlled(
+            parser,
+            bytes,
+            length,
+            cancellation ?? null,
+          ),
       ),
     );
   } catch (cause) {

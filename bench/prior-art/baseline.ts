@@ -9,7 +9,7 @@
  *     bun bench/prior-art/baseline.ts --candidate <ignored-file>  # retain only for requested review
  *     bun bench/prior-art/baseline.ts --accept --candidate <same-file>
  *
- * **Every cell is a ratio against that runtime's own `JSON.parse`, never MB/s.** An absolute rate
+ * **Every cell is a ratio against the runner’s clean reference.** An absolute rate
  * encodes the machine, its load and the engine build, so a figure recorded on a quiet laptop reads
  * as a regression when re-measured on a busy one. Measured: one node process ran EVERY library low
  * together — the box moved, not the code. Ratios reduce common slowdown, but contention can affect
@@ -42,14 +42,16 @@
  * what a gate would need to catch.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
-import { combine, stable } from "../estimator.ts";
+import { median } from "../estimator.ts";
 import { acceptCandidate, prepareCandidate } from "./baseline-candidate.ts";
-import type { Baseline } from "./baseline-candidate.ts";
+import { FILE, FORKS, publication, ratios, readBaseline, readPriorBaseline } from "./publication";
 import { buildNative, NATIVE_LABEL } from "./native.ts";
+import { JSON_REPAIR_PY, PYTHON, PYTHON_LABEL } from "./python.ts";
+import { MEMORY_FILE, prepareTables, writeSpeedTables } from "./speed-tables";
 import {
   supportedBunRuntimes,
   supportedDenoRuntime,
@@ -57,26 +59,25 @@ import {
   supportedNodeRuntimes,
 } from "./runtimes";
 import type { InstalledRuntime } from "./runtimes";
-// Type-only, so nothing in `compare.ts` runs here: it is a script with top-level output, and this
-// file spawns it as a child. Importing the wire format rather than restating it is what stops the
-// two from disagreeing about a shape only a runtime failure would reveal.
-import type { Emitted } from "./speed-docs.ts";
+import { collectThroughput, writeThroughput } from "./inspection";
+import { owedBy, referenceOf, REFERENCE_CASE } from "./inspection-scope";
+// The runners' wire format, imported rather than restated, so this file and every runner it
+// spawns cannot disagree about a shape only a runtime failure would reveal.
+import type { Emitted } from "./inspection-scope.ts";
 
 const here = import.meta.dirname;
-const FILE = join(here, "baseline.json");
 const { values } = parseArgs({
   options: {
     routes: { type: "boolean" },
+    inspection: { type: "boolean" },
     accept: { type: "boolean" },
     candidate: { type: "string" },
+    memory: { type: "boolean" },
   },
 });
 const COMPARE = join(here, "compare.ts");
 const STREAM = join(here, "stream.ts");
 const WEB = join(here, "web.ts");
-
-/** Independent processes per runtime. Below about five the spread is itself a guess. */
-const FORKS = 5;
 
 /**
  * Denominator for every ratio in a JavaScript row, and the only row that is 1 by construction.
@@ -89,25 +90,19 @@ const FORKS = 5;
  * each. The Python and native rows carry no such bridge: their cells compare rivals within one
  * language only.
  */
-const REFERENCE = "JSON.parse";
-
-/**
- * The case whose reference rate divides every cell, including the cells of other cases.
- *
- * ONE denominator across the row, not one per case, because `JSON.parse` has no rate on a damaged or
- * dialect document — there is nothing to divide by. So every number here reads as a fraction of what
- * the runtime's own parser does on undamaged JSON, which is also the comparison a reader wants.
- *
- * The only case this file names. Everything else follows whatever a runner emitted, so a case added
- * in `compare.ts` arrives here as new columns in the diff and needs no edit.
- */
-const REFERENCE_CASE = "clean";
+// Each runner's reference is its reader record's `reference` flag (`inspection-scope.ts`), the one
+// owner every view of these ratios reads too.
+const REFERENCE = referenceOf("js");
 
 if (values.accept === true) {
   if (values.candidate === undefined)
     throw new Error("Pass --candidate <reviewed-file>; normal benchmark runs save no candidate.");
-  const accepted = acceptCandidate(values.candidate, FILE) as Baseline;
-  console.log(`written: ${Object.keys(accepted).join(", ")}`);
+  const publish = acceptCandidate(values.candidate, FILE, (review) => {
+    const { accepted, now } = publication(review);
+    return { stored: accepted, result: prepareTables(now) };
+  });
+  if (publish())
+    console.log("docs/PRIOR-ART.md speed tables rewritten: review the prose that quotes them");
   process.exit(0);
 }
 
@@ -118,10 +113,6 @@ export type Runner = {
   readonly expect: string;
   /** The library whose {@link REFERENCE_CASE} rate divides this runner's cells. */
   readonly reference: string;
-  /** Subjects that must each produce at least one correct case when proving registered routes. */
-  readonly required?: readonly string[];
-  /** Every library this runner emits must produce at least one correct case in a route proof. */
-  readonly requireEvery?: boolean;
   /**
    * The baseline row, when it differs from {@link expect}: two runners on one runtime (the shared
    * cases and the streaming workload) report the same runtime string but must not share a row,
@@ -168,29 +159,45 @@ const each = (
     : runtimes.map((runtime) => runner(runtime));
 
 /** The exact Deno candidate; unlike Bun and Node it is not managed by asdf here. */
-const denoRunners = (cases: string): Member[] => {
+/** Deno's command prefix and label, or why it cannot run: the one place its flags are spelled. */
+const denoCommand = (): { argv: readonly string[]; label: string } | string => {
   let runtime;
   try {
     runtime = supportedDenoRuntime();
   } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause);
-    return [
-      { label: `deno ${supportedDenoVersion}`, unavailable: reason },
-      { label: `stream deno ${supportedDenoVersion}`, unavailable: reason },
-    ];
+    return cause instanceof Error ? cause.message : String(cause);
   }
-  const deno = [
-    ...runtime.argv,
-    "run",
-    "--node-modules-dir=manual",
-    "--allow-read",
-    "--allow-env",
-    "--allow-sys",
-    "--no-config",
-  ];
+  return {
+    argv: [
+      ...runtime.argv,
+      "run",
+      "--node-modules-dir=manual",
+      "--allow-read",
+      "--allow-env",
+      "--allow-sys",
+      "--no-config",
+    ],
+    label: runtime.label,
+  };
+};
+
+/**
+ * The `compare.ts` member of every JavaScript runtime. The speed matrix and `--memory` both take
+ * their commands from here, so a runtime pin or a Deno flag cannot differ between the two tables.
+ */
+const compareRunners = (): Member[] => {
+  const shared = (runtime: InstalledRuntime): Runner => ({
+    argv: [...runtime.argv, COMPARE],
+    expect: runtime.label,
+    reference: REFERENCE,
+  });
+  const deno = denoCommand();
   return [
-    { argv: [...deno, COMPARE], expect: runtime.label, reference: REFERENCE },
-    streamRunner([...deno, STREAM], runtime.label, cases),
+    ...each(pinnedRuntimes(supportedBunRuntimes), "bun", shared),
+    ...each(pinnedRuntimes(supportedNodeRuntimes), "node", shared),
+    typeof deno === "string"
+      ? { label: `deno ${supportedDenoVersion}`, unavailable: deno }
+      : { argv: [...deno.argv, COMPARE], expect: deno.label, reference: REFERENCE },
   ];
 };
 
@@ -208,10 +215,10 @@ const denoRunners = (cases: string): Member[] => {
  * its toolchain.
  *
  * The case documents and their expected values are fetched once from `compare.ts` and fed on stdin,
- * so the five cases keep one owner and cannot diverge between languages. The expected values matter
+ * so the cases keep one owner and cannot diverge between languages. The expected values matter
  * on the damaged case: without them the Rust runner could only judge this crate by its own answer.
  */
-const rustRunner = (cases: string): Runner => {
+const rustRunner = (cases: string, sessions: string): Runner => {
   const dir = join(here, "..", "..", "rust", "bench");
   const built = spawnSync(
     process.execPath,
@@ -229,15 +236,17 @@ const rustRunner = (cases: string): Runner => {
   return {
     argv: [join(dir, "target", "release", "rust-prior-art"), "baseline"],
     expect: `rust ${pin}`,
-    reference: "serde_json",
+    reference: referenceOf("rust"),
     input: JSON.stringify({
       cases: JSON.parse(cases) as unknown,
       wants: JSON.parse(caseWants()) as unknown,
+      sessions: JSON.parse(sessions) as unknown,
+      owed: owedBy("rust"),
     }),
   };
 };
 
-/** The five case documents, from their one owner. */
+/** The shared case documents from the JavaScript runner. */
 const caseDocuments = (): string => {
   const r = spawnSync(process.execPath, [COMPARE], {
     encoding: "utf8",
@@ -245,6 +254,22 @@ const caseDocuments = (): string => {
     maxBuffer: 32 * 1024 * 1024,
   });
   if (r.status !== 0) throw new Error(`could not read case documents: ${r.stderr.slice(0, 500)}`);
+  return r.stdout;
+};
+
+/**
+ * The streaming sessions (text and feed plans) every stream reader replays, from their one owner
+ * (`stream.ts`). The Rust member carries them in its input so its stream readers are timed in
+ * every capture, not only the explorer's.
+ */
+export const streamSessions = (cases: string): string => {
+  const r = spawnSync(process.execPath, [STREAM], {
+    encoding: "utf8",
+    input: cases,
+    env: { ...process.env, EMIT: "sessions" },
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (r.status !== 0) throw new Error(`could not read stream sessions: ${r.stderr.slice(0, 500)}`);
   return r.stdout;
 };
 
@@ -269,7 +294,6 @@ const streamRunner = (argv: readonly string[], label: string, cases: string): Ru
   expect: label,
   row: `stream ${label}`,
   reference: REFERENCE,
-  requireEvery: true,
   input: cases,
 });
 
@@ -278,8 +302,6 @@ const streamRunner = (argv: readonly string[], label: string, cases: string): Ru
  * resolved environment is the one the label names. Fed the cases AND their expected values, since
  * Python has no oracle for the damaged case. Unavailable — never provisioned — without `uv`.
  */
-const PYTHON = "3.14";
-const JSON_REPAIR_PY = "0.63.5";
 const pythonRunner = (cases: string): Member => {
   const uv = Bun.which("uv");
   if (uv === null) return { label: `python ${PYTHON}`, unavailable: "uv is not on PATH" };
@@ -295,13 +317,13 @@ const pythonRunner = (cases: string): Member => {
       "python",
       join(here, "python", "runner.py"),
     ],
-    expect: `python ${PYTHON} json_repair ${JSON_REPAIR_PY}`,
+    expect: PYTHON_LABEL,
     // The standard library's parser, the same role `JSON.parse` plays in a JavaScript row.
-    reference: "json",
-    required: ["json_repair"],
+    reference: referenceOf("python"),
     input: JSON.stringify({
       cases: JSON.parse(cases) as unknown,
       wants: JSON.parse(caseWants()) as unknown,
+      owed: owedBy("python"),
     }),
   };
 };
@@ -318,36 +340,44 @@ const nativeRunner = async (cases: string): Promise<Member> => {
   if ("unavailable" in built) return { label: NATIVE_LABEL, ...built };
   return {
     ...built,
-    reference: "rapidjson",
-    required: ["yyjson", "rapidjson", "simdjson"],
-    input: cases,
+    reference: referenceOf("native"),
+    // Expected values judge the jsonc and jsonl answers, which cannot round-trip byte for byte.
+    input: JSON.stringify({
+      cases: JSON.parse(cases) as unknown,
+      wants: JSON.parse(caseWants()) as unknown,
+      owed: owedBy("native"),
+    }),
   };
 };
 
-const runners = async (cases: string): Promise<Member[]> => {
-  const bun = pinnedRuntimes(supportedBunRuntimes);
-  const node = pinnedRuntimes(supportedNodeRuntimes);
-  const shared = (runtime: InstalledRuntime): Runner => ({
-    argv: [...runtime.argv, COMPARE],
-    expect: runtime.label,
-    reference: REFERENCE,
-  });
+const webLabel = (host: string): string => {
+  const r = spawnSync(process.execPath, [WEB, host, "--label"], { encoding: "utf8" });
+  if (r.status !== 0)
+    throw new Error(`${host}: could not read its engine version: ${r.stderr.slice(-800)}`);
+  return r.stdout.trim();
+};
+
+const runners = async (cases: string, sessions: string): Promise<Member[]> => {
   const stream = (runtime: InstalledRuntime): Runner =>
     streamRunner([...runtime.argv, STREAM], runtime.label, cases);
+  const deno = denoCommand();
   const all: Member[] = [
-    ...each(bun, "bun", shared),
-    ...each(node, "node", shared),
-    ...each(bun, "stream bun", stream),
-    ...each(node, "stream node", stream),
-    ...denoRunners(cases),
+    ...compareRunners(),
+    ...each(pinnedRuntimes(supportedBunRuntimes), "stream bun", stream),
+    ...each(pinnedRuntimes(supportedNodeRuntimes), "stream node", stream),
+    typeof deno === "string"
+      ? { label: `stream deno ${supportedDenoVersion}`, unavailable: deno }
+      : streamRunner([...deno.argv, STREAM], deno.label, cases),
     // Browsers and workerd, which no command line reaches: `web.ts` runs the same documents there.
     // A host that cannot start fails its member, as in `platform:check`; the package ships to them.
+    // Each label carries the installed engine's version, read by `web.ts --label` before the fork,
+    // so `fork` refuses a run that reports another engine, as it does for a pinned runtime.
     ...(["webkit", "chromium", "workerd"] as const).map((host) => ({
       argv: [process.execPath, WEB, host],
-      expect: host,
+      expect: webLabel(host),
       reference: REFERENCE,
     })),
-    rustRunner(cases),
+    rustRunner(cases, sessions),
     pythonRunner(cases),
     await nativeRunner(cases),
   ];
@@ -364,11 +394,14 @@ const fork = (runner: Runner): Emitted => {
     encoding: "utf8",
     env: { ...process.env, EMIT: "json" },
     input: runner.input,
-    // The Rust runner is handed five documents totalling ~150 KB; the default 1 MB pipe buffer is
-    // ample, but a silent truncation here would read as a parser failure rather than as plumbing.
+    // Leave room for per-call diagnostics. Truncation would look like a parser failure.
     maxBuffer: 32 * 1024 * 1024,
   });
-  if (r.status !== 0) throw new Error(`${runner.expect}: ${r.stderr.slice(0, 500)}`);
+  if (r.status !== 0)
+    throw new Error(`${runner.expect}: ${r.error?.message ?? r.stderr.slice(-1600)}`);
+  // A member's stderr is its diagnostics; passed through on success too, so a warning a run printed
+  // is not lost with the output that made it pass.
+  process.stderr.write(r.stderr);
   const emitted = JSON.parse(r.stdout) as Emitted;
   // Version pinning through the environment can fall back to whatever is on PATH, which would file
   // one engine's numbers under another engine's name and make the whole row a quiet lie.
@@ -377,11 +410,8 @@ const fork = (runner: Runner): Emitted => {
   return emitted;
 };
 
-/** Ratio samples, per runner, per library, per case. Cases are whatever the runner emitted. */
-type Samples = Map<string, Map<string, Map<string, number[]>>>;
-
 /**
- * One fork of every runner, appended to `into`.
+ * One fork of every runner. Keep raw observations until the full schedule is audited.
  *
  * **Called once per ROUND, so a row's samples are spread across the whole run rather than taken
  * back to back.** Five consecutive forks of one runtime occupy about ten seconds and therefore share
@@ -393,182 +423,200 @@ type Samples = Map<string, Map<string, Map<string, number[]>>>;
  * brought those to 5 and 1. Interleaving costs nothing — the same forks in a different order — so it
  * stays rather than leaving a known bias in for no gain.
  *
- * The ratio is formed INSIDE each fork against the reference that fork measured. Combining rates
- * first and dividing afterwards would let a fork that ran slow overall shift the answer; that
- * pairing is the entire reason a ratio is stabler than a rate.
  */
-const round = (targets: readonly Runner[], into: Samples, failed: Set<string>): void => {
+const round = (
+  targets: readonly Runner[],
+  raw: Map<string, Emitted["rates"][]>,
+  failed: Map<string, string>,
+): void => {
   for (const runner of targets) {
     const row = rowOf(runner);
     if (failed.has(row)) continue;
-    let rates;
     try {
       console.log(`measuring ${row}`);
-      const emitted = fork(runner);
-      // The same result proves the route and supplies rates; never time a second preflight fork.
-      prove(runner, emitted);
-      ({ rates } = emitted);
+      const { rates } = fork(runner);
+      // One missing call must not erase the other readers' evidence. Audit cells together below.
+      raw.set(row, [...(raw.get(row) ?? []), rates]);
+      referenceRate(runner, rates);
     } catch (cause) {
       // One unusable runtime must not cost the whole matrix: the run takes many minutes, and the
       // rows that DID measure are still worth reading. Writing is refused instead, below.
-      failed.add(row);
-      console.log(`! ${row}: ${cause instanceof Error ? cause.message : String(cause)}`);
-      continue;
-    }
-    const reference = rates[runner.reference]?.[REFERENCE_CASE] ?? 1;
-    const byLib = into.get(row) ?? new Map<string, Map<string, number[]>>();
-    into.set(row, byLib);
-    for (const [lib, cells] of Object.entries(rates)) {
-      const byCase = byLib.get(lib) ?? new Map<string, number[]>();
-      byLib.set(lib, byCase);
-      for (const [c, rate] of Object.entries(cells)) {
-        if (rate !== undefined) byCase.set(c, [...(byCase.get(c) ?? []), rate / reference]);
-      }
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      failed.set(row, reason);
+      console.log(`! ${row}: ${reason}`);
     }
   }
 };
 
-const read = (): Baseline => {
-  try {
-    return JSON.parse(readFileSync(FILE, "utf8")) as Baseline;
-  } catch {
-    return {};
-  }
-};
-
-const was = read();
-const now: Baseline = {};
-const moved: string[] = [];
-const failed = new Set<string>();
+const failed = new Map<string, string>();
 
 // Every JavaScript runner, and the damaged case's expected value, import the BUILT package, so a
 // `dist/` older than `src/` would report a previous revision's answers and speed under this one's
 // name. Built here for the reason `rustRunner` builds its binary; a modification-time check would
 // miss a changed build config or dependency, which a build cannot.
-const retain = values.routes === true ? undefined : prepareCandidate(values.candidate);
+const retain = values.routes || values.inspection ? undefined : prepareCandidate(values.candidate);
 const built = spawnSync(process.execPath, ["run", "build"], {
   cwd: join(here, "..", ".."),
   encoding: "utf8",
 });
 if (built.status !== 0) throw new Error(`package build failed:\n${built.stderr.slice(-800)}`);
 
-const cases = caseDocuments();
-const members = await runners(cases);
-
 /**
- * One member's route proof: the reference cell exists and every required subject produced at least
- * one correct cell. Returns the per-subject lines, or throws with the reason the member failed.
+ * `--memory`: sampled peak RSS per library and JavaScript runtime, written to `memory.json` and
+ * rendered into `docs/PRIOR-ART.md`, so the memory table has one recorded capture like the ratios.
+ *
+ * Each sample is `compare.ts`'s `ONLY=<lib>` child (that file says why a peak needs a fresh process
+ * per library) run through the speed matrix's own command for the runtime. Samples are interleaved
+ * round by round, as the speed forks are, so a machine state lasting a few seconds lands on every
+ * library rather than on one. Stored in MiB as the median and the outward-rounded range of the
+ * rounds: RSS includes the runtime and the shared harness, so a row means its distance from
+ * `JSON.parse` on the same runtime, never an absolute footprint.
  */
-const prove = (runner: Runner, { rates }: Emitted = fork(runner)): string[] => {
-  if (rates[runner.reference]?.[REFERENCE_CASE] === undefined)
-    throw new Error(`no ${runner.reference} ${REFERENCE_CASE} rate`);
-  const subjects = runner.requireEvery === true ? Object.keys(rates) : (runner.required ?? []);
-  const lines: string[] = [];
-  const empty: string[] = [];
-  for (const subject of subjects) {
-    const cells = Object.keys(rates[subject] ?? {});
-    if (cells.length === 0) empty.push(subject);
-    else lines.push(`  ${subject}: ${cells.length} correct cell(s)`);
-  }
-  if (empty.length > 0) throw new Error(`no correct cell from ${empty.join(", ")}`);
-  return lines;
-};
+if (values.memory === true) {
+  const finish = prepareCandidate();
+  const targets = compareRunners().filter((m): m is Runner => "argv" in m);
+  const missing = compareRunners().filter((m): m is Unavailable => "unavailable" in m);
+  if (missing.length > 0)
+    throw new Error(
+      `cannot measure ${missing.map((m) => `${m.label} (${m.unavailable})`).join(", ")}`,
+    );
+  const run = (runner: Runner, env: Record<string, string>): string => {
+    const [cmd = "", ...args] = runner.argv;
+    const r = spawnSync(cmd, args, { encoding: "utf8", env: { ...process.env, ...env } });
+    if (r.status !== 0) throw new Error(`${runner.expect}: ${r.stderr.slice(-800)}`);
+    return r.stdout.trim();
+  };
+  const libsOf = new Map(
+    targets.map((runner) => {
+      const { runtime, libs } = JSON.parse(run(runner, { EMIT: "libs" })) as {
+        runtime: string;
+        libs: string[];
+      };
+      if (runtime !== runner.expect) throw new Error(`asked for ${runner.expect}, ran ${runtime}`);
+      return [runner, libs] as const;
+    }),
+  );
+  const peaks = new Map<string, Map<string, number[]>>();
+  for (let r = 0; r < FORKS; r++)
+    for (const [runner, libs] of libsOf) {
+      console.log(`memory round ${String(r + 1)}/${String(FORKS)} ${runner.expect}`);
+      const byLib = peaks.get(runner.expect) ?? new Map<string, number[]>();
+      peaks.set(runner.expect, byLib);
+      for (const lib of libs) {
+        const out = run(runner, { ONLY: lib });
+        // `NaN` is the child's own word for "this library cannot run here"; anything else must be
+        // a positive size, since `Number("")` is 0 and would publish an empty reply as a footprint.
+        if (out === "NaN") continue;
+        const mib = Number(out);
+        if (!Number.isFinite(mib) || mib <= 0)
+          throw new Error(`${runner.expect} ${lib}: memory child printed ${JSON.stringify(out)}`);
+        byLib.set(lib, [...(byLib.get(lib) ?? []), mib]);
+      }
+    }
+  const memory = Object.fromEntries(
+    [...peaks].map(([label, byLib]) => [
+      label,
+      Object.fromEntries(
+        [...byLib]
+          // A library that ran in only some rounds has no stable figure; it is left out rather
+          // than published from fewer samples than its neighbours.
+          .filter(([, xs]) => xs.length === FORKS)
+          .map(([lib, xs]) => [
+            lib,
+            {
+              median: Math.round(median(xs)),
+              low: Math.floor(Math.min(...xs)),
+              high: Math.ceil(Math.max(...xs)),
+            },
+          ]),
+      ),
+    ]),
+  );
+  finish(memory);
+  writeFileSync(MEMORY_FILE, `${JSON.stringify(memory, undefined, 2)}\n`);
+  console.log(`written: ${MEMORY_FILE}`);
+  if (writeSpeedTables(await readBaseline()))
+    console.log("docs/PRIOR-ART.md tables rewritten: review the prose that quotes them");
+  process.exit(0);
+}
 
-if (values.routes === true) {
-  // Every member ends as exactly one of ok, fail or unavailable, and the counts are printed so an
-  // empty or partial run cannot read as a pass.
-  let passed = 0;
-  let failures = 0;
-  let unavailable = 0;
-  for (const member of members) {
-    if ("unavailable" in member) {
-      unavailable++;
-      console.log(`unavailable ${member.label}: ${member.unavailable}`);
-      continue;
-    }
-    try {
-      const lines = prove(member);
-      passed++;
-      console.log(`ok ${rowOf(member)}`);
-      for (const line of lines) console.log(line);
-    } catch (cause) {
-      failures++;
-      console.log(
-        `fail ${rowOf(member)}: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
-    }
-  }
-  console.log(`routes: ${passed} passed, ${failures} failed, ${unavailable} unavailable`);
-  process.exit(failures + unavailable === 0 && passed > 0 ? 0 : 1);
+const cases = caseDocuments();
+const sessions = streamSessions(cases);
+const members = await runners(cases, sessions);
+
+function referenceRate(runner: Runner, rates: Emitted["rates"]) {
+  const reference = rates[runner.reference]?.[REFERENCE_CASE];
+  if (typeof reference !== "number" || !Number.isFinite(reference) || reference <= 0)
+    throw new Error(`no ${runner.reference} ${REFERENCE_CASE} rate`);
+  return reference;
 }
 
 const all: Runner[] = [];
 for (const member of members) {
   if ("unavailable" in member) {
     // A measuring run cannot leave a registered member out and still write a complete baseline.
-    failed.add(member.label);
+    failed.set(member.label, member.unavailable);
     console.log(`! ${member.label}: unavailable — ${member.unavailable}`);
   } else all.push(member);
 }
-const samples: Samples = new Map();
-for (let r = 0; r < FORKS; r++) round(all, samples, failed);
-
-for (const [rt, byLib] of samples) {
-  if (failed.has(rt)) continue;
-  const rows: Record<string, Record<string, string>> = {};
-  for (const [lib, byCase] of byLib) {
-    const row: Record<string, string> = {};
-    for (const [c, ratios] of byCase) {
-      // A cell correct in only SOME forks would still be combined, and its deviation over the few
-      // samples it has would be reported as if the whole run stood behind it. The bar is the entire
-      // product of this file, so a cell that cannot supply one is not recorded at all.
-      if (ratios.length < FORKS) {
-        moved.push(`! ${rt} ${lib} ${c}: correct in ${ratios.length}/${FORKS} runs — not recorded`);
-        continue;
-      }
-      const estimate = combine(ratios);
-      const before = was[rt]?.[lib]?.[c];
-      // What THIS run measured — not a blend of every run since the file was created.
-      //
-      // Hysteresis (keep the old figure while the new one sits inside its bar) used to live here and
-      // must not return: the noisier a cell, the wider its bar, the more permanently its number
-      // sticks. Measured — a 2.9x speed-up left one cell reading 0.032 against a true 0.11.
-      const value = stable(estimate.value);
-      row[c] = value;
-      const spread = `±${Math.round((100 * estimate.error) / Math.max(estimate.value, 1e-12))}%`;
-      if (before === undefined) moved.push(`+ ${rt} ${lib} ${c}: ${value} ${spread}`);
-      else if (before !== value) moved.push(`  ${rt} ${lib} ${c}: ${before} -> ${value} ${spread}`);
-    }
-    rows[lib] = row;
-  }
-  // A library that stopped producing the correct answer is a behaviour change; dropping its row in
-  // silence would present that as a speed result nobody recorded.
-  for (const [lib, row] of Object.entries(was[rt] ?? {}))
-    for (const c of Object.keys(row))
-      if (rows[lib]?.[c] === undefined)
-        moved.push(`- ${rt} ${lib} ${c}: was ${row[c]}, now no correct answer`);
-  now[rt] = rows;
+const raw = new Map<string, Emitted["rates"][]>();
+// `--inspection` is this same run with one fork: a quick local look whose file records the count,
+// so it can never pass for the multi-process figures, and which leaves `baseline.json` untouched.
+const forks = values.inspection || values.routes ? 1 : FORKS;
+const audit = (rounds: number) =>
+  collectThroughput(
+    cases,
+    sessions,
+    // Keep the successful rounds before a failure. Missing rounds prevent a median.
+    raw,
+    rounds,
+    Object.fromEntries(failed),
+    members.map((member) => ("unavailable" in member ? member.label : rowOf(member))),
+  );
+let rounds = 0;
+while (rounds < forks) {
+  round(all, raw, failed);
+  rounds++;
+  // No gap the first round shows can clear later: a missing or unscheduled call stays so, a
+  // rejection followed by rates becomes "inconsistent outcomes", a missing rate "accepted in k of
+  // n". So a first round with gaps ends the run here, with an honest one-fork local capture, instead
+  // of timing every host again for a candidate the audit must withhold.
+  if (rounds === 1 && forks > 1 && Object.keys(audit(1).report.gaps).length > 0) break;
 }
-
-// A runtime that vanished is usually an uninstall rather than a finding, but saying so beats a row
-// disappearing from a committed file with no line anywhere explaining it.
-for (const rt of Object.keys(was))
-  if (now[rt] === undefined && !failed.has(rt)) moved.push(`- ${rt}: not installed`);
-
-for (const line of moved) console.log(line);
-if (failed.size > 0) {
-  // Writing now would delete the failed runtimes' recorded rows and present the remainder as a
-  // complete baseline, which is the one error this file cannot afford to make quietly.
-  console.log(`\n${failed.size} runtime(s) unmeasured — nothing written; fix them and re-run`);
-  process.exitCode = 1;
-} else {
-  if (retain !== undefined) {
-    retain(now);
-    if (values.candidate !== undefined)
-      console.log(
-        "\ncandidate retained; inspect the movements, then use --accept with the same --candidate path",
-      );
+const { report: audited, capture: observations } = audit(rounds);
+const gaps = Object.entries(audited.gaps);
+for (const [key, reason] of gaps)
+  console.error(`${key}: ${reason}. Check the runner and input schedule, then rerun.`);
+for (const [host, rows] of Object.entries(audited.runs))
+  for (const row of rows)
+    if (row.absent?.kind === "prefix differs")
+      console.error(`${host} ${row.name} ${row.job}: ${row.absent.why}`);
+if (values.routes) {
+  // The same evidence gate applies. A route check must never replace a local capture.
+  for (const runner of all) {
+    const host = rowOf(runner);
+    const failedHost = gaps.some(([key]) => key === host || key.startsWith(host + " "));
+    console.log(`${failedHost ? "fail" : "ok"} ${host}`);
   }
-  console.log(moved.length === 0 ? "\nunchanged" : `\n${moved.length} cell(s) moved`);
-  process.exitCode = moved.length === 0 ? 0 : 1;
+  process.exit(gaps.length === 0 ? 0 : 1);
 }
+writeThroughput(observations);
+// A diagnostic capture remains useful even when it cannot supply a baseline.
+// Never retain a partial candidate that a later --accept could promote.
+if (gaps.length > 0) {
+  console.error(
+    "Incomplete comparison. Local evidence saved, baseline candidate withheld. Resolve the gaps above.",
+  );
+  process.exit(1);
+}
+if (values.inspection === true) process.exit(0);
+
+const { moved: changes } = ratios(audited, await readPriorBaseline());
+for (const line of changes) console.log(line);
+retain?.(observations);
+if (values.candidate !== undefined)
+  console.log(
+    "\ncandidate retained; inspect the movements, then use --accept with the same --candidate path",
+  );
+console.log(changes.length === 0 ? "\nunchanged" : `\n${changes.length} cell(s) moved`);
+process.exitCode = changes.length === 0 ? 0 : 1;

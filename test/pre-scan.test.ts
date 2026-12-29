@@ -27,7 +27,7 @@ import { describe, expect, it } from "vitest";
 
 import { inspect } from "node:util";
 
-import type { ParserOptions } from "../src/options";
+import type { AzaJsonParserOptions } from "../src/options";
 import { COMPAT, initParser, LLM_FULL, locations, STRICT } from "../src/index";
 import { resolveOptions } from "../src/options";
 import { builtinRead } from "../src/builtin-route";
@@ -50,7 +50,7 @@ const isJson = (text: string): boolean => {
 };
 
 /** Option profiles that move the gate's decision, the attempt's guard, or the scanner's answer. */
-const PROFILES: readonly (readonly [string, ParserOptions])[] = [
+const PROFILES: readonly (readonly [string, AzaJsonParserOptions])[] = [
   ["default", {}],
   ["STRICT", STRICT],
   ["COMPAT", COMPAT],
@@ -204,7 +204,8 @@ describe("built-in parsers against the scanner", () => {
       const verdict = preScan(text, opts);
       return verdict.route === "cut-off" ? verdict.cut : verdict.route;
     };
-    expect(cutOf("[1, tru")).toStrictEqual({ path: [1], kind: "missing", text: "tru" });
+    expect(cutOf("[1, tru")).toStrictEqual({ path: [1], kind: "literal", text: "tru" });
+    expect(cutOf("[1, tr")).toStrictEqual({ path: [1], kind: "missing", text: "tr" });
     expect(cutOf('{"a":1,"b":')).toStrictEqual({ path: ["b"], kind: "missing" });
     expect(cutOf('{"a":1,"b"')).toStrictEqual({ path: ["b"], kind: "missing" });
     expect(cutOf('{"a":1,"ke')).toStrictEqual({ path: [], kind: "between", text: '"ke' });

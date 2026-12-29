@@ -108,6 +108,7 @@ const WORKER_ASSET = [
   "worker-receive",
   "worker-unavailable",
   "report",
+  "safe-text",
   "selector",
   "picks",
   "span-operation",
@@ -538,7 +539,18 @@ const retained: { module: string; bundlers: string[]; esbuild: string; rolldown:
 
 // Size baseline.
 const baselinePath = option("--baseline") ?? path.join(ROOT, "bench", "size-baseline.json");
-type Baseline = { tarball: number; rows: Record<string, { initial: Sizes; total: Sizes }> };
+type Baseline = {
+  tarball: number;
+  rows: Record<string, { initial: Sizes; total: Sizes }>;
+  compressor?: string;
+};
+/**
+ * Compressed byte counts depend on the compressor build, not only its level: the same 40 KB file at zstd 19 is
+ * 12,745 bytes on Bun 1.4.5 and 12,852 on 1.5.0, whose zlib, Brotli and zstd are Rust ports. A baseline from another
+ * runtime would read a runtime upgrade as a package regression in every bundler at once, so compressed metrics are
+ * compared only against a baseline from the same runtime; raw bytes are compared always.
+ */
+const COMPRESSOR = `bun ${Bun.version}`;
 const current: Baseline = {
   tarball: packed.tarballBytes,
   rows: Object.fromEntries(
@@ -551,8 +563,19 @@ if (flag("--write-baseline") && failures.length > 0) {
   const tools = Object.fromEntries(BUNDLERS.map((b) => [b.name, b.version]));
   writeFileSync(
     baselinePath,
-    `${JSON.stringify({ tools, compression: { gzip: GZIP_LEVEL, brotli: BROTLI_QUALITY, zstd: ZSTD_LEVEL }, ...current }, null, 2)}\n`,
+    `${JSON.stringify({ tools, compression: { gzip: GZIP_LEVEL, brotli: BROTLI_QUALITY, zstd: ZSTD_LEVEL }, compressor: COMPRESSOR, ...current }, null, 2)}\n`,
   );
+  // The README import-cost table renders from this reference; rewrite it in the same run so a new
+  // reference never ships beside the old figures (`bench:tables` fails the gate on that). A custom
+  // `--baseline` path is a scratch comparison and leaves the README alone.
+  if (option("--baseline") === undefined) {
+    const rendered = Bun.spawnSync([process.execPath, "bench/prior-art/speed-tables.ts"], {
+      cwd: ROOT,
+      stderr: "inherit",
+    });
+    if (rendered.exitCode !== 0)
+      fail("bench/prior-art/speed-tables.ts could not render the README import costs");
+  }
 } else {
   let base: Baseline | undefined;
   try {
@@ -563,6 +586,11 @@ if (flag("--write-baseline") && failures.length > 0) {
     );
   }
   if (base !== undefined) {
+    const sameCompressor = base.compressor === COMPRESSOR;
+    if (!sameCompressor)
+      fail(
+        `size baseline was compressed by ${base.compressor ?? "an unrecorded runtime"}, this run by ${COMPRESSOR}: gzip, brotli and zstd bytes are not comparable, so only raw bytes were judged; after raw passes, rewrite with --write-baseline in a commit naming the runtime change`,
+      );
     if (current.tarball > base.tarball * (1 + REGRESSION))
       fail(`tarball ${base.tarball} → ${current.tarball} bytes (> ${REGRESSION * 100}%)`);
     for (const [key, now] of Object.entries(current.rows)) {
@@ -572,7 +600,9 @@ if (flag("--write-baseline") && failures.length > 0) {
         continue;
       }
       for (const scope of ["initial", "total"] as const)
-        for (const metric of ["raw", "gzip", "brotli", "zstd"] as const)
+        for (const metric of sameCompressor
+          ? (["raw", "gzip", "brotli", "zstd"] as const)
+          : (["raw"] as const))
           if (now[scope][metric] > was[scope][metric] * (1 + REGRESSION))
             fail(
               `${key}: ${scope} ${metric} ${was[scope][metric]} → ${now[scope][metric]} (> ${REGRESSION * 100}%)`,

@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import type { ParserOptions, ResolvedOptions } from "../src/options";
+import type { AzaJsonParserOptions, ResolvedOptions } from "../src/options";
 import { MODE_EDITS } from "../src/edit-log";
 import { resolveOptions, validateOptions } from "../src/options";
 import { configurationCause } from "./configuration-error";
@@ -22,6 +22,7 @@ import { isExactNumber } from "../src/exact-number";
 import { collectScan, createScanner as createCoreScanner } from "../src/scan";
 import { scan as scanWith } from "../src/scan-collect";
 import { ScanCursor } from "../src/scan-cursor";
+import { MODE_STREAM } from "../src/stream-scalars";
 import { diagnostics } from "../src/index";
 
 it("banks decoded strings when a checkpoint ends after a backslash", () => {
@@ -80,7 +81,7 @@ const feed = (scanner: ReturnType<typeof createScanner>, chunk: string): unknown
  * Reporting is on unless a case turns it off: these cases read the repair and error logs, which
  * the default path deliberately does not keep.
  */
-const opts = (o: ParserOptions): ResolvedOptions => {
+const opts = (o: AzaJsonParserOptions): ResolvedOptions => {
   const r = resolveOptions({ diagnostics, ...o });
   if ("kind" in r) throw new Error(`options rejected: ${JSON.stringify(r)}`);
   return r;
@@ -101,6 +102,12 @@ const one = (src: string): unknown => {
 const kinds = (src: string): string[] => scan(src).repairs.map((r) => r.kind);
 
 const depthOf = (maxDepth: number): ResolvedOptions => opts({ maxDepth });
+/** The `failFast` reading of a depth limit: the container stays empty and the call fails. */
+const stopAt = (maxDepth: number): ResolvedOptions => opts({ maxDepth, failFast: true });
+const cuts = (r: ReturnType<typeof scanWith>): string[] =>
+  r.repairs
+    .filter((repair) => repair.kind === "depth-cut")
+    .map((repair) => JSON.stringify(repair.path));
 
 describe("agrees with JSON.parse on input JSON.parse accepts", () => {
   const CLEAN = [
@@ -381,7 +388,7 @@ describe("leniency the input needed and JSON forbids", () => {
 
 describe("streaming", () => {
   /** Feeds a source in chunks and reports what each chunk emitted, plus the final result. */
-  const stream = (chunks: readonly string[], o?: ParserOptions) => {
+  const stream = (chunks: readonly string[], o?: AzaJsonParserOptions) => {
     // Edits on, so the chop test can hold a chunked scan's edit log against `scan()`'s. Not
     // `stream: true`: that mode charges `maxRetained`, and these tests bound `maxBuffer` alone.
     const s = createScanner(o ? opts(o) : REPORTING, undefined, MODE_EDITS);
@@ -453,9 +460,15 @@ describe("streaming", () => {
     ],
     [
       "mismatched closer",
-      (body: string) => `{"a":"v',${body}}`,
-      () => ({ a: "v" }),
-      ["quote-mismatch", "dropped-member"],
+      (body: string) => `{"a":"v','b':${body}}`,
+      (body: string) => ({ a: "v", b: body }),
+      ["quote-mismatch", "single-quote", "unquoted-string"],
+    ],
+    [
+      "document that does not go on behind it",
+      (body: string) => `{"a":"v',${body}`,
+      (body: string) => ({ a: `v',${body}` }),
+      ["unclosed-string", "unclosed-object"],
     ],
   ])(
     "preserves ambiguous quote recovery after window compaction through a %s",
@@ -470,7 +483,8 @@ describe("streaming", () => {
         highWater = Math.max(highWater, scanner.buffered());
       }
       const result = scanner.end();
-      expect(highWater).toBeLessThanOrEqual(64);
+      // Releases come in batches, so the window holds a few KiB at most, never the whole source.
+      expect(highWater).toBeLessThan(source.length / 2);
       expect(result.values).toEqual([expectedOf(body)]);
       expect(result.repairs.map((repair) => repair.kind)).toEqual(repairKinds);
       expect(scanner.failure()).toBeUndefined();
@@ -688,7 +702,7 @@ describe("streaming", () => {
   it("fails a scalar that outgrows its hold rather than buffering forever", () => {
     // Nothing in the grammar ends a run of digits, so without a bound the candidate grows until the
     // process does. Bounded by the TOKEN, not by the stream.
-    const r = stream(["7".repeat(50)], { maxScalar: 8 });
+    const r = stream(["7".repeat(50)], { maxScalar: 8, failFast: true });
     expect(r.values).toEqual([]);
     expect(r.failure).toEqual({
       kind: "limit-reached",
@@ -703,18 +717,77 @@ describe("streaming", () => {
       ["1234", "5"],
       ["abcd", "e"],
     ] as const) {
-      const scanner = createScanner(opts({ maxScalar: 3 }));
+      const scanner = createScanner(opts({ maxScalar: 3, failFast: true }));
       feed(scanner, head);
       feed(scanner, tail);
       expect(scanner.end().values, head + tail).toEqual([]);
       expect(scanner.failure()?.resource, head + tail).toBe("scalar");
     }
 
-    const followed = createScanner(opts({ maxScalar: 3 }));
+    const followed = createScanner(opts({ maxScalar: 3, failFast: true }));
     feed(followed, "1234");
     feed(followed, ' {"a":1}');
     expect(followed.end().values).toEqual([]);
     expect(followed.failure()?.resource).toBe("scalar");
+  });
+
+  it("cuts a root token past maxScalar whole and recovers the next root, at every split", () => {
+    // Never a prefix: `123` of `12345` is a different number. The loss joins the next root's report.
+    const source = '12345 {"a":1}';
+    for (let cut = 4; cut <= 5; cut++) {
+      const scanner = createScanner(opts({ maxScalar: 3, diagnostics: diagnostics({}) }));
+      feed(scanner, source.slice(0, cut));
+      feed(scanner, source.slice(cut));
+      const r = scanner.end();
+      expect(r.values, `cut at ${cut}`).toEqual([{ a: 1 }]);
+      expect(scanner.failure(), `cut at ${cut}`).toBeUndefined();
+      expect(
+        r.repairs.map((repair) => repair.kind),
+        `cut at ${cut}`,
+      ).toEqual(["scalar-cut"]);
+    }
+  });
+
+  it("reads a quote waiting past maxBuffer as content, keeping every character, at every split", () => {
+    // `'` inside a double-quoted string might have ended it; deciding needs the next `"`. Holding
+    // the replay for the other reading past the bound is what the limit drops (`replay-cut`).
+    const source = `{"a":"x', ${"y".repeat(40)}","b":1}\n`;
+    for (let size = 1; size <= 9; size++) {
+      const scanner = createScanner(
+        opts({ maxBuffer: 16, maxRetained: 1024, diagnostics: diagnostics({}) }),
+        undefined,
+        MODE_STREAM,
+      );
+      for (let at = 0; at < source.length; at += size) feed(scanner, source.slice(at, at + size));
+      const r = scanner.end();
+      expect(r.values, `size ${size}`).toEqual([{ a: `x', ${"y".repeat(40)}`, b: 1 }]);
+      expect(scanner.failure(), `size ${size}`).toBeUndefined();
+      expect(
+        r.repairs.map((repair) => repair.kind),
+        `size ${size}`,
+      ).toEqual(["replay-cut"]);
+    }
+    const strict = createScanner(
+      opts({ maxBuffer: 16, maxRetained: 1024, failFast: true }),
+      undefined,
+      MODE_STREAM,
+    );
+    for (let at = 0; at < source.length; at += 4) feed(strict, source.slice(at, at + 4));
+    strict.end();
+    expect(strict.failure()?.resource).toBe("buffer");
+  });
+
+  it("cuts a root word held past maxBuffer as scalar-cut and recovers the next root", () => {
+    const scanner = createScanner(
+      opts({ maxBuffer: 16, maxRetained: 1024, diagnostics: diagnostics({}) }),
+      undefined,
+      MODE_STREAM,
+    );
+    for (const chunk of ["y".repeat(16), "y".repeat(8), '\n{"b":2}\n']) feed(scanner, chunk);
+    const r = scanner.end();
+    expect(r.values).toEqual([{ b: 2 }]);
+    expect(scanner.failure()).toBeUndefined();
+    expect(r.repairs.map((repair) => repair.kind)).toEqual(["scalar-cut"]);
   });
 
   it("does not apply the bare-scalar budget to a quoted string", () => {
@@ -731,7 +804,7 @@ describe("leniency flags change the diagnostics, never the tree", () => {
   // Each row: a source, the flag that governs it, and the repair it is reported as when allowed.
   // One table rather than five pairs of cases, because the PROPERTY is what matters and stating it
   // per-axis would let an implementation satisfy four axes and quietly diverge on the fifth.
-  const AXES: readonly [string, keyof ParserOptions, string][] = [
+  const AXES: readonly [string, keyof AzaJsonParserOptions, string][] = [
     ["{'a':'b'}", "allowSingleQuotes", "single-quote"],
     ["{a:1}", "allowUnquotedKeys", "unquoted-key"],
     ["[1,2,]", "allowTrailingComma", "trailing-comma"],
@@ -996,7 +1069,7 @@ describe("the key policy, applied at one insertion point", () => {
   });
 
   it("validates to a value, and resolves by throwing that value as the TypeError's cause", () => {
-    const refused = { kind: "invalid-options", field: "maxDepth", reason: "positive-integer" };
+    const refused = { kind: "invalid-options", field: "maxDepth", reason: "limit" };
     expect(validateOptions({ maxDepth: 0 })).toEqual(refused);
     expect(configurationCause(() => resolveOptions({ maxDepth: 0 }))).toEqual(refused);
   });
@@ -1021,8 +1094,9 @@ describe("hostile input", () => {
   it("does not throw or recurse away on nesting past the budget", () => {
     // 5000 levels would overflow a recursive-descent parser's call stack outright.
     const deep = "[".repeat(5000) + "1" + "]".repeat(5000);
-    expect(scan(deep).errors.map((e) => e.kind)).toEqual(["depth-budget"]);
-    expect(scan(deep, depthOf(64)).errors.map((e) => e.kind)).toEqual(["depth-budget"]);
+    expect(scan(deep).errors).toEqual([]);
+    expect(cuts(scan(deep, depthOf(64)))).toHaveLength(1);
+    expect(scan(deep, stopAt(64)).errors.map((e) => e.kind)).toEqual(["depth-budget"]);
   });
 
   it("keeps the budget a resource bound, not a notification", () => {
@@ -1035,35 +1109,38 @@ describe("hostile input", () => {
       node = node[0];
       depth++;
     }
-    // Four levels were built and the fifth is the empty marker the budget put in place of the
-    // subtree it refused, so nothing below it exists to traverse.
-    expect(depth).toBe(4);
-    // The siblings AFTER the refused container still arrive: the skip consumed exactly that
+    // Four levels were built and the fifth was dropped, never stubbed, so nothing below it exists.
+    expect(depth).toBe(3);
+    // The siblings AFTER the dropped container still arrive: the skip consumed exactly that
     // container, so the parent kept its place in the source.
-    expect(r.values[0]).toEqual([[[[[]]]], 2]);
+    expect(r.values[0]).toEqual([[[[]]], 2]);
+    expect(cuts(r)).toEqual(["[0,0,0,0]"]);
+    // Under failFast the fifth level is an empty marker standing in for the refused subtree.
+    expect(scan(`[${"[".repeat(40)}1${"]".repeat(40)},2]`, stopAt(4)).values[0]).toEqual([
+      [[[[]]]],
+      2,
+    ]);
   });
 
   it("does not end a refused container at a brace inside one of its strings", () => {
     // The skip counts delimiters and skips strings whole; a regex could not, which is the defect
     // this scanner exists to remove.
     const r = scan('{"a":{"b":"]}"},"c":1}', depthOf(1));
-    expect(r.values[0]).toEqual({ a: {}, c: 1 });
-    expect(r.errors.map((e) => e.kind)).toEqual(["depth-budget"]);
+    expect(r.values[0]).toEqual({ c: 1 });
+    expect(cuts(r)).toEqual(['["a"]']);
+    expect(r.errors).toEqual([]);
   });
 
   it("skips a refused container identically at every chunk boundary", () => {
     const source = '{"a":{"quoted":"}",/* } */"nested":[1,{"x":2}]},"b":3}';
-    const expected = [{ a: {}, b: 3 }];
+    const expected = [{ b: 3 }];
     for (let cut = 1; cut < source.length; cut++) {
       const scanner = createScanner(opts({ maxDepth: 1 }));
       feed(scanner, source.slice(0, cut));
       feed(scanner, source.slice(cut));
       const r = scanner.end();
       expect(r.values, `cut at ${cut}`).toEqual(expected);
-      expect(
-        r.errors.map((error) => error.kind),
-        `cut at ${cut}`,
-      ).toEqual(["depth-budget"]);
+      expect(cuts(r), `cut at ${cut}`).toEqual(['["a"]']);
     }
   });
 
@@ -1072,17 +1149,18 @@ describe("hostile input", () => {
   });
 
   it("does not leak the final byte of an unclosed refused subtree into its parent", () => {
-    expect(scan('{"a":{"x":/', depthOf(1)).values).toEqual([{ a: {} }]);
+    expect(scan('{"a":{"x":/', depthOf(1)).values).toEqual([{}]);
+    expect(scan('{"a":{"x":/', stopAt(1)).values).toEqual([{ a: {} }]);
   });
 
   it("locates a budget error in the source, for a human and for a program", () => {
-    const r = scan('{\n  "a": [1]\n}', depthOf(1));
+    const r = scan('{\n  "a": [1]\n}', stopAt(1));
     expect(r.errors[0]?.line).toBe(2);
     expect(r.errors[0]?.column).toBe(8);
   });
 
   it("keeps diagnostic coordinates absolute after releasing a completed prefix", () => {
-    const scanner = createScanner(depthOf(1));
+    const scanner = createScanner(stopAt(1));
     feed(scanner, '{"ok":1}\n');
     feed(scanner, '{\n"a":[]}');
     const error = scanner.end().errors[0];
@@ -1107,7 +1185,10 @@ describe("hostile input", () => {
   it("reads signed Infinity as one JavaScript literal", () => {
     const r = scan('[-Infinity,{"x":-Infinity}]', opts({ allowJavaScript: true }));
     expect(r.values).toEqual([[Number.NEGATIVE_INFINITY, { x: Number.NEGATIVE_INFINITY }]]);
-    expect(r.repairs.map((repair) => repair.kind)).toEqual(["js-literal", "js-literal"]);
+    expect(r.repairs.map((repair) => repair.kind)).toEqual([
+      "non-json-literal",
+      "non-json-literal",
+    ]);
   });
 
   it("does not terminate a bare object value at its colon", () => {

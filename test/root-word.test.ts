@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { StreamItem } from "../src/index";
+import type { AzaJsonStreamItem } from "../src/index";
 import { COMPAT, createStreamParser, parse, repair, diagnostics } from "../src/index";
 
 /**
@@ -43,7 +43,8 @@ describe("a lone unquoted word at the root", () => {
   // there (`...` at the end) is already `no-json-found`; this keeps a stray closer from flipping that.
   it("treats a lone invalid number the same way, but keeps it inside a container", () => {
     for (const [text, token] of [
-      ["...]", "..."],
+      // Not `...`: inside a container an ellipsis marks items left out and is removed.
+      ["..]", ".."],
       ["-]", "-"],
       ["1..5", "1..5"],
       ["1-2", "1-2"],
@@ -103,7 +104,7 @@ describe("a lone unquoted word at the root", () => {
       expect(r.failure.issue.refused, text).toBe("unquoted-root-string");
       expect(r.failure.recovered?.value, text).toBe(text.trimStart().slice(1));
       const sp = createStreamParser();
-      const items: StreamItem[] = [];
+      const items: AzaJsonStreamItem[] = [];
       for (const ch of text) items.push(...sp.feed(ch));
       items.push(...sp.end());
       const last = items.at(-1);

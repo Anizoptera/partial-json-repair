@@ -1,0 +1,20 @@
+# Keep Cargo from unifying optional features with the main bench. Compare the same
+# dependency versions in both workspaces so dependency upgrades cannot look like feature cost.
+[workspace]
+
+[package]
+name = "rust-lean"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+partial-json-repair = { path = "../../crates/partial-json-repair" }
+
+# Match the main counter without enabling any parser feature.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

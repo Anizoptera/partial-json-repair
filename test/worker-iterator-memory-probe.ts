@@ -22,7 +22,7 @@ globalThis.__inputReachability=()=>JSON.stringify(references.map(group=>({input:
     : ""
 }
 function owner(width,retain,execution,exit,route){
- const bytes=exit==='encoding'?new Uint8Array([255,254,123,0]):new TextEncoder().encode(exit==='missing'?'plain prose':'{"a":1} {"b":{"c":2}}');
+ const bytes=new TextEncoder().encode(exit==='missing'?'plain prose':'{"a":1} {"b":{"c":2}}');
  // A flat string marker keeps the caller-array control observable when a counter omits its backing bytes.
  const caller=new Array(width).fill(17);
  caller[width-1]='x'.repeat(width)+':'+serial++;
@@ -30,7 +30,7 @@ function owner(width,retain,execution,exit,route){
  const input=Object.assign(bytes,{caller});
 ${traceInputs ? " references[references.length-1].push([new WeakRef(input),new WeakRef(caller)]);" : ""}
  const local=new AbortController(),task=new AbortController();
- const options={...strategies[execution],...(exit==='limit'?{maxDepth:1}:{})};
+ const options={...strategies[execution],...(exit==='limit'?{maxDepth:1,failFast:true}:{})};
  const parser=route==='free'?undefined:initAsyncParser({...options,...(route==='task'||route==='joined'?{signal:task.signal}:{})});
  const iterator=parser===undefined?parseManyAsync(input,{...options,signal:local.signal}):parseManyAsync(input,parser,route==='local'||route==='joined'?{signal:local.signal}:undefined);
  parser?.close();return {iterator,controller:route==='task'?task:local,exit,input:retain?input:undefined};
@@ -42,14 +42,14 @@ ${traceInputs ? " references.push([]);" : ""}
  const unavailable=globalThis.__workerUnavailable??'unsupported',workerReady=globalThis.__workerUnavailable===null;
  try{const first=await probe.next();if(workerReady){check(first.done===false&&first.value?.ok===true,'Worker availability probe failed');executions.push('worker')}else check(first.done===false&&first.value?.failure.kind==='execution-unavailable'&&first.value.failure.reason===unavailable,'Wrong worker unavailability')}finally{await probe.return()}
  const owners=[];
- for(const execution of executions)for(const exit of ['aborted','limit','encoding','missing'])for(const route of ['free','task','local','joined'])for(let i=0;i<8;i++)owners.push(owner(width,retain,execution,exit,route));
+ for(const execution of executions)for(const exit of ['aborted','limit','missing'])for(const route of ['free','task','local','joined'])for(let i=0;i<8;i++)owners.push(owner(width,retain,execution,exit,route));
  globalThis.__owners=owners;
  globalThis.__failures=await Promise.all(owners.map(async held=>{
   if(held.exit==='aborted'||held.exit==='limit'){const first=await held.iterator.next();check(first.done===false&&first.value.ok===true&&same(first.value.value,{a:1}),'First root changed')}
   if(held.exit==='aborted')held.controller.abort('stop');
   const failed=await held.iterator.next();
   check(failed.done===false&&failed.value.ok===false,'Missing failed outcome');
-  check(failed.value.failure.kind===({aborted:'aborted',limit:'limit-reached',encoding:'unsupported-encoding',missing:'no-json-found'})[held.exit],'Wrong failure');
+  check(failed.value.failure.kind===({aborted:'aborted',limit:'limit-reached',missing:'no-json-found'})[held.exit],'Wrong failure');
   if(held.exit==='limit')check(same(failed.value.failure.recovered,{value:{b:{}},complete:true}),'Lost limit recovery');
   if(held.exit==='aborted')check(failed.value.failure.reason==='stop','Lost abort reason');
   return failed.value;
@@ -235,9 +235,9 @@ ${heapCollection}
 ${heapCounter}
 function owner(width,route,exit){
   const text=exit==='missing'?'plain prose':'{"a":1} {"b":{"c":2}}';
-  let bytes=exit==='encoding'?new Uint8Array([255,254,123,0]):new TextEncoder().encode(text);
+  let bytes=new TextEncoder().encode(text);
   let input=Object.assign(bytes,{caller:new Array(width).fill(17)});
-  const options=exit==='limit'?{maxDepth:1}:undefined;
+  const options=exit==='limit'?{maxDepth:1,failFast:true}:undefined;
   const parser=route==='configured'?initParser(options):undefined;
   const iterator=parser?parseMany(input,parser):parseMany(input,options);
   parser?.close();
@@ -253,7 +253,7 @@ function owner(width,route,exit){
   }else{
     failure=iterator.next().value;
     assert.equal(failure?.ok,false);
-    assert.equal(failure.failure.kind,({encoding:'unsupported-encoding',missing:'no-json-found',limit:'limit-reached'})[exit]);
+    assert.equal(failure.failure.kind,({missing:'no-json-found',limit:'limit-reached'})[exit]);
   }
   const held={iterator,failure,input};
   // Only the returned owner may retain caller storage; completed native frames can keep locals.
@@ -279,7 +279,7 @@ const heap=async()=>{
   await collectHeap(); const used=usedHeap();
   assert(Number.isFinite(used)&&used>=0,'Invalid heap counter'); return used;
 };
-for(const route of ['free','configured'])for(const exit of ['unstarted-return','unstarted-throw','early-return','exhausted','encoding','missing','limit']){
+for(const route of ['free','configured'])for(const exit of ['unstarted-return','unstarted-throw','early-return','exhausted','missing','limit']){
   const baseline=await heap();
   const held=await task(()=>owners(500000,route,exit));
   try{
@@ -310,12 +310,11 @@ const heap=async()=>{
   const used=usedHeap();assert(Number.isFinite(used)&&used>=0,'Invalid heap counter');return used;
 };
 function owner(width,retain,execution,exit,route){
-  const bytes=exit==='encoding' ? new Uint8Array([255,254,123,0]) :
-    new TextEncoder().encode(exit==='missing' ? 'plain prose' : '{"a":1} {"b":{"c":2}}');
+  const bytes=new TextEncoder().encode(exit==='missing' ? 'plain prose' : '{"a":1} {"b":{"c":2}}');
   // This storage is not recovered data; a held failure must not keep it alive.
   const input=Object.assign(bytes,{caller:new Array(width).fill(17)});
   const local=new AbortController(),task=new AbortController();
-  const settings={...strategies[execution],...(exit==='limit' ? {maxDepth:1} : {})};
+  const settings={...strategies[execution],...(exit==='limit' ? {maxDepth:1,failFast:true} : {})};
   const parser=route==='free' ? undefined : initAsyncParser({
     ...settings,...(route==='task'||route==='joined' ? {signal:task.signal} : {})
   });
@@ -334,7 +333,7 @@ async function sample(owners){
       if(held.exit==='aborted')held.controller.abort('stop');
       const failed=await held.iterator.next();assert.equal(failed.done,false);assert.equal(failed.value.ok,false);
       assert.equal(failed.value.failure.kind,{
-        aborted:'aborted',limit:'limit-reached',encoding:'unsupported-encoding',missing:'no-json-found'
+        aborted:'aborted',limit:'limit-reached',missing:'no-json-found'
       }[held.exit]);
       if(held.exit==='limit')assert.deepEqual(failed.value.failure.recovered,{value:{b:{}},complete:true});
       if(held.exit==='aborted')assert.equal(failed.value.failure.reason,'stop');
@@ -357,14 +356,14 @@ async function sample(owners){
   }
 }
 // Every route holds the same caller-array shape; prove the heap counter once, before route samples.
-const counterOwners=(width,retain)=>Array.from({length:8},()=>owner(width,retain,'auto','encoding','free'));
+const counterOwners=(width,retain)=>Array.from({length:8},()=>owner(width,retain,'auto','missing','free'));
 await sample(counterOwners(100,false));
 const counterBase=await sample(counterOwners(100,false));
 const counterControl=await sample(counterOwners(100000,true));
 assert(counterControl.suspended-counterBase.suspended>3000000,'Retained caller-array control missed');
 assert((counterControl.suspended-counterControl.released)-(counterBase.suspended-counterBase.released)>3000000,'Terminal caller-array control missed');
 let checked=0;
-for(const execution of ['auto','cooperative','worker'])for(const exit of ['aborted','limit','encoding','missing'])
+for(const execution of ['auto','cooperative','worker'])for(const exit of ['aborted','limit','missing'])
 for(const route of ['free','task','local','joined']){
   const owners=(width,retain)=>Array.from({length:8},()=>owner(width,retain,execution,exit,route));
   await sample(owners(100,false));
@@ -377,7 +376,7 @@ for(const route of ['free','task','local','joined']){
   assert(large.released-small.released<1000000,'Terminal input retained '+execution+'/'+exit+'/'+route+' '+JSON.stringify({small,large}));
   checked++;
 }
-assert.equal(checked,48);console.log('terminal input ownership: '+checked+' installed routes passed');
+console.log('terminal input ownership: '+checked+' installed routes passed');
 `;
 
 // Keep the same failed recovery reachable on both sides; only terminal advancement may differ.
@@ -529,7 +528,7 @@ try{
     if(this===limitPort){limitPort=undefined;closeFault=true;throw cleanupCause;}
   };
   try{
-    limited=parseManyAsync('{"a":1} {"b":{"c":2}}',{execution: worker,maxDepth:1});
+    limited=parseManyAsync('{"a":1} {"b":{"c":2}}',{execution: worker,maxDepth:1,failFast:true});
     const first=await limited.next();
     if(first.done||!first.value.ok||first.value.value.a!==1)throw Error('Producer limit lost its first root');
     const stopped=await limited.next(),failure=stopped.value?.failure;

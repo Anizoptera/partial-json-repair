@@ -2,16 +2,15 @@
 
 /** Frame one operation and its source without transcoding JavaScript string units. */
 
-import type { Input } from "./types";
+import type { AzaJsonInput as Input } from "../../../src/types";
 
-export type EngineOperation = "parse" | "parseMany" | "repair" | "findJsonSpan";
-
-const OPERATION_TAG: Readonly<Record<EngineOperation, number>> = Object.freeze({
+export const OPERATION_TAG = Object.freeze({
   parse: 0,
   parseMany: 1,
   repair: 2,
   findJsonSpan: 3,
 });
+export type EngineOperation = keyof typeof OPERATION_TAG;
 
 export const encodeEngineRequest = (
   input: Input,
@@ -21,6 +20,7 @@ export const encodeEngineRequest = (
 export const encodeEngineChunk = (input: Input, finalSlice = true): Uint8Array =>
   encodeInput(input, [1, Number(finalSlice)]);
 
+/** @deprecated Copies text one `charCodeAt` at a time into a fresh buffer. Replaced by input by content class: `TextEncoder.encodeInto` a reused buffer for ASCII, napi `napi_get_value_string_utf16` for non-ASCII where the host has napi (fastest measured routes, native-boundary study). */
 const encodeInput = (input: Input, prefix: ArrayLike<number>): Uint8Array => {
   if (typeof input !== "string") {
     const request = new Uint8Array(input.byteLength + prefix.length + 1);

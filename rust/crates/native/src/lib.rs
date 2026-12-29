@@ -9,7 +9,7 @@ use std::sync::Arc;
 use napi::Task;
 use napi::bindgen_prelude::{AsyncTask, Buffer, ClassInstance, Error, Result, Status};
 use napi_derive::napi;
-use partial_json_repair_boundary::{ConfiguredParser, ConfiguredStream};
+use partial_json_repair_boundary::{ConfiguredParser, ConfiguredStream, closed_stream};
 
 mod ffi;
 
@@ -106,6 +106,11 @@ impl NativeParser {
     }
 
     /// Executes one operation on a host thread while cancellation remains independently observable.
+    ///
+    /// Deprecated route, written here instead of `#[deprecated]` because the `#[napi]` glue calls it
+    /// and would warn: `AsyncTask` is `napi_async_work` (3.6-4.6x the per-job cost of a
+    /// threadsafe-function promise in the native-boundary study) and copies the request; it is
+    /// replaced by one worker with bulk submit and a threadsafe-function doorbell.
     #[napi]
     pub fn execute_async(
         &self,
@@ -127,16 +132,23 @@ impl NativeParser {
     pub fn create_stream(&self, mode: u8) -> Result<NativeStream> {
         self.inner
             .stream(mode)
-            .map(|inner| NativeStream { inner })
+            .map(|inner| NativeStream { inner: Some(inner) })
             .map_err(|_| Error::new(Status::InvalidArg, "invalid stream configuration"))
     }
 }
 
 /// Owns one incremental parser for exactly one JavaScript stream.
 #[napi]
-#[derive(Default)]
 pub struct NativeStream {
-    inner: ConfiguredStream,
+    inner: Option<ConfiguredStream>,
+}
+
+impl Default for NativeStream {
+    fn default() -> Self {
+        Self {
+            inner: Some(ConfiguredStream::default()),
+        }
+    }
 }
 
 #[napi]
@@ -152,33 +164,47 @@ impl NativeStream {
     #[napi]
     #[must_use]
     pub fn feed(&mut self, request: Buffer) -> Buffer {
-        self.inner.feed(request.as_ref()).into()
+        self.inner
+            .as_mut()
+            .map_or_else(closed_stream, |inner| inner.feed(request.as_ref()))
+            .into()
     }
 
     /// Finishes the stream and returns its remaining tail once.
     #[napi]
     #[must_use]
     pub fn end(&mut self) -> Buffer {
-        self.inner.end().into()
+        self.inner
+            .as_mut()
+            .map_or_else(closed_stream, ConfiguredStream::end)
+            .into()
     }
 
-    /// Returns the configured view without consuming input.
+    /// Reads a view, stops with recovery, or advances one pull; none supplies EOF.
     #[napi]
     #[must_use]
-    pub fn snapshot(&mut self) -> Buffer {
-        self.inner.snapshot().into()
+    pub fn read(&mut self, mode: u8) -> Buffer {
+        self.inner
+            .as_mut()
+            .map_or_else(closed_stream, |inner| inner.read(mode))
+            .into()
     }
 
     /// Returns the current source account without ending or advancing the stream.
     #[napi]
     #[must_use]
     pub fn summary(&self) -> Buffer {
-        self.inner.summary().into()
+        self.inner
+            .as_ref()
+            .map_or_else(closed_stream, ConfiguredStream::summary)
+            .into()
     }
 
     /// Abandons unfinished input and releases retained parser storage.
     #[napi]
     pub fn close(&mut self) {
-        self.inner.close();
+        // A host release drops the entire owner, including a detached Rust view. The JS manual
+        // handle keeps only its requested decoded view, as WASM and C-ABI handle release already do.
+        self.inner = None;
     }
 }

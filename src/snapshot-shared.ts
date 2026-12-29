@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Pending, SnapshotState } from "./scan-contract";
-import type { ViewFeature } from "./types";
+import type { AzaJsonViewFeature } from "./types";
 import { copyFrame, defineOwn } from "./tree";
 import { createView, graftPending } from "./snapshot";
 
 /**
  * Copies only the open path from the root to the container being filled; every finished branch is
- * already frozen by the builder and is shared. Private copies stay unfrozen because caller writes
- * cannot reach parser state through them.
+ * shared; the chosen feature protects it by freezing or delegates read-only use to the caller.
+ * Private copies stay unfrozen because caller writes cannot reach parser state through them.
  * O(depth + width of the open containers), not O(size):
  * each open container is copied shallowly, so a 100 000-item array still being filled costs 100 000
  * slot copies per call.
@@ -48,13 +48,13 @@ const shareSpine = (
   return root;
 };
 
-const copyOpen = ({ spine, labels, pending }: SnapshotState): unknown =>
+export const copySharedOpen = ({ spine, labels, pending }: SnapshotState): unknown =>
   shareSpine(spine, labels, pending);
-const finished = (value: unknown): unknown => value;
+export const shareFinished = (value: unknown): unknown => value;
 
 // Closed branches are already frozen; sharing copies only the containers still being filled.
-export const sharedView: ViewFeature<"shared"> = /* @__PURE__ */ createView(
+export const sharedView: AzaJsonViewFeature<"shared"> = /* @__PURE__ */ createView(
   "shared",
-  copyOpen,
-  finished,
+  copySharedOpen,
+  shareFinished,
 );

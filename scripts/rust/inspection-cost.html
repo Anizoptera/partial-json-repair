@@ -1,0 +1,141 @@
+<script>
+  // Costs describe a configured call, while result checks decide what that
+  // cost bought. Never turn a cheap refusal or a missing checker tree into a win.
+  function inspectCost(box, r) {
+    const x = r.x;
+    // Call, input and suite are the field buttons above; the full spec is what a command takes.
+    box.append(el("p", r.spec, "code"));
+    if (!x)
+      return box.append(
+        el("p", "This suite has no pinned measurement. Declared peers are not measured results."),
+        code(d.candidates[r.spec] ?? []),
+      );
+    box.append(
+      el("strong", x.result.label, color(x.result.label)),
+      el("p", x.result.detail),
+      el(
+        "p",
+        [
+          r.role,
+          x.current?.adapter ??
+            (x.entrypoint ? x.entrypoint + " (inferred)" : "benchmark entry not recorded"),
+          x.bytes == null ? "counted per call" : fmt(x.bytes) + " input bytes",
+        ].join(" · "),
+      ),
+    );
+    if (x.disputed)
+      box.append(
+        el(
+          "p",
+          "Comparison unresolved: recorded answers, root coverage or revisions disagree. No winning peer is assigned.",
+          "warn",
+        ),
+      );
+    const peers = [{ name: r.spec, value: x.current, result: x.result }, ...x.entries];
+    if (r.evidence.reason)
+      box.append(el("p", "Peer ratio withheld · " + r.evidence.reason, "warn"));
+    if (r.evidence.answer) {
+      const answer = el("button", "Inspect replay's answer check");
+      answer.onclick = () =>
+        restart("Bench checks", {
+          q: r.spec,
+          build: r.evidence.answer.build,
+          source: r.evidence.answer.file,
+        });
+      box.append(answer);
+    }
+    const short = (name) => name.split(":")[0];
+    const positive = (n) => (Number.isFinite(n) && n > 0 ? n : null);
+    // Both counters use the same divisor. Totals remain available without
+    // pretending that a per-byte job and a stopped read are interchangeable.
+    const controls = el("div", null, "scopes");
+    const label = el("label", "Counter units");
+    const units = el("select");
+    choices(
+      units,
+      [["call", "Per call"], ...(x.bytes ? [["byte", "Per input byte"]] : [])],
+      x.bytes ? "byte" : "call",
+    );
+    label.append(units);
+    controls.append(label);
+    const table = el("div", null, "cost-comparison");
+    let order = 0;
+    box.append(
+      el("h3", "Measured calls on this input"),
+      el(
+        "p",
+        "Blue marks our implementations. A dash means no usable counter. Calls that fail qualification are not repeatedly timed. RSS is the whole process's peak in bytes.",
+      ),
+      controls,
+      table,
+    );
+    function show() {
+      const suffix = units.value === "byte" ? "/B" : "/call";
+      table.replaceChildren(
+        grid(
+          ["Call", "Result", "Instructions" + suffix, "Cycles" + suffix, "Peak RSS"],
+          peers.map((p) => [
+            short(p.name),
+            p.result.label +
+              (p.reason && !p.reason.startsWith(p.result.label) ? " · " + p.reason : ""),
+            positive(p.value.insn) == null || (units.value === "byte" && !p.value.bytes)
+              ? null
+              : p.value.insn / (units.value === "byte" ? p.value.bytes : 1),
+            positive(p.value.cyc) == null || (units.value === "byte" && !p.value.bytes)
+              ? null
+              : p.value.cyc / (units.value === "byte" ? p.value.bytes : 1),
+            quantity(positive(p.value.peak), " B"),
+          ]),
+          (row, i) => {
+            markRow(row, instructionCall(peers[i].name).side);
+            row.title = peers[i].result.detail + (peers[i].reason ? " " + peers[i].reason : "");
+          },
+          order,
+          (value) => {
+            order = value;
+          },
+        ),
+      );
+    }
+    units.onchange = show;
+    show();
+    const reasons = new Set(peers.map((p) => p.result.detail));
+    reasons.delete(x.result.detail);
+    for (const reason of reasons) box.append(el("p", reason, "cost-explanation"));
+    const model = el("details");
+    model.append(el("summary", "Instruction estimate · assumptions and limitations"));
+    model.ontoggle = () => {
+      if (!model.open) return;
+      model.ontoggle = null;
+      model.append(
+        el(
+          "p",
+          "This step model estimates instruction work. It is not a measured implementation, a cycle estimate or a physical limit. Each step multiplies a unit cost by this workload's operation count.",
+        ),
+      );
+      const modelStates = {
+        usable:
+          "No recorded eligible instruction count undercuts this estimate. That alone does not validate its assumptions.",
+        undercut:
+          "A recorded call costs less than this estimate. The model or equivalence of the counted work needs review.",
+        unchecked: "The call's result is unresolved, so this estimate cannot rank it.",
+        missing: "No step estimate is recorded for this call.",
+        invalid: "The step estimate is nonpositive or nonfinite and cannot be used.",
+      };
+      model.append(el("p", modelStates[x.model]));
+      if (x.floor) {
+        model.append(
+          grid(
+            ["Estimated work", "Instructions" + x.unit],
+            x.floor.parts.map((p) => [p.step, p.perByte]),
+          ),
+        );
+        model.append(
+          el("p", "Estimated total · " + fmt(x.floor.perByte) + " instructions" + x.unit),
+        );
+        for (const p of x.floor.parts) model.append(el("p", p.step + " — " + p.why));
+      }
+    };
+    box.append(model, fold("Recorded counters and answer checks", x));
+  }
+</script>

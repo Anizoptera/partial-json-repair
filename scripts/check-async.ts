@@ -9,10 +9,10 @@ import {
   parseAsync,
   parseManyAsync,
   repairAsync,
-  type AsyncOptions,
+  type AzaJsonAsyncOptions,
 } from "../src/async";
 import { findJsonSpan, parse, parseMany, repair } from "../src/index";
-import type { ParserOptions } from "../src/options";
+import type { AzaJsonParserOptions } from "../src/options";
 import { canonical } from "./corpus/canonical";
 import type { Case } from "./corpus/observe";
 import { wholeInputOf } from "./corpus/observe";
@@ -43,8 +43,8 @@ for (const line of lines.slice(1)) {
   if (input === undefined) continue;
   const profile = profiles[row.p];
   if (profile === undefined) throw new Error(`${row.id}: profile ${row.p} is not in the header`);
-  const options = featuresOf(profile) as ParserOptions;
-  const scheduled: AsyncOptions = { ...options, execution: cooperative };
+  const options = featuresOf(profile) as AzaJsonParserOptions;
+  const scheduled: AzaJsonAsyncOptions = { ...options, execution: cooperative };
 
   // Rows stay sequential so the conformance check retains one operation's state at a time.
   // oxlint-disable-next-line eslint/no-await-in-loop

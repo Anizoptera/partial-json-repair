@@ -23,7 +23,7 @@ import {
   select,
   STRICT,
 } from "../src/index";
-import { ExactNumber } from "../src/exact-number";
+import { AzaJsonExactNumber } from "../src/exact-number";
 import { encodeWorkerOptions } from "../src/worker-message";
 import { describeWorkerValue, PIECE_WEIGHT, planWorkerPieces } from "../src/worker-output";
 import { assembleWorkerPieces } from "../src/worker-executor";
@@ -88,7 +88,7 @@ describe("worker transfer restores what structured clone drops", () => {
     const added = serialize(envelope).byteLength - serialize(describeWorkerValue(small)).byteLength;
     expect(added).toBeGreaterThanOrEqual(key.length - 1);
     expect(added).toBeLessThan(key.length * 1.1);
-    const restored = restoreWorkerValue(structuredClone(envelope), ExactNumber);
+    const restored = restoreWorkerValue(structuredClone(envelope), AzaJsonExactNumber);
     expect(same(large, restored)).toBe(true);
     expect(frozenDifference(large, restored)).toBeUndefined();
   });
@@ -102,7 +102,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!expected.ok) return;
     const sequence = planWorkerPieces(expected, 8, expected);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let ready = false;
     let arrived = false;
     let step = sequence?.next();
@@ -145,7 +145,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!expected.ok) return;
     const sequence = planWorkerPieces(expected, 8, expected);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let ready = false;
     let arrived = false;
     for (let step = sequence?.next(); step?.done === false; step = sequence?.next()) {
@@ -175,7 +175,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!expected.ok) return;
     const sequence = planWorkerPieces(expected, 8, expected);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let received = 0;
     for (let step = sequence?.next(); step?.done === false; step = sequence?.next()) {
       assembly.add(structuredClone(step.value));
@@ -202,7 +202,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!("recovered" in expected.failure)) return;
     const sequence = planWorkerPieces(expected, 8, expected.failure.recovered);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let arrived = false;
     for (let step = sequence?.next(); step?.done === false; step = sequence?.next()) {
       const piece = step.value;
@@ -237,7 +237,7 @@ describe("worker transfer restores what structured clone drops", () => {
     expect(expected.ok).toBe(true);
     const sequence = planWorkerPieces(expected, limit);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     const nativeFreeze = Object.freeze;
     const nativeDefine = Object.defineProperty;
     const previousValue = Object.getOwnPropertyDescriptor(Object.prototype, "value");
@@ -296,7 +296,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!original.ok) throw new Error("Deep path fixture failed");
     const pieces = planWorkerPieces(original, 8);
     if (pieces === undefined) throw new Error("Path fixture must cross in pieces");
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     for (let piece = pieces.next(); piece.done !== true; piece = pieces.next())
       assembly.add(structuredClone(piece.value));
     const restored = assembly.value() as typeof original;
@@ -311,7 +311,7 @@ describe("worker transfer restores what structured clone drops", () => {
     const root = Object.freeze({ first: deep, second: deep });
     const sequence = planWorkerPieces(root, 8);
     expect(sequence).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let freezes = 0;
     let addressCharacters = 0;
     for (let step = sequence?.next(); step?.done === false; step = sequence?.next()) {
@@ -349,7 +349,7 @@ describe("worker transfer restores what structured clone drops", () => {
     });
     const sequence = planWorkerPieces(root, limit);
     expect(sequence).toBeDefined();
-    const result = assembleWorkerPieces(ExactNumber);
+    const result = assembleWorkerPieces(AzaJsonExactNumber);
     let freezePackets = 0;
     for (let step = sequence?.next(); step?.done === false; step = sequence?.next()) {
       if (step.value.kind === "freeze") {
@@ -371,7 +371,7 @@ describe("worker transfer restores what structured clone drops", () => {
     if (!outcome.ok) return;
     const plan = planWorkerPieces(outcome);
     expect(plan).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let largestBatch = 0;
     if (plan !== undefined)
       for (let step = plan.next(); step.done !== true; step = plan.next()) {
@@ -404,9 +404,12 @@ describe("worker transfer restores what structured clone drops", () => {
       expect(plan === undefined).toBe(limit === undefined);
       let restored: unknown;
       if (plan === undefined)
-        restored = restoreWorkerValue(structuredClone(describeWorkerValue(outcome)), ExactNumber);
+        restored = restoreWorkerValue(
+          structuredClone(describeWorkerValue(outcome)),
+          AzaJsonExactNumber,
+        );
       else {
-        const assembly = assembleWorkerPieces(ExactNumber);
+        const assembly = assembleWorkerPieces(AzaJsonExactNumber);
         for (let step = plan.next(); step.done !== true; step = plan.next())
           assembly.add(structuredClone(step.value));
         restored = assembly.value();
@@ -441,7 +444,7 @@ describe("worker transfer restores what structured clone drops", () => {
     );
     const plan = planWorkerPieces(root);
     expect(plan).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     if (plan !== undefined)
       for (let step = plan.next(); step.done !== true; step = plan.next()) {
         if (step.value.kind === "freeze")
@@ -467,7 +470,7 @@ describe("worker transfer restores what structured clone drops", () => {
         shape === "array" ? [shared, shared] : { first: shared, second: { nested: shared } };
       const plan = planWorkerPieces(root);
       expect(plan).toBeDefined();
-      const assembly = assembleWorkerPieces(ExactNumber);
+      const assembly = assembleWorkerPieces(AzaJsonExactNumber);
       let deliveredNumbers = 0;
       if (plan !== undefined)
         for (let step = plan.next(); step.done !== true; step = plan.next()) {
@@ -494,7 +497,7 @@ describe("worker transfer restores what structured clone drops", () => {
     const root = Object.freeze(Array.from({ length: 5000 }, () => shared));
     const plan = planWorkerPieces(root);
     expect(plan).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let payloads = 0;
     let registered = 0;
     let aliases = 0;
@@ -527,7 +530,7 @@ describe("worker transfer restores what structured clone drops", () => {
     );
     const plan = planWorkerPieces(root);
     expect(plan).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     let payloads = 0;
     let fills = 0;
     if (plan !== undefined)
@@ -556,7 +559,7 @@ describe("worker transfer restores what structured clone drops", () => {
     const outcome = parse("[" + '{"a":1},'.repeat(5000) + "]", { ...STRICT, diagnostics });
     const plan = planWorkerPieces(outcome);
     expect(plan).toBeDefined();
-    const assembly = assembleWorkerPieces(ExactNumber);
+    const assembly = assembleWorkerPieces(AzaJsonExactNumber);
     if (plan !== undefined)
       for (let step = plan.next(); step.done !== true; step = plan.next()) {
         if (step.value.kind === "freeze")
@@ -602,7 +605,7 @@ describe("worker transfer restores what structured clone drops", () => {
       }
       const plan = planWorkerPieces(root);
       expect(plan).toBeDefined();
-      const assembly = assembleWorkerPieces(ExactNumber);
+      const assembly = assembleWorkerPieces(AzaJsonExactNumber);
       if (plan !== undefined)
         for (let step = plan.next(); step.done !== true; step = plan.next())
           assembly.add(structuredClone(step.value));
@@ -628,7 +631,7 @@ describe("worker transfer restores what structured clone drops", () => {
       if (exactInArray(outcome)) nestedExact++;
       const restored = restoreWorkerValue(
         structuredClone(describeWorkerValue(outcome)),
-        ExactNumber,
+        AzaJsonExactNumber,
       );
       const frozen = frozenDifference(outcome, restored);
       if (!same(outcome, restored) || frozen !== undefined)
@@ -647,7 +650,7 @@ describe("worker transfer restores what structured clone drops", () => {
       for (const limit of [3, 40]) {
         const plan = planWorkerPieces(outcome, limit);
         if (plan === undefined) continue;
-        const assembly = assembleWorkerPieces(ExactNumber);
+        const assembly = assembleWorkerPieces(AzaJsonExactNumber);
         for (let piece = plan.next(); piece.done !== true; piece = plan.next()) {
           assembly.add(structuredClone(piece.value));
         }

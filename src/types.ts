@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ExecutionUnavailableFailure } from "./async";
+import type { AzaJsonExecutionUnavailableFailure } from "./async";
 import type { Exact } from "./options";
-import type { SelectorPath } from "./selector";
-import type { TryParsersFailure } from "./try-parsers";
+import type { AzaJsonSelectorPath } from "./selector";
+import type { AzaJsonTryParsersFailure } from "./try-parsers";
+import type { VIEW_MODES } from "./view-mode";
+import { confidenceFromCounts } from "./confidence";
 
 /**
  * The public vocabulary. Nothing a caller branches on is a string: every outcome carries a
@@ -11,10 +13,13 @@ import type { TryParsersFailure } from "./try-parsers";
  * each union maps one-for-one onto a Rust `enum` for the port that follows.
  *
  * English lives in a formatter at the edge, never in these types. The package this was extracted from
- * shipped `recommendations: string[]` and `ParseError.message`, and a caller branching on prose is a
+ * shipped `recommendations: string[]` and `AzaJsonParseError.message`, and a caller branching on prose is a
  * caller whose code breaks when the wording improves.
  */
 
+// Which of these kinds (and of the error and cut kinds, options and limits) each package serves:
+// the corpus inventory `REQUIRED_COVERAGE` (scripts/corpus/observe.ts), which the recorder and
+// `scripts/rust/conform.ts` judge. Never keep another list of kinds beside it.
 /**
  * Every way the parser can alter what the input said. **The single source of truth**: metrics are
  * `count by kind`, `confidence` is a table keyed by it, and the conformance corpus records it. Three
@@ -24,7 +29,7 @@ import type { TryParsersFailure } from "./try-parsers";
  * A repair means the output differs from a literal reading of the input. It is NOT an error: the
  * parse succeeded, and the caller is being told what it cost.
  */
-export type RepairKind =
+export type AzaJsonRepairKind =
   // Structure the input opened and never closed. The parser finishes it.
   | "unclosed-string"
   /**
@@ -36,8 +41,10 @@ export type RepairKind =
    * member the line spells. That quote never fits as the string's closer, so the break is certain.
    * Also where only closers and whitespace follow the break up to the end of input and the string
    * left no `{` or `[` of its own open (`{"d": "x⏎ }`, `["a⏎]`): those closers close the JSON, while
-   * cut code keeps the closer its own text opened (`"f() {⏎}`). A stream waits for the end of input
-   * or the rest of the line before deciding; text after the closers keeps them in the string.
+   * cut code keeps the closer its own text opened (`"f() {⏎}`). Also where the next line is a whole
+   * object, followed by another one or the end: the next record of a log whose string was cut
+   * (`{"a": "cut⏎{"b": 1}⏎`). A stream waits for the end of input, the rest of the line or what
+   * follows that record before deciding; text after the closers keeps them in the string.
    * Also on one line, where closers the string did not open, a comma, an optional `{` and a quoted
    * key with its colon follow (`{"a": "x, "b": 1}`, `[{"n": "a},{"n": "b"}]`): the string ends
    * before them. Off, the same value is returned with an `unparsable-span` error, as for any switched-off kind.
@@ -74,6 +81,27 @@ export type RepairKind =
   | "single-quote"
   | "unquoted-key"
   | "quote-mismatch"
+  // Strings joined by `+` (`"x" + "y"`), as JavaScript source writes a long text: one string.
+  | "string-concatenation"
+  // A quote spelled other than `"` or `'`: typographic pairs, `\"` from a document pasted inside a string,
+  // `&quot;` from HTML, `"""` around a text. The string is read as if `"` had been written.
+  | "foreign-quote"
+  // `""` inside a string beside a space (`"he said ""hi"""`): one quote, as CSV escapes it.
+  | "doubled-quote"
+  // A quote inside a string left unescaped and read as text (`"he said "hi" ok"`): where the string ends is a guess.
+  | "unescaped-quote"
+  // A JavaScript string escape JSON lacks (`\x41`, `\v`, `\0`), or a backslash ending a line, which continues it.
+  | "javascript-escape"
+  // An ellipsis (`...`) where a value belongs, which marks items left out: removed.
+  | "ellipsis-removed"
+  // A value wrapped in a call of one argument (`ObjectId("5f1")`, `new Date(1)`): the argument.
+  | "wrapper-call"
+  // `(1, 2)` where a value belongs, as Python writes a tuple: an array.
+  | "tuple"
+  // Members written inside an array (`["a": 1, "b": 2]`): one object holds them.
+  | "members-in-array"
+  // A root object closed before its last members (`{"a":1}, "b":2}`): its `}` is dropped.
+  | "premature-close"
   /**
    * A container closed by the other shape of bracket — `[{"b":2]`. The container is closed, which is
    * what every lenient parser does and the only reading under which the rest of the document still
@@ -83,10 +111,15 @@ export type RepairKind =
    */
   | "bracket-mismatch"
   | "comment-removed"
-  | "js-literal"
-  // Complete true/false/null tokens with noncanonical case; never quoted content or prefixes.
+  /**
+   * A word naming a value JSON has no spelling for: NaN, an infinity or `undefined`, as JavaScript,
+   * Python, C, .NET or YAML print them (`NaN`, `-nan(ind)`, `inf`, `.inf`, `∞`). On, the value
+   * itself; off, the word as text, since both readings cannot be produced from the same bytes.
+   */
+  | "non-json-literal"
+  // true/false/null in another letter case (`True`, `NULL`); never quoted content.
   | "literal-case"
-  // Complete None/nil tokens, in any letter case, recovered as null.
+  // null spelled by another language (`None`, `nil`, YAML's `~`), in any letter case.
   | "null-alias"
   // An escape JSON does not define, or a `\u` with too few hex digits. The character it introduced
   // is kept, which is what every lenient parser does and what a model writing `\d` in a regex means.
@@ -116,6 +149,8 @@ export type RepairKind =
   | "invalid-number"
   // A decimal fraction without an integer digit, including signed forms.
   | "leading-dot-number"
+  // A decimal point with no digit after it (`5.`, `1.e2`), written by C `%#g` and by hand.
+  | "trailing-dot-number"
   // An explicit positive sign; combines with the token's other spelling repairs.
   | "leading-plus-number"
   | "hex-number"
@@ -135,7 +170,30 @@ export type RepairKind =
   // Data the input gave twice, that policy refused, or that no reading could place.
   | "duplicate-key"
   | "dangerous-key"
-  | "dropped-member";
+  // Units the `safeText` feature removed from a key or string (a lone surrogate became U+FFFD).
+  | "unsafe-text"
+  | "dropped-member"
+  // A member or item nested past `maxDepth`, dropped whole: a `null` or `{}` stand-in is a value the
+  // input never spelled.
+  | "depth-cut"
+  // A root token (bare word or number) longer than `maxScalar`, dropped whole: its prefix is a
+  // different value.
+  | "scalar-cut"
+  /**
+   * A doubtful quote or line break inside a string read as content, because deciding it would have
+   * held its replay source past `maxBuffer`. Nothing is dropped: the string keeps every character;
+   * only the other reading (the string ended there) is given up, so the value may be the wrong one.
+   */
+  | "replay-cut"
+  // A stream member that did not fit `maxRetained`, dropped whole and read on unbuilt so later
+  // members still recover: a prefix or stand-in is a value the input never spelled.
+  | "retained-cut"
+  // Schema-guided repairs, applied only by `project` against a caller-declared shape (src/schema.ts).
+  | "schema-key-alias"
+  | "schema-key-typo"
+  | "schema-number-cast"
+  | "schema-extra-key"
+  | "schema-candidate";
 
 /**
  * Every repair a caller may govern individually.
@@ -143,9 +201,28 @@ export type RepairKind =
  * `dangerous-key` is the one exclusion, and excluding it is what keeps one behaviour under one
  * option: its policy is already richer than a disposition — `keep`, `drop` or `reject` under
  * `onDangerousKey` — so a second control here would be a second way to say the same thing, and the
- * two could disagree.
+ * two could disagree. The limit cuts (`depth-cut`, `scalar-cut`, `replay-cut`, `retained-cut`) are excluded for the same reason:
+ * their limit and `failFast` already decide them, and turning one off could only mean failing,
+ * which is `failFast`.
  */
-export type SwitchableRepair = Exclude<RepairKind, "dangerous-key">;
+export type AzaJsonSwitchableRepair = Exclude<
+  AzaJsonRepairKind,
+  "dangerous-key" | "unsafe-text" | AzaJsonLimitCut
+>;
+
+/** The repairs a reached limit makes: each gives up input the value would otherwise hold. */
+export type AzaJsonLimitCut = "depth-cut" | "scalar-cut" | "replay-cut" | "retained-cut";
+
+/**
+ * A limit (or the internal cap standing in for an unset one) that a value reached, at its first
+ * occurrence. Carried on the outcome itself, not only in a requested report: a value missing
+ * members while reading `complete: true` would otherwise look exactly like the input.
+ */
+export type AzaJsonLimited = {
+  readonly kind: AzaJsonLimitCut;
+  readonly path: AzaJsonSourcePath;
+  readonly at: AzaJsonPosition;
+};
 
 /**
  * How much each repair costs `confidence`, as a fraction of remaining certainty.
@@ -159,7 +236,7 @@ export type SwitchableRepair = Exclude<RepairKind, "dangerous-key">;
  * needs a clamp and hits zero after enough small repairs, which is a different promise to consumers.
  */
 // Check keys before freezing; a result annotation permits obsolete extra keys.
-export const REPAIR_PENALTY = /* @__PURE__ */ Object.freeze<Record<RepairKind, number>>({
+export const REPAIR_PENALTY = /* @__PURE__ */ Object.freeze<Record<AzaJsonRepairKind, number>>({
   // Something was manufactured to close a structure the input left open.
   "unclosed-string": 0.1,
   // Where the text ended is a guess, as for a string the end of input cut.
@@ -174,11 +251,12 @@ export const REPAIR_PENALTY = /* @__PURE__ */ Object.freeze<Record<RepairKind, n
   // A token was reinterpreted rather than invented.
   "unquoted-key": 0.03,
   "unquoted-string": 0.03,
-  "js-literal": 0.03,
+  "non-json-literal": 0.03,
   "literal-case": 0.03,
   "null-alias": 0.03,
   "invalid-number": 0.03,
   "leading-dot-number": 0.03,
+  "trailing-dot-number": 0.03,
   "leading-plus-number": 0.03,
   "hex-number": 0.03,
   "binary-number": 0.03,
@@ -186,13 +264,37 @@ export const REPAIR_PENALTY = /* @__PURE__ */ Object.freeze<Record<RepairKind, n
   "leading-zero-number": 0.03,
   "unquoted-root-string": 0.03,
   "quote-mismatch": 0.03,
+  "string-concatenation": 0.03,
+  "foreign-quote": 0.03,
+  "doubled-quote": 0.03,
+  "unescaped-quote": 0.03,
+  "javascript-escape": 0.03,
+  "ellipsis-removed": 0.03,
+  "wrapper-call": 0.03,
+  tuple: 0.03,
+  "members-in-array": 0.03,
+  "premature-close": 0.03,
   "bracket-mismatch": 0.03,
   "invalid-escape": 0.03,
   "extra-colon": 0.03,
+  // The same guess as `quote-mismatch`, taken the other way because a limit forced a verdict.
+  "replay-cut": 0.03,
   // Data was LOST, which a consumer most needs to know about.
   "duplicate-key": 0.1,
   "dangerous-key": 0.1,
+  // The caller asked for it, and nothing visible changed; the value still differs from the source.
+  "unsafe-text": 0.03,
   "dropped-member": 0.1,
+  "depth-cut": 0.1,
+  "scalar-cut": 0.1,
+  "retained-cut": 0.1,
+  // A key or a root was guessed from the schema; an alias differs only in case and separators.
+  "schema-key-alias": 0.03,
+  "schema-key-typo": 0.1,
+  "schema-candidate": 0.1,
+  // Lossless: the number the string spelled, or a member the shape forbids dropped; nothing guessed.
+  "schema-number-cast": 0,
+  "schema-extra-key": 0,
   // Free: nothing was guessed, so nothing is less certain.
   "trailing-comma": 0,
   "escaped-delimiter": 0,
@@ -208,12 +310,20 @@ export const REPAIR_PENALTY = /* @__PURE__ */ Object.freeze<Record<RepairKind, n
  * `confidence` for a set of repairs. 1.0 is untouched input; the documented reading is that below
  * 0.7 a caller should consider retrying the model and below 0.5 the output is likely garbled.
  *
- * Those thresholds are a published promise, so `REPAIR_PENALTY` is their one source: this function
- * and the report's running product (`Report`) both read it. The report keeps its own product because
- * it also counts repairs past its entry cap, which this function, given the stored entries, cannot.
+ * The penalty table supplies the weights; the product is independent of event order.
+ * Reports retain full penalty counts separately because this function scores only supplied entries.
  */
-export const confidenceOf = (repairs: readonly Repair[]): number =>
-  repairs.reduce((acc, r) => acc * (1 - REPAIR_PENALTY[r.kind]), 1);
+export const confidenceOf = (repairs: readonly AzaJsonRepair[]): number => {
+  let counts: Map<number, number> | undefined;
+  for (const repair of repairs) {
+    const penalty = REPAIR_PENALTY[repair.kind];
+    if (penalty !== 0) {
+      counts ??= new Map<number, number>();
+      counts.set(penalty, (counts.get(penalty) ?? 0) + 1);
+    }
+  }
+  return confidenceFromCounts(counts);
+};
 
 /**
  * Where something sits in the input the caller handed us. The offset counts the units that input is
@@ -221,25 +331,25 @@ export const confidenceOf = (repairs: readonly Repair[]): number =>
  * data without a second representation. For a stream, `chunk` says which chunk the offset indexes:
  * chunks may switch between text and bytes, so an offset means nothing without the chunk it belongs to.
  */
-export type Position = {
+export type AzaJsonPosition = {
   offset: number;
   unit: "utf16" | "byte";
   chunk?: number;
 };
 
 /** Half-open `[start, end)` in the source. */
-export type Span = { start: Position; end: Position };
+export type AzaJsonSpan = { start: AzaJsonPosition; end: AzaJsonPosition };
 
 /** Where a value sits in its root: object keys and array indexes from the root down. */
-export type SourcePath = readonly (string | number)[];
+export type AzaJsonSourcePath = readonly (string | number)[];
 
 /** A single alteration, located in the source AND inside the value, so a caller can act on either. */
-export type Repair = {
-  kind: RepairKind;
+export type AzaJsonRepair = {
+  kind: AzaJsonRepairKind;
   /** Where in the SOURCE it happened, so the caller can show the user what was changed. */
-  at: Position;
+  at: AzaJsonPosition;
   /** Where inside the value it happened. Empty at the root. */
-  path: SourcePath;
+  path: AzaJsonSourcePath;
   /**
    * WHICH top-level value this belongs to, counted from 0 across the whole parse or stream.
    * A streaming UI has already rendered value 0 by the time value 1 is repaired; without this it
@@ -254,16 +364,20 @@ export type Repair = {
  * refusals, `depth-budget` is a limit, and `invalid-utf8` decides nothing because the bytes were
  * recovered with replacement characters.
  */
-export type ErrorKind = "depth-budget" | "dangerous-key" | "invalid-utf8" | "unparsable-span";
+export type AzaJsonErrorKind =
+  | "depth-budget"
+  | "dangerous-key"
+  | "invalid-utf8"
+  | "unparsable-span";
 
-export type ParseError = {
-  kind: ErrorKind;
+export type AzaJsonParseError = {
+  kind: AzaJsonErrorKind;
   /** Top-level value this error belongs to, counted from 0 across the parse or stream. */
   valueIndex: number;
   /** Location in the recovered value at the point the error was encountered. */
-  path: SourcePath;
+  path: AzaJsonSourcePath;
   /** Where in the source. `line`/`column` are derived from it for humans. */
-  at: Position;
+  at: AzaJsonPosition;
   line: number;
   column: number;
   /**
@@ -281,7 +395,7 @@ export type ParseError = {
    * — which is the only thing they can act on. Absent where no recovery was declined: a stray closer
    * or a second colon inside a container alters no value, so no kind names it.
    */
-  refused?: SwitchableRepair | undefined;
+  refused?: AzaJsonSwitchableRepair | undefined;
 };
 
 /**
@@ -289,29 +403,40 @@ export type ParseError = {
  * literals the options allow. Kept `unknown` on purpose: there is no `parse<T>()`, and a caller
  * narrows it with the validator they already have.
  */
-export type Value = unknown;
+export type AzaJson = unknown;
 
 /** What the one-shot calls read: text in the caller's units, or UTF-8 bytes. */
-export type Input = string | Uint8Array;
+export type AzaJsonInput = string | Uint8Array;
 
 /** What kind of thing the end of the source cut. */
-export type CutKind =
+export type AzaJsonCutKind =
   /** A string still open: the value holds every character the source wrote. */
   | "string"
   /** A number touching the end: valid as written, though more digits may have followed. */
   | "number"
   /** The item at `path` was started or named but never written, so the value leaves it out. */
   | "missing"
+  /**
+   * The missing item's unfinished source was discarded: under a storage bound, or inside a member
+   * that has no name (its key cut under `maxRetained`, or none in the input), where the cut is
+   * reported at that member's object, as its loss is.
+   */
+  | "discarded"
   /** The source stopped between items of the container at `path`. */
-  | "between";
+  | "between"
+  /**
+   * A literal the end cut short (`tru`, `Infi`): the value holds what it most likely spells, and
+   * `text` holds the spelling. Later input may still change it.
+   */
+  | "literal";
 
 /**
  * Where the source ended inside a value. Text is written front to back, so a value has at most one
  * cut, and every container on `path` may be missing later items.
  */
-export type Cut = {
-  readonly path: SourcePath;
-  readonly kind: CutKind;
+export type AzaJsonCut = {
+  readonly path: AzaJsonSourcePath;
+  readonly kind: AzaJsonCutKind;
   /** The unfinished token the value leaves out (`"tru"`, a half `\u00`, a partial key); never a delimiter. */
   readonly text?: string;
 };
@@ -321,18 +446,22 @@ export type Cut = {
  * exactly when `complete` is false, so a caller may test either; the value itself is never changed
  * to show it unless `cutSuffix` asks.
  */
-export type Completion =
+export type AzaJsonCompletion = (
   | { readonly complete: true; readonly cut?: undefined }
-  | { readonly complete: false; readonly cut: Cut };
+  | { readonly complete: false; readonly cut: AzaJsonCut }
+) & {
+  /** Present only when a limit cut this value: one entry per {@link AzaJsonLimitCut} kind, at most four. */
+  readonly limited?: readonly AzaJsonLimited[];
+};
 
 /** `R` with the completion facts on its success branch. */
-export type Completed<R> = R extends { readonly ok: true } ? R & Completion : R;
+export type AzaJsonCompleted<R> = R extends { readonly ok: true } ? R & AzaJsonCompletion : R;
 
 /**
  * Data a failed operation still recovered. Absent when nothing was recovered; `null` is a value.
- * Under `select` it is the matches gathered for the root so far, as `readonly Match[]`.
+ * Under `select` it is the matches gathered for the root so far, as `readonly AzaJsonMatch[]`.
  */
-export type Recovery = { readonly value: Value } & Completion;
+export type AzaJsonRecovery = { readonly value: AzaJson } & AzaJsonCompletion;
 
 /**
  * One selected value and where it came from. Every match carries its path because a caller who
@@ -340,11 +469,11 @@ export type Recovery = { readonly value: Value } & Completion;
  * the `select` list that name it, ascending, so one occurrence named by two paths is one match.
  * `span` is always present — it is the location the selection was made from, not an option.
  */
-export type Match<T = Value> = {
+export type AzaJsonMatch<T = AzaJson> = {
   readonly value: T;
-  readonly path: SourcePath;
+  readonly path: AzaJsonSourcePath;
   readonly valueIndex: number;
-  readonly span: Span;
+  readonly span: AzaJsonSpan;
   readonly selectors: readonly number[];
 };
 
@@ -358,40 +487,45 @@ export type Match<T = Value> = {
  * string without its closing quote, or a number that more input could extend. A terminal failure
  * closes unfinished occurrences without an `end`.
  */
-export type Fragment =
+export type AzaJsonFragment =
   | {
       readonly kind: "start";
       readonly id: number;
       readonly valueIndex: number;
-      readonly path: SourcePath;
+      readonly path: AzaJsonSourcePath;
       readonly selectors: readonly number[];
       readonly scalar: "string" | "number" | "literal";
     }
   | { readonly kind: "data"; readonly id: number; readonly text: string }
-  | { readonly kind: "end"; readonly id: number; readonly span: Span; readonly complete: boolean };
+  | {
+      readonly kind: "end";
+      readonly id: number;
+      readonly span: AzaJsonSpan;
+      readonly complete: boolean;
+    };
 
 /** Source pieces preserve spelling; only completion can identify the recovered scalar kind. */
-export type SourceFragment =
-  | Omit<Extract<Fragment, { kind: "start" }>, "scalar">
-  | Extract<Fragment, { kind: "data" }>
-  | ({ readonly kind: "end"; readonly id: number; readonly span: Span } & (
+export type AzaJsonSourceFragment =
+  | Omit<Extract<AzaJsonFragment, { kind: "start" }>, "scalar">
+  | Extract<AzaJsonFragment, { kind: "data" }>
+  | ({ readonly kind: "end"; readonly id: number; readonly span: AzaJsonSpan } & (
       | { readonly scalar: "string" | "number" | "literal"; readonly complete: boolean }
       | { readonly scalar: "missing"; readonly complete: false }
     ));
 
 /** Import this capability as `sourceFragments`; a string switch would retain its reader in select. */
-export type SourceFragmentsFeature = { readonly feature: "source-fragments" };
+export type AzaJsonSourceFragmentsFeature = { readonly feature: "source-fragments" };
 
 /** Import decoded delivery so selecting whole values does not retain fragment delivery code. */
-export type DecodedFragmentsFeature = { readonly feature: "decoded-fragments" };
+export type AzaJsonDecodedFragmentsFeature = { readonly feature: "decoded-fragments" };
 
 /**
  * What a verb hands back under the options it was given: the whole value when `select` is absent,
  * the matches when it is present, and either when `select` is only known at run time.
  */
-export type Selected<O, Whole, Matched> = [OptionOf<O, "select">] extends [false | undefined]
+export type AzaJsonSelected<O, Whole, Matched> = [OptionOf<O, "select">] extends [false | undefined]
   ? Whole
-  : [OptionOf<O, "select">] extends [SelectFeature]
+  : [OptionOf<O, "select">] extends [AzaJsonSelectFeature]
     ? Matched
     : Whole | Matched;
 
@@ -400,7 +534,7 @@ export type Selected<O, Whole, Matched> = [OptionOf<O, "select">] extends [false
  * the data, so `{"ok":false}` parses to a success holding that object, and a failure never has a
  * `value` to mistake for one. Recovered data on failure sits inside the failure, never beside it.
  */
-export type Result<T, F> =
+export type AzaJsonResult<T, F> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly failure: F };
 
@@ -408,7 +542,7 @@ export type Result<T, F> =
  * What made options unusable: the `cause` of the `TypeError` every entry point throws before
  * reading input. Never a result — invalid options are the caller's bug, not an outcome (HLD).
  */
-export type ConfigurationFailure = {
+export type AzaJsonConfigurationFailure = {
   kind: "invalid-options";
   field: string;
   reason:
@@ -418,6 +552,12 @@ export type ConfigurationFailure = {
     | "policy"
     | "string-array"
     | "positive-integer"
+    /** A stream pacing duration is outside its finite millisecond range. */
+    | "pacing"
+    /** A declared normalization rule is malformed; the message names the field and repair. */
+    | "normalization-rule"
+    /** A positive safe integer, or `Infinity` for no limit. */
+    | "limit"
     | "scope"
     | "view"
     /** `execution` is missing, or is not one of the imported `auto`, `cooperative` or `worker` values. */
@@ -460,30 +600,30 @@ export type ConfigurationFailure = {
 };
 
 /** A configured parser was explicitly released and cannot own more work. */
-export type ParserClosedFailure = { kind: "parser-closed"; recovered?: undefined };
+export type AzaJsonParserClosedFailure = { kind: "parser-closed"; recovered?: undefined };
 
-/** Recovery available when an asynchronous operation observes cancellation. */
-export type AbortedFailure = {
+/** AzaJsonRecovery available when an asynchronous operation observes cancellation. */
+export type AzaJsonAbortedFailure = {
   readonly kind: "aborted";
   readonly reason: unknown;
-  readonly recovered?: Recovery;
+  readonly recovered?: AzaJsonRecovery;
 };
 
 /** A cancellation provider failed during subscription or observation. */
-export type SignalFailure = {
+export type AzaJsonSignalFailure = {
   readonly kind: "signal-failed";
   readonly cause: unknown;
-  readonly recovered?: Recovery;
-  readonly cleanupFailure?: CleanupFailure;
+  readonly recovered?: AzaJsonRecovery;
+  readonly cleanupFailure?: AzaJsonCleanupFailure;
 };
 
 /** A host-task yield failed during scheduling or cleanup. */
-export type SchedulingFailure = {
+export type AzaJsonSchedulingFailure = {
   readonly kind: "scheduling-failed";
   readonly cause: unknown;
   // Independent port cleanup must not replace the scheduling cause.
-  readonly cleanupFailure?: CleanupFailure;
-  readonly recovered?: Recovery;
+  readonly cleanupFailure?: AzaJsonCleanupFailure;
+  readonly recovered?: AzaJsonRecovery;
 };
 
 /**
@@ -495,32 +635,26 @@ export type SchedulingFailure = {
  * `policy-refused` and `limit-reached` carry `recovered` when data exists: a strict refusal or a
  * stopped scan is never an ordinary success, but the caller still gets what was read.
  */
-export type ParseFailure =
+export type AzaJsonParseFailure =
   | {
       kind: "invalid-input";
       received: string;
-      recovered?: Recovery;
+      recovered?: AzaJsonRecovery;
       // Recovering a decoded prefix can itself encounter policy or storage limits.
-      cause?: Exclude<ParseFailure, { kind: "invalid-input" }>;
+      cause?: Exclude<AzaJsonParseFailure, { kind: "invalid-input" }>;
     }
-  /** Bytes opened with a UTF-16 or UTF-32 mark. Decode them yourself; only UTF-8 is read here. */
-  | {
-      kind: "unsupported-encoding";
-      encoding: "utf-16be" | "utf-16le" | "utf-32be" | "utf-32le";
-      // `recovered?: undefined` on members that never recover lets callers read
-      // `failure.recovered?.value` across the whole union instead of guarding with `in` first.
-      recovered?: undefined;
-    }
+  // `recovered?: undefined` on members that never recover lets callers read
+  // `failure.recovered?.value` across the whole union instead of guarding with `in` first.
   | { kind: "no-json-found"; recovered?: undefined }
   /** JSON roots were found, but none satisfied the requested object and own-key filter. */
   | {
       kind: "no-match";
       expected: "object";
       requiredKeys: readonly string[];
-      recovered?: Recovery;
+      recovered?: AzaJsonRecovery;
     }
   /** A construct the configured policy does not accept. `issue` is the first refusal. */
-  | { kind: "policy-refused"; issue: ParseError; recovered?: Recovery }
+  | { kind: "policy-refused"; issue: AzaJsonParseError; recovered?: AzaJsonRecovery }
   /** A resource bound stopped processing. `at` is where, when the scanner knows. */
   | {
       kind: "limit-reached";
@@ -531,16 +665,16 @@ export type ParseFailure =
        */
       resource: "buffer" | "depth" | "errors" | "scalar" | "retained" | "unread";
       limit: number;
-      at?: Position;
-      recovered?: Recovery;
+      at?: AzaJsonPosition;
+      recovered?: AzaJsonRecovery;
     };
 
 /**
  * A value JSON cannot spell, and where it sits, in a value a caller built and passed to `stringify`.
- * `stringify` refuses rather than writing `null` because its promise is lossless output of the
- * caller's own value; `repair` writes recovered input and reports each conversion instead.
+ * `stringify` writes `null` there and lists it in `replaced` (`failFast` refuses instead), as
+ * `repair` writes recovered input and reports each conversion.
  */
-export type NonJsonValueFailure = {
+export type AzaJsonNonJsonValueFailure = {
   kind: "non-json-value";
   valueKind:
     | "undefined"
@@ -551,37 +685,54 @@ export type NonJsonValueFailure = {
     | "symbol"
     /** An object whose prototype is neither `Object.prototype` nor `null`: a Date, a Map, a class. */
     | "non-plain-object";
-  path: SourcePath;
+  path: AzaJsonSourcePath;
 };
 
 /**
  * `repair` fails exactly when `parse` fails on the same input: it reads the same candidate and only
  * writes it as text. A value JSON cannot spell is written as `null` and reported, never refused.
  */
-export type RepairFailure = ParseFailure;
+export type AzaJsonRepairFailure = AzaJsonParseFailure;
 
 /**
- * Why `stringify` produced no text. Nothing here is recoverable text: a partial encoding of a
- * value with a cycle in it is not JSON, and an output that stops at a bound is not the value.
+ * Why `stringify` produced no text: the output bound (no shorter text is the value), or, under
+ * `failFast`, the first part it would otherwise have written as `null`.
  */
-export type EncodingFailure =
-  | NonJsonValueFailure
+export type AzaJsonEncodingFailure =
+  | AzaJsonNonJsonValueFailure
   /** The value contains itself. */
-  | { kind: "cycle"; path: SourcePath }
+  | { kind: "cycle"; path: AzaJsonSourcePath }
   /** A getter or setter where a data property was expected; encoding never runs caller code. */
-  | { kind: "accessor"; path: SourcePath }
+  | { kind: "accessor"; path: AzaJsonSourcePath }
   /** Reading the value threw — a proxy trap, in practice. `cause` is what it threw. */
-  | { kind: "invalid-value"; path: SourcePath; cause: unknown }
+  | { kind: "invalid-value"; path: AzaJsonSourcePath; cause: unknown }
   | { kind: "limit-reached"; resource: "output"; limit: number };
 
+/** A part `stringify` wrote as `null`, with where it sits and why: everything but the output bound. */
+export type AzaJsonEncodingIssue = Exclude<AzaJsonEncodingFailure, { kind: "limit-reached" }>;
+
+/**
+ * `stringify`'s outcome. A part JSON cannot spell (a cycle, an accessor, NaN, a function...) is
+ * written as `null` keeping its key or index, and listed in `replaced`, so one bad field never costs
+ * the caller the whole document. `replaced` is present only when something was, like `limited` on a
+ * parse outcome: text with a silent `null` would otherwise read exactly like the caller's value.
+ */
+export type AzaJsonStringifyResult =
+  | {
+      readonly ok: true;
+      readonly value: string;
+      readonly replaced?: readonly AzaJsonEncodingIssue[];
+    }
+  | { readonly ok: false; readonly failure: AzaJsonEncodingFailure };
+
 /** Why an `ExactNumber` gave no `number`. Only `inexact` is lifted by `allowRounding`. */
-export type NumberConversionFailure =
+export type AzaJsonNumberConversionFailure =
   | { kind: "overflow" }
   | { kind: "underflow" }
   | { kind: "inexact" };
 
 /** Why an `ExactNumber` gave no `bigint`. `digits` is how long the integer would have been. */
-export type BigIntConversionFailure =
+export type AzaJsonBigIntConversionFailure =
   | { kind: "not-integer" }
   | { kind: "digits-exceeded"; digits: number; maxDigits: number };
 
@@ -590,46 +741,62 @@ export type BigIntConversionFailure =
  * parser; `stream-closed` answers feeding or ending a stream that already ended, or that a failure
  * stopped reading.
  */
-export type StreamFailure =
-  | ParserClosedFailure
-  | ParseFailure
-  | SignalFailure
-  | SchedulingFailure
+export type AzaJsonStreamFailure =
+  | AzaJsonParserClosedFailure
+  | AzaJsonParseFailure
+  | AzaJsonSignalFailure
+  | AzaJsonSchedulingFailure
   /** The source, or a chunk it produced, is not a shape this package reads. */
   | {
       kind: "invalid-source";
       sourceKind: string;
-      recovered?: Recovery;
-      cleanupFailure?: CleanupFailure;
+      recovered?: AzaJsonRecovery;
+      cleanupFailure?: AzaJsonCleanupFailure;
     }
   /**
    * The source threw. `recovered` is the root left open, closed under the recovery policy. A
    * cleanup that then failed as well rides along as `cleanupFailure`; it never replaces the cause.
    */
-  | { kind: "source-failed"; cause: unknown; recovered?: Recovery; cleanupFailure?: CleanupFailure }
+  | {
+      kind: "source-failed";
+      cause: unknown;
+      recovered?: AzaJsonRecovery;
+      cleanupFailure?: AzaJsonCleanupFailure;
+    }
   /** The caller's signal fired. No end-of-input repair runs: the input did not end, it was stopped. */
   // Share recovery with whole-input cancellation; cleanup remains specific to a stream's source.
-  | (AbortedFailure & { cleanupFailure?: CleanupFailure })
+  | (AzaJsonAbortedFailure & { cleanupFailure?: AzaJsonCleanupFailure })
   /** The source finished normally and then refused to be released. `cause` is what it threw. */
-  | CleanupFailure
+  | AzaJsonCleanupFailure
   | { kind: "stream-closed"; recovered?: undefined }
+  /**
+   * Not terminal: `count` results that earlier `feed()` calls completed and nobody read were
+   * dropped, oldest first, because holding them passed `maxRetained` (HLD: a caller who never reads
+   * cannot grow memory without bound). It stands where they would have been delivered; the stream
+   * goes on. Read what `feed()` returns, raise `maxRetained`, or set `failFast` to stop instead.
+   */
+  | { kind: "unread-dropped"; count: number; limit: number; recovered?: undefined }
   /** A `fragments` selection named a container. Fragments carry scalar content; select its scalars. */
-  | { kind: "non-scalar-selection"; path: SourcePath; recovered?: undefined };
+  | { kind: "non-scalar-selection"; path: AzaJsonSourcePath; recovered?: undefined };
 
 /** Releasing the source threw. The source is the caller's; closing it again is theirs to decide. */
-export type CleanupFailure = { kind: "cleanup-failed"; cause: unknown; recovered?: undefined };
+export type AzaJsonCleanupFailure = {
+  kind: "cleanup-failed";
+  cause: unknown;
+  recovered?: undefined;
+};
 
 /**
  * What `close()` on a parsed stream answers. `aborted` here means the WAIT was abandoned through
  * `close({ signal })`, which says nothing about whether the source ever released.
  */
-export type CloseFailure = (
-  | CleanupFailure
-  | SignalFailure
+export type AzaJsonCloseFailure = (
+  | AzaJsonCleanupFailure
+  | AzaJsonSignalFailure
   | { kind: "aborted"; reason: unknown }
 ) & {
   // Independent listener cleanup must not replace the source failure or abandoned-wait reason.
-  readonly cleanupFailure?: CleanupFailure;
+  readonly cleanupFailure?: AzaJsonCleanupFailure;
 };
 
 /**
@@ -640,7 +807,7 @@ export type CloseFailure = (
  * produced one — not found in what was examined, which at an early stop says nothing about the
  * rest. Both are `0` and empty without `select`.
  */
-export type StreamSummary = {
+export type AzaJsonStreamSummary = {
   readonly kind: "summary";
   readonly complete: boolean;
   readonly roots: number;
@@ -652,14 +819,27 @@ export type StreamSummary = {
  * Which view `snapshot()` builds: chosen once when the stream parser is made, like the report.
  * `shared` is read-only by contract: its open-container copy is unfrozen only for speed, and pulls
  * with no input between them return the same object, so a caller's change would show in the next
- * one. `owned` is a deep copy the caller may modify.
+ * one. `owned` is a deep copy the caller may modify. `live` exposes changing read-only containers
+ * through `current()`, never through a method promising a stable snapshot.
  */
-export type ViewMode = "shared" | "owned";
+export type AzaJsonViewMode = (typeof VIEW_MODES)[number];
 
 // An imported ownership policy carries the optional implementation; a string cannot remove its code.
-export type ViewFeature<Mode extends ViewMode = ViewMode> = {
+export type AzaJsonViewFeature<Mode extends AzaJsonViewMode = AzaJsonViewMode> = {
   readonly feature: "view";
   readonly mode: Mode;
+};
+
+/** Delivers revisable stream snapshots without making them completed values. Use STREAMING_PREVIEW. */
+export type AzaJsonPreviewFeature<View extends AzaJsonViewFeature = AzaJsonViewFeature> = {
+  readonly feature: "preview";
+  /** The feature supplies its view, so selecting previews never requires separate view setup. */
+  readonly view: View;
+};
+
+/** Independent host-work and preview-publication targets; neither changes recovered data. */
+export type AzaJsonStreamPacing = {
+  readonly feature: "pacing";
 };
 
 /**
@@ -670,27 +850,33 @@ export type ViewFeature<Mode extends ViewMode = ViewMode> = {
  * that is held back until it finishes (`missing`, its characters in `text`), else the innermost open
  * container (`between`) — where a renderer puts its cursor.
  */
-export type Snapshot<T = Value> = { readonly value: T; readonly valueIndex: number } & Completion;
+export type AzaJsonSnapshot<T = AzaJson> = {
+  readonly value: T;
+  readonly valueIndex: number;
+} & AzaJsonCompletion;
 
 /** A root the policy refused or a bound stopped. Any view of it is under `recovered`. */
-export type SnapshotFailure = Extract<ParseFailure, { kind: "policy-refused" | "limit-reached" }>;
+export type AzaJsonSnapshotFailure = Extract<
+  AzaJsonParseFailure,
+  { kind: "policy-refused" | "limit-reached" }
+>;
 
 /**
  * Every failure kind, for a formatter that turns them into words. Includes `invalid-options`, which
  * is never returned: it is the `cause` of the TypeError thrown for invalid options.
  */
-export type FailureKind = (
-  | ConfigurationFailure
-  | ParserClosedFailure
-  | RepairFailure
-  | StreamFailure
-  | CloseFailure
-  | EncodingFailure
-  | NumberConversionFailure
-  | BigIntConversionFailure
-  | ExecutionUnavailableFailure
-  | SchedulingFailure
-  | TryParsersFailure
+export type AzaJsonFailureKind = (
+  | AzaJsonConfigurationFailure
+  | AzaJsonParserClosedFailure
+  | AzaJsonRepairFailure
+  | AzaJsonStreamFailure
+  | AzaJsonCloseFailure
+  | AzaJsonEncodingFailure
+  | AzaJsonNumberConversionFailure
+  | AzaJsonBigIntConversionFailure
+  | AzaJsonExecutionUnavailableFailure
+  | AzaJsonSchedulingFailure
+  | AzaJsonTryParsersFailure
 )["kind"];
 
 /**
@@ -701,9 +887,9 @@ export type FailureKind = (
  * and `entriesComplete` says whether anything was left out. `confidence` is computed from EVERY
  * repair, retained or not, because a cap on what is stored must not raise the score.
  */
-export type Diagnostics = {
-  repairs: readonly Repair[];
-  errors: readonly ParseError[];
+export type AzaJsonDiagnostics = {
+  repairs: readonly AzaJsonRepair[];
+  errors: readonly AzaJsonParseError[];
   counts: { repairs: number; errors: number };
   entriesComplete: boolean;
   /** False when a limit stopped the scanner before the end of the input. */
@@ -726,10 +912,10 @@ export type Diagnostics = {
    * `entriesComplete` is false, and a limit that stops the scan past the returned value makes
    * `scanComplete` false.
    */
-  laterValues: readonly Span[];
+  laterValues: readonly AzaJsonSpan[];
 };
 
-export type Reported<R> = R & { readonly diagnostics: Diagnostics };
+export type AzaJsonReported<R> = R & { readonly diagnostics: AzaJsonDiagnostics };
 
 /**
  * Optional features are VALUES the caller imports and passes under their option key, never `true`.
@@ -739,11 +925,11 @@ export type Reported<R> = R & { readonly diagnostics: Diagnostics };
  * which turns a parser's feature off for one call. Settings travel with the feature, because a
  * setting for a feature that was not imported would type-check and do nothing.
  */
-export type DiagnosticsSettings = {
+export type AzaJsonDiagnosticsSettings = {
   /**
    * How many repair and error entries one root's report stores, between them. Past it entries are
-   * still counted and still lower `confidence`; only their storage stops. Default 1000. This bounds
-   * what a hostile document can make a report cost; `maxErrors` is what stops the scan.
+   * still counted and still lower `confidence`; only their storage stops. Default 1 000 000. This bounds
+   * what a hostile document can make a report cost; `maxErrors`, when set, is what stops the scan.
    */
   readonly maxEntries?: number;
   /**
@@ -759,28 +945,33 @@ export type DiagnosticsSettings = {
  * or `diagnostics({ maxEntries, scope })` for other settings. Asking for it also keeps input off
  * `JSON.parse`, which collapses a duplicate key before anything could report it.
  */
-export type DiagnosticsFeature = {
-  <Settings extends DiagnosticsSettings>(
-    settings: Exact<Settings, DiagnosticsSettings>,
-  ): DiagnosticsFeature;
+export type AzaJsonDiagnosticsFeature = {
+  <Settings extends AzaJsonDiagnosticsSettings>(
+    settings: Exact<Settings, AzaJsonDiagnosticsSettings>,
+  ): AzaJsonDiagnosticsFeature;
   readonly feature: "diagnostics";
   readonly maxEntries: number;
   readonly scope: "all" | "selected" | undefined;
 };
 
 /** Adds each successful value's source `span` to its result: pass `locations`. */
-export type LocationsFeature = { readonly feature: "locations" };
+export type AzaJsonLocationsFeature = { readonly feature: "locations" };
+
+/** The `safeText` feature: decoded keys and strings lose the units that hide or forge content. */
+export type AzaJsonSafeTextFeature = { readonly feature: "safeText" };
 
 /**
  * The parts of each value to hand back, made by `select(paths, settings)`. Every verb then returns
  * matches — each with its path, root index and source span — rather than values, and nothing
  * outside a match is built. `Fragments` chooses recovered or source pieces, or complete matches.
  */
-export type SelectFeature<
-  Fragments extends boolean | SourceFragmentsFeature = boolean | SourceFragmentsFeature,
+export type AzaJsonSelectFeature<
+  Fragments extends boolean | AzaJsonSourceFragmentsFeature =
+    | boolean
+    | AzaJsonSourceFragmentsFeature,
 > = {
   readonly feature: "select";
-  readonly paths: readonly SelectorPath[];
+  readonly paths: readonly AzaJsonSelectorPath[];
   /**
    * Deliver matches as source occurrences, as soon as each closes, rather than once the root has
    * finished. Off, a match waits for its ancestors so that a later duplicate key replacing one of
@@ -799,17 +990,23 @@ export type SelectFeature<
 };
 
 /** Object members not to build, made by `skip(paths)`; works with or without `select`. */
-export type SkipFeature = { readonly feature: "skip"; readonly paths: readonly SelectorPath[] };
+export type AzaJsonSkipFeature = {
+  readonly feature: "skip";
+  readonly paths: readonly AzaJsonSelectorPath[];
+};
 
 /**
  * A result's shape follows the options it was made with: the `diagnostics` feature puts the report
  * in the type, `false` or nothing leaves it out, and a value only known at run time makes it
  * optional. The `locations` feature adds the value's source `span` to a success.
  */
-export type Shaped<
+export type AzaJsonShaped<
   R,
-  O extends { diagnostics?: false | DiagnosticsFeature; locations?: false | LocationsFeature },
-> = Reportable<Located<R, OptionOf<O, "locations">>, OptionOf<O, "diagnostics">>;
+  O extends {
+    diagnostics?: false | AzaJsonDiagnosticsFeature;
+    locations?: false | AzaJsonLocationsFeature;
+  },
+> = AzaJsonReportable<Located<R, OptionOf<O, "locations">>, OptionOf<O, "diagnostics">>;
 
 /** An option's literal type, or `undefined` when the options type never mentions it. */
 // keyof a union sees only shared keys; absent keys must contribute undefined, not erase a feature.
@@ -820,20 +1017,20 @@ export type OptionOf<O, K extends string> = O extends O
   : never;
 
 /**
- * The report half of `Shaped` alone, for a result whose value already is a location. The checks
+ * The report half of `AzaJsonShaped` alone, for a result whose value already is a location. The checks
  * are wrapped in tuples so a `diagnostics` only known at run time — the whole union — lands in the
  * optional branch instead of being split into one result type per member.
  */
-export type Reportable<R, D> = [D] extends [DiagnosticsFeature]
-  ? Reported<R>
+export type AzaJsonReportable<R, D> = [D] extends [AzaJsonDiagnosticsFeature]
+  ? AzaJsonReported<R>
   : [D] extends [false | undefined]
     ? R
-    : R & { readonly diagnostics?: Diagnostics };
+    : R & { readonly diagnostics?: AzaJsonDiagnostics };
 
 type Located<R, L> = R extends { ok: true }
-  ? [L] extends [LocationsFeature]
-    ? R & { readonly span: Span }
+  ? [L] extends [AzaJsonLocationsFeature]
+    ? R & { readonly span: AzaJsonSpan }
     : [L] extends [false | undefined]
       ? R
-      : R & { readonly span?: Span }
+      : R & { readonly span?: AzaJsonSpan }
   : R;

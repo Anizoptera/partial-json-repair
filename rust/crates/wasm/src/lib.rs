@@ -4,7 +4,7 @@
 //! replaces that vector with an owned response, so callers must reacquire its pointer and length;
 //! release removes the handle, making every later use fail instead of reaching recycled memory.
 
-#![cfg_attr(target_arch = "wasm32", no_std)]
+#![cfg_attr(all(target_arch = "wasm32", not(target_os = "wasi")), no_std)]
 #![deny(unsafe_code)]
 
 extern crate alloc;
@@ -15,11 +15,11 @@ use partial_json_repair_boundary::{ConfiguredParser, ConfiguredStream};
 
 use spin::Mutex;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     core::arch::wasm32::unreachable()
@@ -218,9 +218,9 @@ pub fn stream_end(stream: u32, buffer: u32) -> bool {
     true
 }
 
-/// Writes a stream's current snapshot into an existing buffer.
+/// Reads a view, stopped recovery or one pull into the buffer whose byte selects the operation.
 #[must_use]
-pub fn stream_snapshot(stream: u32, buffer: u32) -> bool {
+pub fn stream_read(stream: u32, buffer: u32) -> bool {
     let mut streams = STREAMS.lock();
     let Some(stream) = streams.values.get_mut(&stream) else {
         return false;
@@ -229,7 +229,10 @@ pub fn stream_snapshot(stream: u32, buffer: u32) -> bool {
     let Some(value) = buffers.values.get_mut(&buffer) else {
         return false;
     };
-    *value = stream.snapshot();
+    let [mode] = value.as_slice() else {
+        return false;
+    };
+    *value = stream.read(*mode);
     true
 }
 
@@ -281,6 +284,8 @@ mod tests {
     #[test]
     fn parse_replaces_the_request_and_checks_write_ranges() {
         let request = [1, 0, 0, b'n', b'u', b'l', b'l'];
+        // This checks handle replacement, not a second handwritten definition of the wire format.
+        let expected = partial_json_repair_boundary::parse(&request);
         let handle = allocate(request.len());
         assert!(write(handle, 0, &request));
         assert!(!write(handle, request.len(), &[0]));
@@ -292,7 +297,7 @@ mod tests {
                 .values
                 .get(&handle)
                 .map(|value| value.as_slice()),
-            Some([1, 0, 0, 0, 0].as_slice())
+            Some(expected.as_slice())
         );
         assert!(release(handle));
     }

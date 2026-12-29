@@ -16,60 +16,20 @@
 // gets a transpile step the other does not pay:
 //
 //   bun run build && bun scripts/rust/cargo.ts run --release --manifest-path rust/bench/Cargo.toml -- dump:/tmp/ladder
-//   for i in 1 2 3 4 5; do bun  bench/engine-ladder.ts /tmp/ladder; done
-//   for i in 1 2 3 4 5; do node bench/engine-ladder.ts /tmp/ladder; done
+//   for i in 1 2 3 4 5; do bun  rust/js-adapters/bench/engine-ladder.ts /tmp/ladder; done
+//   for i in 1 2 3 4 5; do node rust/js-adapters/bench/engine-ladder.ts /tmp/ladder; done
 //
-// The estimator matches `rust/bench/src/main.rs`: minimum WITHIN a process, because everything else
-// on the machine can only ADD time while a mean tracks how busy it was; the error bar comes from
-// separate PROCESSES, which is why the loops above exist. Warm-up is floored in INVOCATIONS rather
-// than milliseconds because a tiering JIT counts calls, and a duration-based warm-up leaves a slow
-// subject timed after two invocations and reading slow for ever.
+// Timing goes through `bench/estimator.ts`, the one estimator every bench uses: the minimum within
+// a process, the error bar from separate PROCESSES (the loops above), warm-up floored in invocations.
 
 import { readdirSync, readFileSync } from "node:fs";
-
-const BUDGET_MS = 400;
-const PATIENCE = 24;
-const WARMUP_CALLS = 64;
-const CALIBRATION_NS = 500_000n;
+import { estimate } from "../../../bench/estimator.ts";
 
 const directory = process.argv[2] ?? "/tmp/ladder";
 // `Bun` is a global only under bun, so its absence is what names the runtime. The tag goes into
 // every row because a number without the engine that produced it cannot be compared to anything.
 const bun = (globalThis as { Bun?: { version: string } }).Bun;
 const runtime = bun === undefined ? `node-${process.versions.node}` : `bun-${bun.version}`;
-
-/** Nanoseconds per call, stopping once the minimum has stopped improving rather than after a fixed
- * batch count: a fixed count never gives a fast subject the chance to find an uncontended run, and
- * biases its first moment upward. The wall-clock budget is what bounds the patience. */
-function measure<T>(fn: (input: T) => void, input: T): number {
-  for (let i = 0; i < WARMUP_CALLS; i++) fn(input);
-
-  // A batch long enough that the clock's own resolution is not part of the reading.
-  let batch = 1;
-  for (;;) {
-    const started = process.hrtime.bigint();
-    for (let i = 0; i < batch; i++) fn(input);
-    if (process.hrtime.bigint() - started >= CALIBRATION_NS || batch >= 1 << 22) break;
-    batch *= 2;
-  }
-
-  let best = Number.POSITIVE_INFINITY;
-  let sinceImprovement = 0;
-  const deadline = Date.now() + BUDGET_MS;
-  while (sinceImprovement < PATIENCE && Date.now() < deadline) {
-    const started = process.hrtime.bigint();
-    for (let i = 0; i < batch; i++) fn(input);
-    // Annotated because the difference of two `bigint`s is one, and the conversion to `number` is
-    // load-bearing: `bigint / number` is a TypeError, not a division.
-    const elapsedNanoseconds: bigint = process.hrtime.bigint() - started;
-    const perOperation = Number(elapsedNanoseconds) / batch;
-    if (perOperation < best) {
-      best = perOperation;
-      sinceImprovement = 0;
-    } else sinceImprovement++;
-  }
-  return best;
-}
 
 // A sink the engine cannot prove unused, so the parse cannot be optimised away.
 let sink = 0;
@@ -91,8 +51,8 @@ for (const file of readdirSync(directory).toSorted()) {
   // only the parse; one holding bytes off a socket or a file pays the decode too, which is the
   // comparison the Rust subjects make, since they take `&[u8]`.
   const rows: [string, number][] = [
-    [`${runtime}/JSON.parse`, measure(parseText, text)],
-    [`${runtime}/decode+parse`, measure(parseBytes, bytes)],
+    [`${runtime}/JSON.parse`, estimate(() => parseText(text))],
+    [`${runtime}/decode+parse`, estimate(() => parseBytes(bytes))],
   ];
   for (const [subject, ns] of rows) {
     process.stdout.write(

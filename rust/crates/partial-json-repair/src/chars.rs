@@ -1,6 +1,6 @@
-//! Character classification for the scanner: code-unit names, lookup tables and the state tags.
+//! Character classification for recovery: code-unit names, lookup tables and the state tags.
 //!
-//! Pure data with no scan state, kept apart from the scanner because it is a different job —
+//! Pure data with no scan state, kept apart from recovery because it is a different job —
 //! deciding what class a unit belongs to, rather than what to do about it.
 //!
 //! Every shape here is measured rather than chosen (`bench/primitives.bench.ts`, table in
@@ -20,8 +20,6 @@ pub mod unit {
     pub const SPACE: u32 = 0x20;
     /// `"`.
     pub const QUOTE: u32 = 0x22;
-    /// `'`.
-    pub const APOSTROPHE: u32 = 0x27;
     /// `*`.
     pub const STAR: u32 = 0x2a;
     /// `+`.
@@ -50,14 +48,10 @@ pub mod unit {
     pub const UPPER_Z: u32 = 0x5a;
     /// `[`.
     pub const OPEN_BRACKET: u32 = 0x5b;
-    /// `\`.
-    pub const BACKSLASH: u32 = 0x5c;
     /// `]`.
     pub const CLOSE_BRACKET: u32 = 0x5d;
     /// `_`.
     pub const UNDERSCORE: u32 = 0x5f;
-    /// `` ` ``.
-    pub const BACKTICK: u32 = 0x60;
     /// `a`.
     pub const LOWER_A: u32 = 0x61;
     /// `b`.
@@ -66,14 +60,8 @@ pub mod unit {
     pub const LOWER_E: u32 = 0x65;
     /// `f`.
     pub const LOWER_F: u32 = 0x66;
-    /// `n`.
-    pub const LOWER_N: u32 = 0x6e;
-    /// `r`.
-    pub const LOWER_R: u32 = 0x72;
-    /// `t`.
-    pub const LOWER_T: u32 = 0x74;
-    /// `u`.
-    pub const LOWER_U: u32 = 0x75;
+    /// `o`.
+    pub const LOWER_O: u32 = 0x6f;
     /// `x`.
     pub const LOWER_X: u32 = 0x78;
     /// `z`.
@@ -150,70 +138,118 @@ pub fn is_ws(c: u32) -> bool {
 pub fn is_extra_whitespace(c: u32) -> bool {
     matches!(
         c,
-        0x0b | 0x0c | 0xa0 | 0x1680 | 0x2000
-            ..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
+        0x0b | 0x0c | 0xa0 | 0x1680 | 0x180e | 0x2000
+            ..=0x200b | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x2060 | 0x3000 | 0xfeff
     )
 }
 
 /// Width of a non-JSON whitespace character at the byte boundary; no whole-input decoding.
 #[must_use]
 pub fn extra_whitespace_len(input: &[u8]) -> usize {
-    let width = match input.first() {
-        Some(0x0b | 0x0c) => return 1,
-        Some(0xc2) => 2,
-        Some(0xe1..=0xe3 | 0xef) => 3,
-        _ => return 0,
+    extra_whitespace_width(input).unwrap_or(0)
+}
+
+// Streaming needs to distinguish an incomplete scalar from a non-space.
+// Keep the lead bytes here so both readers request exactly the same width.
+#[inline]
+pub(crate) fn extra_whitespace_width(input: &[u8]) -> Option<usize> {
+    let width = match input.first()? {
+        0x0b | 0x0c => return Some(1),
+        0xc2 => 2,
+        0xe1..=0xe3 | 0xef => 3,
+        _ => return Some(0),
     };
-    input
-        .get(..width)
-        .and_then(|bytes| core::str::from_utf8(bytes).ok())
+    let space = partial_json_repair_kernels::utf8_text(input.get(..width)?)
         .and_then(|text| text.chars().next())
-        .filter(|&c| is_extra_whitespace(u32::from(c)))
-        .map_or(0, |_| width)
+        .is_some_and(|c| is_extra_whitespace(u32::from(c)));
+    Some(if space { width } else { 0 })
 }
 
-/// Whether this unit ends a bare word.
-#[must_use]
-pub fn ends_word(c: u32) -> bool {
-    (c as usize) < 128 && WORD_END[c as usize]
-}
-
-/// Whether this unit may follow a completed scalar. `None` — past the end of input — counts:
-/// nothing following a token cannot contradict it.
+/// Whether this ASCII unit may follow a completed scalar. `None` — past the end of input — counts:
+/// nothing following a token cannot contradict it. A non-ASCII follower ends a scalar only when it
+/// decodes to whitespace, which only the input can tell (the caller's own test): `1é` and a byte
+/// that decodes to `MALFORMED_BYTE` continue the token as a word, as in TypeScript.
 #[must_use]
 pub fn ends_scalar(c: Option<u32>) -> bool {
     match c {
         None => true,
-        Some(c) => (c as usize) >= 128 || SCALAR_END[c as usize] || is_extra_whitespace(c),
+        Some(c) => (c as usize) < 128 && (SCALAR_END[c as usize] || is_extra_whitespace(c)),
     }
-}
-
-/// Whether this unit ends a member. Used only by the quote-mismatch lookahead, where it is what
-/// separates a real quote-style switch from an apostrophe inside ordinary prose.
-#[must_use]
-pub fn is_separator(c: u32) -> bool {
-    matches!(c, COMMA | COLON | CLOSE_BRACE | CLOSE_BRACKET)
-}
-
-/// Structural punctuation can follow a stray escape between tokens.
-#[must_use]
-pub fn is_delimiter(c: u32) -> bool {
-    is_separator(c) || matches!(c, unit::OPEN_BRACE | unit::OPEN_BRACKET)
 }
 
 /// The character a single-character escape stands for, or `None` when the escape is not one.
 #[must_use]
 pub fn escape(c: u32) -> Option<u32> {
-    match c {
-        QUOTE => Some(QUOTE),
-        unit::BACKSLASH => Some(unit::BACKSLASH),
-        SLASH => Some(SLASH),
-        unit::LOWER_B => Some(0x08),
-        unit::LOWER_F => Some(0x0c),
-        unit::LOWER_N => Some(LF),
-        unit::LOWER_R => Some(CR),
-        unit::LOWER_T => Some(TAB),
-        _ => None,
+    // Code units above a byte must never alias an ASCII escape.
+    crate::escapes::simple_escape(u8::try_from(c).ok()?).map(|byte| u32::from(byte.get()))
+}
+
+/// What a JavaScript string escape JSON lacks reads as, judged at the unit after a backslash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptEscape {
+    /// Not one: the escape stays invalid and keeps its backslash.
+    No,
+    /// The input ends inside it before it is decided (a slice or chunk edge); ask again with more.
+    Wait,
+    /// It spans `units` units from the one after the backslash and stands for `unit`, or for
+    /// nothing (`None`: a line continuation writes no character).
+    Read { units: usize, unit: Option<u32> },
+}
+
+/// The one decision on JavaScript escapes (`\xHH`, `\v`, `\0` not before a digit, a backslash
+/// before a line break), shared by every reader so they cannot drift (`src/AGENTS.md` "One grammar
+/// decision"). `rest` starts at the unit after the backslash; `ended` says no more input follows.
+/// `\01` is a legacy octal escape, not NUL before a digit, so it stays invalid. A missing unit
+/// answers `Wait` unless the input ended, never `No`: a slice edge must not decide it.
+#[must_use]
+pub fn script_escape(mut rest: impl Iterator<Item = u32>, ended: bool) -> ScriptEscape {
+    let wait = if ended {
+        ScriptEscape::No
+    } else {
+        ScriptEscape::Wait
+    };
+    match rest.next() {
+        Some(unit::LOWER_X) => {
+            let (Some(high), Some(low)) = (rest.next(), rest.next()) else {
+                return wait;
+            };
+            match (hex_value(high), hex_value(low)) {
+                (Some(h), Some(l)) => ScriptEscape::Read {
+                    units: 3,
+                    unit: Some(h * 16 + l),
+                },
+                _ => ScriptEscape::No,
+            }
+        }
+        Some(0x76) => ScriptEscape::Read {
+            units: 1,
+            unit: Some(0x0b),
+        },
+        Some(ZERO) => match rest.next() {
+            Some(ZERO..=NINE) => ScriptEscape::No,
+            None if !ended => ScriptEscape::Wait,
+            _ => ScriptEscape::Read {
+                units: 1,
+                unit: Some(0),
+            },
+        },
+        Some(LF) => ScriptEscape::Read {
+            units: 1,
+            unit: None,
+        },
+        Some(CR) => match rest.next() {
+            Some(LF) => ScriptEscape::Read {
+                units: 2,
+                unit: None,
+            },
+            None if !ended => ScriptEscape::Wait,
+            _ => ScriptEscape::Read {
+                units: 1,
+                unit: None,
+            },
+        },
+        None => wait,
+        _ => ScriptEscape::No,
     }
 }
 
@@ -246,27 +282,200 @@ pub fn is_info_char(c: u32) -> bool {
         || matches!(c, MINUS | PLUS | UNDERSCORE)
 }
 
-/// What the scanner is waiting for. The grammar is small enough that these four cover it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Expect {
-    /// A value, at the root or after a comma or colon.
-    Value,
-    /// An object key, or the closer of an empty object.
-    Key,
-    /// The colon between a key and its value.
-    Colon,
-    /// A comma or a closer, after a completed member.
-    After,
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static OPEN_BLOCK_SCANS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// The other quote character: JSON's own for an apostrophe, and the apostrophe for JSON's.
-///
-/// Only quote-mismatch asks, and it asks about the character a string did NOT open with — the one
-/// whose appearance where a closer belongs makes two readings of the same bytes possible.
-#[must_use]
-pub const fn flip(quote: u32) -> u32 {
-    match quote {
-        unit::QUOTE => unit::APOSTROPHE,
-        _ => unit::QUOTE,
+/// Where a comment opened by `/` and `kind` (`/` or `*`) ends, read from `from`, the byte after its
+/// opener. The ONE decision every reader asks: a line comment ends before its line break, a block
+/// comment after its `*/`.
+pub(crate) fn comment_end(json: &[u8], kind: u8, from: usize) -> CommentEnd {
+    let rest = json.get(from..).unwrap_or_default();
+    if kind == b'/' {
+        let mut at = 0;
+        loop {
+            at += partial_json_repair_kernels::string_stop(&rest[at..]);
+            match rest.get(at) {
+                Some(b'\n' | b'\r') => return CommentEnd::Closed(from + at),
+                Some(_) => at += 1,
+                None => return CommentEnd::Open(from.max(json.len())),
+            }
+        }
     }
+    match partial_json_repair_kernels::find(rest, b"*/") {
+        at if at < rest.len() => CommentEnd::Closed(from + at + 2),
+        _ => {
+            #[cfg(test)]
+            OPEN_BLOCK_SCANS.set(OPEN_BLOCK_SCANS.get() + 1);
+            CommentEnd::Open(from.max(json.len()))
+        }
+    }
+}
+
+/// A comment's end: `Closed` past its terminator (a line comment's is the break, left unread),
+/// or `Open` at the end of the units read so far, the terminator not yet seen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CommentEnd {
+    Closed(usize),
+    Open(usize),
+}
+
+/// A comment that exists only where an object key belongs: `#` to the line's end, or
+/// `<!-- … -->`. Models and config formats write them between members; read as a key, `# note`
+/// became the member `"#": "note"`, one the input never spelled. Where a value belongs they stay
+/// text (`#fff` is a colour, `<b>` markup), so callers ask only at a key position. Every reader
+/// calls this one verdict.
+pub(crate) enum KeyComment {
+    /// No key comment opens at `at`.
+    No,
+    /// `<`, `<!` or `<!-` at the edge of the input held so far: undecided.
+    Cut,
+    /// A comment: where it ends, or where its unfinished body was read to.
+    Comment(CommentEnd),
+}
+
+pub(crate) fn key_comment(get: impl Fn(usize) -> Option<u32>, at: usize) -> KeyComment {
+    const LT: u32 = 0x3c;
+    const HASH: u32 = 0x23;
+    match get(at) {
+        Some(HASH) => {
+            let mut end = at + 1;
+            loop {
+                match get(end) {
+                    // The break stays: it is layout, and it ends the comment.
+                    Some(0x0a | 0x0d) => return KeyComment::Comment(CommentEnd::Closed(end)),
+                    Some(_) => end += 1,
+                    None => return KeyComment::Comment(CommentEnd::Open(end)),
+                }
+            }
+        }
+        Some(LT) => {
+            for (k, want) in [0x21, 0x2d, 0x2d].into_iter().enumerate() {
+                match get(at + 1 + k) {
+                    Some(unit) if unit == want => {}
+                    Some(_) => return KeyComment::No,
+                    None => return KeyComment::Cut,
+                }
+            }
+            let mut end = at + 4;
+            loop {
+                match (get(end), get(end + 1), get(end + 2)) {
+                    (Some(0x2d), Some(0x2d), Some(0x3e)) => {
+                        return KeyComment::Comment(CommentEnd::Closed(end + 3));
+                    }
+                    (None, ..) => return KeyComment::Comment(CommentEnd::Open(end)),
+                    // `-` or `--` at the edge may begin the closer: resume on it.
+                    (Some(0x2d), None, _) | (Some(0x2d), Some(0x2d), None) => {
+                        return KeyComment::Comment(CommentEnd::Open(end));
+                    }
+                    _ => end += 1,
+                }
+            }
+        }
+        _ => KeyComment::No,
+    }
+}
+
+/// How many of the bytes `text` begins with spell a character `safe_text` takes out (`docs/API.md`), or
+/// half a surrogate pair, which it replaces; 0: neither.
+#[cfg(feature = "safe-text")]
+#[inline]
+fn hidden_len(text: &[u8]) -> usize {
+    match text {
+        [0..=8 | 11..=12 | 14..=31 | 127, ..] => 1,
+        [0xC2, 0x80..=0x9F | 0xAD, ..] => 2,
+        [0xE2, 0x80, 0x8B..=0x8F | 0xAA..=0xAE, ..]
+        | [0xE2, 0x81, 0xA0..=0xA4 | 0xA6..=0xA9, ..]
+        | [0xEF, 0xBB, 0xBF, ..]
+        | [0xED, 0xA0..=0xBF, _, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// Whether WTF-8 `text` holds what `safe_text` changes.
+#[cfg(feature = "safe-text")]
+pub(crate) fn hides(text: &[u8]) -> bool {
+    first_hidden(text).is_some()
+}
+
+/// Where the first of them stands. Nearly no text holds one, and then this is all the setting costs it.
+#[cfg(feature = "safe-text")]
+fn first_hidden(text: &[u8]) -> Option<usize> {
+    let first = |text: &[u8], to: usize| (0..to).find(|&at| hidden_len(&text[at..]) > 0);
+    let mut rest = text;
+    // Each byte with the one behind it, which tells the lead bytes of plain text apart.
+    while let Some((block, behind)) = rest.first_chunk::<64>().zip(rest.get(1..65)) {
+        let suspect = block.iter().zip(behind).fold(0, |any, (&b, &next)| {
+            let control = u8::from(b < 0x20) & u8::from(b != b'\t' && b != b'\n' && b != b'\r');
+            let latin = u8::from(b == 0xC2) & u8::from(next < 0xA0 || next == 0xAD);
+            let mark = u8::from(b == 0xE2) & u8::from(next == 0x80 || next == 0x81);
+            let half = u8::from(b == 0xED) & u8::from(next >= 0xA0);
+            any | control | latin | mark | half | u8::from(b == 0xEF) | u8::from(b == 0x7F)
+        });
+        if suspect != 0
+            && let Some(at) = first(rest, 64)
+        {
+            return Some(text.len() - rest.len() + at);
+        }
+        rest = &rest[64..];
+    }
+    Some(text.len() - rest.len() + first(rest, rest.len())?)
+}
+
+/// Takes out of `text[from..to]` what `safe_text` takes out, and says where it ends now. No replacement is
+/// longer than what it stands for.
+#[cfg(feature = "safe-text")]
+pub(crate) fn clean(text: &mut [u8], from: usize, to: usize) -> usize {
+    if !hides(&text[from..to]) {
+        return to;
+    }
+    let (mut at, mut end) = (from, from);
+    while at < to {
+        let len = hidden_len(&text[at..to]);
+        if len == 0 {
+            text[end] = text[at];
+            (at, end) = (at + 1, end + 1);
+            continue;
+        }
+        if let &[0xED, high @ 0xA0..=0xAF, a, 0xED, low @ 0xB0..=0xBF, b, ..] = &text[at..to] {
+            // Halves that arrived apart are one character.
+            let half =
+                |second: u8, third: u8| u32::from(second & 0xF) << 6 | u32::from(third & 0x3F);
+            let code = 0x1_0000 + (half(high, a) << 10) + half(low & 0xF, b);
+            let joined = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            end += joined.encode_utf8(&mut text[end..]).len();
+            at += 6;
+            continue;
+        }
+        if text[at] == 0xED {
+            text[end..end + 3].copy_from_slice("\u{FFFD}".as_bytes());
+            end += 3;
+        }
+        at += len;
+    }
+    end
+}
+
+/// How many bytes of `source` begin with neither what [`hides`] finds nor an escape that may spell it.
+#[cfg(feature = "safe-text")]
+pub(crate) fn plain_to(source: &[u8]) -> usize {
+    // Neither search runs far ahead of the other, so asking again behind each find stays linear.
+    const PART: usize = 1 << 12;
+    let mut at = 0;
+    while at < source.len() {
+        let end = source.len().min(at + PART);
+        let stop = at + partial_json_repair_kernels::find(&source[at..end], b"\\");
+        // A character that begins in front of the stop may end behind it.
+        let part = &source[at..source.len().min(stop + 2)];
+        if let Some(hidden) = first_hidden(part).filter(|&hidden| at + hidden < stop) {
+            return at + hidden;
+        }
+        at = match source.get(stop + 1) {
+            _ if stop == end => end,
+            Some(b'"' | b'\\' | b'/' | b'n' | b'r' | b't') => stop + 2,
+            _ => return stop,
+        };
+    }
+    source.len()
 }

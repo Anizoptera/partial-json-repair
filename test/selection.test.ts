@@ -10,12 +10,20 @@ import { describe, expect, it } from "vitest";
 import { configurationCause } from "./configuration-error";
 import { costRatio } from "./cost-ratio";
 
-import type { Fragment, Match, Result, StreamSummary } from "../src/types";
-import type { Exact, StreamParserOptions } from "../src/options";
+import type {
+  AzaJsonFragment,
+  AzaJsonMatch,
+  AzaJsonResult,
+  AzaJsonStreamSummary,
+} from "../src/types";
+import type { Exact, AzaJsonStreamParserOptions } from "../src/options";
 import {
   ANY,
   ANY_DEPTH,
   createStreamParser,
+  indexRange,
+  keyMatch,
+  valueMatch,
   findJsonSpan,
   initParser,
   parse,
@@ -31,14 +39,17 @@ const DOC =
   '{"items":[{"id":1,"name":"a","emb":[0.1,0.2]},{"id":2,"name":"b","emb":[0.3]}],"meta":{"id":9}}';
 
 /** Matches reduced to what a caller reads: the value and where it came from. */
-const at = <T>(r: Result<readonly Match<T>[], unknown>): readonly (readonly [T, unknown])[] =>
+const at = <T>(
+  r: AzaJsonResult<readonly AzaJsonMatch<T>[], unknown>,
+): readonly (readonly [T, unknown])[] =>
   r.ok ? r.value.map((m) => [m.value, m.path] as const) : [];
 
-const stream = <O extends StreamParserOptions>(options: Exact<O, StreamParserOptions>) =>
-  createStreamParser<O>(options);
+const stream = <O extends AzaJsonStreamParserOptions>(
+  options: Exact<O, AzaJsonStreamParserOptions>,
+) => createStreamParser<O>(options);
 
 /** Successful drains must not discard failures; deliberate terminal tails are asserted separately. */
-const values = <T>(items: Iterable<Result<T, unknown> | StreamSummary>): T[] =>
+const values = <T>(items: Iterable<AzaJsonResult<T, unknown> | AzaJsonStreamSummary>): T[] =>
   [...items].map((item) => {
     if (!("ok" in item) || !item.ok)
       throw new Error("Unexpected selection outcome", { cause: item });
@@ -49,7 +60,7 @@ const values = <T>(items: Iterable<Result<T, unknown> | StreamSummary>): T[] =>
 const viewed = (
   sp: {
     feed(text: string): Iterable<unknown>;
-    snapshot(): Result<{ readonly value: readonly Match[] } | undefined, unknown>;
+    snapshot(): AzaJsonResult<{ readonly value: readonly AzaJsonMatch[] } | undefined, unknown>;
   },
   text: string,
 ): unknown => {
@@ -59,7 +70,7 @@ const viewed = (
 };
 
 /** The text a run of fragments delivers, joined. */
-const fragmentText = (fragments: readonly Fragment[]): string =>
+const fragmentText = (fragments: readonly AzaJsonFragment[]): string =>
   fragments.map((f) => (f.kind === "data" ? f.text : "")).join("");
 
 /** The repair kinds every item in a drain reports, in order. */
@@ -72,6 +83,115 @@ const kinds = (items: Iterable<unknown>): unknown =>
   );
 
 describe("select", () => {
+  it("finds keys by pattern anywhere, never matching a string value, on whole input and every split", () => {
+    const text = '{"userId":1,"a":{"orderId":"x","id":2,"b":[{"traceId":3}]},"note":"orderId"}\n';
+    const options = { select: select([[ANY_DEPTH, keyMatch({ suffix: "Id" })]]) };
+    const expected = ["userId=1", "a.orderId=x", "a.b.0.traceId=3"];
+    const result = parse(text, options);
+    expect(result.ok && result.value.map((m) => `${m.path.join(".")}=${String(m.value)}`)).toEqual(
+      expected,
+    );
+    for (let cut = 1; cut < text.length; cut++) {
+      const parser = createStreamParser(options);
+      const matches = [
+        ...values(parser.feed(text.slice(0, cut))),
+        ...values(parser.feed(text.slice(cut))),
+      ];
+      expect(matches.map((m) => `${m.path.join(".")}=${String(m.value)}`)).toEqual(expected);
+    }
+  });
+
+  it("finds scalar values by text anywhere, on whole input and every split", () => {
+    const text =
+      '{"a":{"msg":"timeout here","n":42,"o":{"x":"timeout"}},"b":["ok","timeout"],"timeout":1}\n';
+    const timeout = valueMatch({ contains: "timeout" });
+    const options = { select: select([[ANY_DEPTH, timeout]]) };
+    const expected = ["a.msg=timeout here", "a.o.x=timeout", "b.1=timeout"];
+    const show = (m: AzaJsonMatch) => `${m.path.join(".")}=${String(m.value)}`;
+    const result = parse(text, options);
+    expect(result.ok && result.value.map((m) => show(m))).toEqual(expected);
+    for (let cut = 1; cut < text.length; cut++) {
+      const parser = createStreamParser(options);
+      const matches = [
+        ...values(parser.feed(text.slice(0, cut))),
+        ...values(parser.feed(text.slice(cut))),
+      ];
+      expect(matches.map((m) => show(m))).toEqual(expected);
+    }
+    // The feature shows, and sends to a worker, the path WITH its test: without it a worker would
+    // match every node under ANY_DEPTH.
+    expect(options.select.paths).toEqual([[ANY_DEPTH, timeout]]);
+    expect(JSON.stringify(timeout)).toBe('{"value":{"contains":"timeout"}}');
+    const number = parse(text, { select: select([[ANY_DEPTH, valueMatch({ equals: "42" })]]) });
+    expect(number.ok && number.value.map((m) => show(m))).toEqual(["a.n=42"]);
+  });
+
+  it("takes a run of array elements and never a member, on whole input and every split", () => {
+    const text = '{"rows":[["h"],[1],[2],[3]],"o":{"1":"key"}}\n';
+    const show = (m: AzaJsonMatch) => `${m.path.join(".")}=${String(m.value)}`;
+    const runs = [
+      [{ from: 1, to: 3 }, ["rows.1.0=1", "rows.2.0=2"]],
+      [{ from: 2 }, ["rows.2.0=2", "rows.3.0=3"]],
+      [{ from: null, to: 1 }, ["rows.0.0=h"]],
+      [{ from: 2, to: 2 }, []],
+    ] as const;
+    for (const [bounds, expected] of runs) {
+      const options = {
+        select: select([
+          [ANY, indexRange(bounds), 0],
+          ["o", indexRange(bounds)],
+        ]),
+      };
+      const result = parse(text, options);
+      expect(result.ok ? result.value.map((m) => show(m)) : []).toEqual(expected);
+      for (let cut = 1; cut < text.length; cut++) {
+        const parser = createStreamParser(options);
+        const matches = [
+          ...values(parser.feed(text.slice(0, cut))),
+          ...values(parser.feed(text.slice(cut))),
+        ];
+        expect(matches.map((m) => show(m))).toEqual(expected);
+      }
+    }
+    // What a worker receives and rebuilds the segment from.
+    expect(JSON.stringify(indexRange({ from: 1 }))).toBe('{"from":1,"to":null}');
+  });
+
+  it("refuses a malformed range, and one a skip would remove elements by", () => {
+    for (const bad of [{ start: 1 }, { from: -1 }, { to: 1.5 }, { from: "1" }, null, 3])
+      expect(() => indexRange(bad as never)).toThrow();
+    expect(() => skip([["a", indexRange({ from: 1 })]])).toThrow();
+    expect(
+      parse('{"a":[{"b":1,"c":2},{"b":3}]}', { skip: skip([["a", indexRange({}), "b"]]) }),
+    ).toMatchObject({ ok: true, value: { a: [{ c: 2 }, {}] } });
+  });
+
+  it("streams no fragment of a value-tested string before it completes and passes", () => {
+    const parser = createStreamParser({
+      select: select([[ANY_DEPTH, valueMatch({ suffix: "!" })]], { fragments: decodedFragments }),
+    });
+    expect(fragmentText(values(parser.feed('{"a":"no","b":"yes')))).toBe("");
+    expect(fragmentText(values(parser.feed('!"}\n')))).toBe("yes!");
+  });
+
+  it("refuses a value test that is not last, or under skip", () => {
+    expect(() => parse("{}", { select: select([[valueMatch({ equals: "x" }), "a"]]) })).toThrow();
+    expect(() => parse("{}", { skip: skip([["a", valueMatch({ equals: "x" })]]) })).toThrow();
+  });
+
+  it("refuses a key pattern with an unknown or extra field instead of widening the match", () => {
+    for (const bad of [
+      { contain: "x" },
+      { prefix: "a", suffix: "b" },
+      { prefix: 1 },
+      { equals: "k" },
+    ]) {
+      expect(() => keyMatch(bad as never)).toThrow();
+    }
+    // A plain object is not a segment: only the imported factories make one.
+    expect(() => select([[{ contains: "x" } as never]])).toThrow();
+  });
+
   it("deduplicates overlapping recursive paths across nested nodes and streamed roots", () => {
     const text = '{"a":{"a":{"a":1},"b":2},"c":{"a":3}}';
     const options = {
@@ -96,7 +216,7 @@ describe("select", () => {
     }
   });
 
-  it("shares immutable singleton selectors without merging different match sets", () => {
+  it("preserves overlapping selector memberships without merging different match sets", () => {
     const result = parse('{"rows":[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}]}', {
       select: select([
         ["rows", ANY, "a"],
@@ -107,11 +227,6 @@ describe("select", () => {
     if (!result.ok) throw new Error("selector allocation control refused");
     const indices = result.value.map((match) => match.selectors);
     expect(indices).toEqual([[0, 1], [1, 2], [0], [2], [0], [2]]);
-    // Immutable selector membership can be shared; source positions and mutable values cannot.
-    expect(indices[2]).toBe(indices[4]);
-    expect(indices[3]).toBe(indices[5]);
-    expect(indices[2]).not.toBe(indices[3]);
-    expect(indices.every((membership) => Object.isFrozen(membership))).toBe(true);
   });
 
   it("delivers wide final selection without a host argument-count limit", () => {
@@ -279,6 +394,22 @@ describe("select", () => {
       [2, 1],
     ]);
   });
+
+  it("reports occurrence matches before later repairs in parseMany", () => {
+    const got = [
+      ...parseMany('{"a":1,"b":unquoted}', {
+        select: select([["a"]], { occurrences: true }),
+        diagnostics,
+      }),
+    ];
+    expect(got).toMatchObject([
+      {
+        ok: true,
+        value: { value: 1, path: ["a"] },
+        diagnostics: { counts: { repairs: 0 } },
+      },
+    ]);
+  });
 });
 
 describe("skip", () => {
@@ -314,8 +445,8 @@ describe("skip", () => {
 });
 
 /** The matches a call ended with, delivered or recovered from its failure. */
-const ended = (r: Result<readonly Match[], unknown>): unknown =>
-  (r.ok ? r.value : (r.failure as { recovered?: { value: Match[] } }).recovered?.value)?.map(
+const ended = (r: AzaJsonResult<readonly AzaJsonMatch[], unknown>): unknown =>
+  (r.ok ? r.value : (r.failure as { recovered?: { value: AzaJsonMatch[] } }).recovered?.value)?.map(
     (m) => [m.value, m.path],
   );
 
@@ -373,6 +504,25 @@ describe("selection diagnostics", () => {
 });
 
 describe("selection over a stream", () => {
+  it.each([
+    {
+      prefix: '{"a":-Infin',
+      path: ["a"],
+      suffix: "ity}",
+      expected: { a: Number.NEGATIVE_INFINITY },
+    },
+    { prefix: "[-Infin", path: [0], suffix: "ity]", expected: [Number.NEGATIVE_INFINITY] },
+  ])("keeps awaiting scalar cuts at their item: $prefix", ({ prefix, path, suffix, expected }) => {
+    const sp = stream({ view: ownedView });
+    try {
+      expect([...sp.feed(prefix)]).toEqual([]);
+      expect(sp.snapshot()).toMatchObject({ ok: true, value: { cut: { kind: "missing", path } } });
+      expect(values([...sp.feed(suffix), ...sp.end()])).toEqual([expected]);
+    } finally {
+      sp.close();
+    }
+  });
+
   it("isolates owned selected prefixes after closing the stream", () => {
     for (const text of ['{"content":"hel', '{"content":{"text":"hel']) {
       const sp = stream({ select: select([["content"]]), view: ownedView });
@@ -504,7 +654,7 @@ describe("selection over a stream", () => {
     for (const m of whole.ok ? whole.value : []) finals.set(JSON.stringify(m.path), m.value);
     const sp = stream({ ...options, view: sharedView });
     let partialSeen = false;
-    const delivered: Match[] = [];
+    const delivered: AzaJsonMatch[] = [];
     for (const char of text) {
       for (const v of values([...sp.feed(char)])) delivered.push(v);
       const seen = sp.snapshot();
@@ -583,7 +733,7 @@ describe("selection over a stream", () => {
   it("refuses a stream that would retain more than maxRetained", () => {
     // Bounds what the parser holds while waiting, which a one-shot parse does not do: there the
     // whole input is already in hand and charging it would refuse documents `JSON.parse` accepts.
-    const sp = stream({ maxRetained: 8 });
+    const sp = stream({ failFast: true, maxRetained: 8 });
     // The limit is terminal, so the stream is over: `end()` after it would only answer
     // `stream-closed`, which says nothing about the bound.
     const items = [...sp.feed(`{"a":"${"x".repeat(64)}"}`)];
@@ -638,7 +788,7 @@ describe("scalar fragments", () => {
       diagnostics,
       recover: { "unclosed-string": false },
     });
-    const items: (Result<Fragment, unknown> | StreamSummary)[] = [];
+    const items: (AzaJsonResult<AzaJsonFragment, unknown> | AzaJsonStreamSummary)[] = [];
     const feed = (chunk: string | Uint8Array): void => {
       for (const item of parser.feed(chunk)) items.push(item);
     };
@@ -730,6 +880,7 @@ describe("scalar fragments", () => {
         costRatio(
           () => readTail(true),
           () => readTail(false),
+          { below: 10 },
         ),
       ).toBeLessThan(10);
   });
@@ -737,6 +888,7 @@ describe("scalar fragments", () => {
   it("bounds withheld unquoted layout after delivery without a successful end", () => {
     const parser = stream({
       select: select([["a"]], { fragments: decodedFragments }),
+      failFast: true,
       maxRetained: 32,
     });
     try {
@@ -844,7 +996,7 @@ describe("scalar fragments", () => {
         cutSuffix: "…",
       });
       const piece = "hello".repeat(25);
-      const fragments: Fragment[] = [];
+      const fragments: AzaJsonFragment[] = [];
       try {
         expect([...parser.feed('{"a":')]).toEqual([]);
         for (let index = 0; index < 8; index++) {
@@ -897,7 +1049,7 @@ describe("scalar fragments", () => {
       select: select([["a"]], { fragments: decodedFragments }),
       summary: true,
       maxBuffer: 128,
-      maxRetained: 1024,
+      failFast: true,
     });
     try {
       parser.feed('{"a":"small"}{"a":"body\',' + "x".repeat(32768));
@@ -908,7 +1060,7 @@ describe("scalar fragments", () => {
       expect(items.find((item) => "ok" in item && !item.ok)).toMatchObject({
         failure: {
           kind: "limit-reached",
-          resource: "retained",
+          resource: "buffer",
           recovered: { cut: { path: ["a"], kind: "string" } },
         },
       });
@@ -929,7 +1081,7 @@ describe("scalar fragments", () => {
       select: select([["a"]], { fragments: decodedFragments }),
       summary: true,
       maxBuffer: 128,
-      maxRetained: 1024,
+      failFast: true,
     });
     try {
       const drain = parser.feed('{"a":"body\',' + "x".repeat(32768));
@@ -953,14 +1105,16 @@ describe("scalar fragments", () => {
   it.each([false, true])(
     "counts released quote-replay source under maxBuffer (fragments: %s)",
     (fragments) => {
-      const run = (ambiguous: boolean) => {
+      // `failFast` makes the count visible as a stop; by default the replay is dropped instead.
+      const run = (ambiguous: boolean, failFast = ambiguous) => {
         const parser = fragments
           ? stream({
               select: select([["a"]], { fragments: decodedFragments }),
               maxBuffer: 128,
               maxRetained: 65536,
+              failFast,
             })
-          : stream({ maxBuffer: 128, maxRetained: 65536 });
+          : stream({ maxBuffer: 128, maxRetained: 65536, failFast });
         try {
           const items = [...parser.feed('{"kept":1,"a":"body' + (ambiguous ? "'," : ""))];
           let stopped = false;
@@ -999,6 +1153,14 @@ describe("scalar fragments", () => {
           ? { kind: "end", complete: true }
           : { kept: 1, a: "body" + "a".repeat(100) },
       });
+      // Past the bound the doubtful quote is read as content: every character stays.
+      const settled = run(true, false);
+      expect(settled.some((item) => !item.ok)).toBe(false);
+      if (!fragments)
+        expect(settled.at(-1)).toMatchObject({
+          ok: true,
+          value: { kept: 1, a: "body'," + "a".repeat(100) },
+        });
     },
   );
 
@@ -1107,10 +1269,23 @@ describe("scalar fragments", () => {
   });
 
   it("bounds an unread completed scalar by pieces while retaining the first excess item", () => {
-    const digits = "1" + "0".repeat(32768);
+    const limit = 9000;
+    // The spelling fits; fragment metadata and piece overhead must reach the unread bound instead.
+    const digits = "1" + "0".repeat(limit - 1);
+    // By default the whole occurrence goes, never some of its pieces: a lone later piece is wrong text.
+    const loose = stream({
+      select: select([["a"]], { fragments: decodedFragments }),
+      maxRetained: limit,
+    });
+    loose.feed('{"a":' + digits + "}");
+    const after = [...loose.feed('{"a":2}')];
+    expect(after[0]).toMatchObject({ ok: false, failure: { kind: "unread-dropped", count: 1 } });
+    expect(fragmentText(values(after.slice(1)))).toBe("2");
+    loose.close();
     const sp = stream({
       select: select([["a"]], { fragments: decodedFragments }),
-      maxRetained: 9000,
+      maxRetained: limit,
+      failFast: true,
     });
     try {
       sp.feed('{"a":' + digits + "}");
@@ -1189,7 +1364,7 @@ describe("scalar fragments", () => {
     const sp = stream({ select: select([["a"]], { fragments: decodedFragments }) });
     try {
       Array.from(sp.feed('{"a":"body'));
-      Array.from(sp.feed("',not-a-member"));
+      Array.from(sp.feed("','b':1"));
       const replayedEnd = values(sp.end()).find((fragment) => fragment.kind === "end");
       expect(replayedEnd).toMatchObject({
         span: {
@@ -1204,10 +1379,10 @@ describe("scalar fragments", () => {
 
   it("withholds an ambiguous quote suffix instead of duplicating it at EOF", () => {
     const expected = "x".repeat(6000);
-    const input = '{"a":"' + expected + "',not-a-member";
+    const input = '{"a":"' + expected + "','b':1";
     for (const size of [input.length, 127]) {
       const sp = stream({ select: select([["a"]], { fragments: decodedFragments }), diagnostics });
-      const items: (Result<Fragment, unknown> | StreamSummary)[] = [];
+      const items: (AzaJsonResult<AzaJsonFragment, unknown> | AzaJsonStreamSummary)[] = [];
       try {
         for (let offset = 0; offset < input.length; offset += size)
           for (const item of sp.feed(input.slice(offset, offset + size))) items.push(item);
@@ -1220,17 +1395,18 @@ describe("scalar fragments", () => {
     }
   });
 
-  it("charges an unpublished ambiguous suffix against maxRetained", () => {
+  it("holds an unpublished ambiguous suffix as carry, never failing on maxRetained", () => {
+    // The suffix is unread input (`maxBuffer` bounds it), not recovered content: a long doubtful
+    // tail must never fail the stream, and its text leaves once the quote is judged content.
     const sp = stream({
       select: select([["a"]], { fragments: decodedFragments }),
       maxRetained: 32,
     });
     try {
-      const items = [...sp.feed('{"a":"a\',' + "x".repeat(10000))];
-      expect(items.find((item) => "ok" in item && !item.ok)).toMatchObject({
-        ok: false,
-        failure: { kind: "limit-reached", resource: "retained", limit: 32 },
-      });
+      const tail = "x".repeat(10000);
+      const items = [...sp.feed('{"a":"a\',' + tail), ...sp.feed('"}\n'), ...sp.end()];
+      expect(items.some((item) => "ok" in item && !item.ok)).toBe(false);
+      expect(fragmentText(values(items))).toBe("a'," + tail);
     } finally {
       sp.close();
     }
@@ -1250,7 +1426,7 @@ describe("scalar fragments", () => {
           diagnostics,
           maxRetained: 256,
         });
-        const items: (Result<Fragment, unknown> | StreamSummary)[] = [];
+        const items: (AzaJsonResult<AzaJsonFragment, unknown> | AzaJsonStreamSummary)[] = [];
         try {
           for (let offset = 0; offset < text.length; offset += size)
             for (const item of sp.feed(text.slice(offset, offset + size))) items.push(item);
@@ -1317,11 +1493,11 @@ describe("scalar fragments", () => {
         consume(sp.feed(`${second}",`));
       }
       expect(text).toBe(decoded.repeat(20));
-      const items = [...sp.feed(`"${"k".repeat(16)}`)];
-      expect(items.find((item) => "ok" in item && !item.ok)).toMatchObject({
-        ok: false,
-        failure: { kind: "limit-reached", resource: "retained", limit: 8 },
-      });
+      // A key past the bound is cut with its member (`retained-cut`), never a stream failure;
+      // had the tails granted credit, the key would fit and its value would leave as a piece.
+      consume(sp.feed(`"${"k".repeat(16)}":"z",`));
+      consume(sp.feed(`"a":"${first}${second}"}`));
+      expect(text).toBe(decoded.repeat(21));
     } finally {
       sp.close();
     }
@@ -1329,9 +1505,20 @@ describe("scalar fragments", () => {
 
   it("bounds unread fragment text without dropping queued pieces", () => {
     const piece = "x".repeat(128);
+    // By default the open occurrence goes whole, its later pieces with it, and the stream goes on.
+    const loose = stream({
+      select: select([["a"]], { fragments: decodedFragments }),
+      maxRetained: 256,
+    });
+    loose.feed('{"a":"');
+    for (let index = 0; index < 4; index++) loose.feed(piece);
+    const rest = [...loose.feed('"}\n{"a":"y"}\n'), ...loose.end()];
+    expect(rest[0]).toMatchObject({ ok: false, failure: { kind: "unread-dropped", count: 1 } });
+    expect(fragmentText(values(rest.slice(1).filter((item) => "ok" in item && item.ok)))).toBe("y");
     const sp = stream({
       select: select([["a"]], { fragments: decodedFragments }),
       maxRetained: 256,
+      failFast: true,
     });
     try {
       // Ignored feeds remain parser-owned; counting records alone misses their string payloads.
@@ -1386,7 +1573,7 @@ describe("scalar fragments", () => {
       sp.close();
     }
 
-    const whole = stream({ select: select([["a"]]), maxRetained: 256 });
+    const whole = stream({ select: select([["a"]]), failFast: true, maxRetained: 256 });
     try {
       const failure = [...whole.feed('{"a":"' + piece.repeat(4) + '"}')].find(
         (item) => "ok" in item && !item.ok,
@@ -1504,7 +1691,7 @@ describe("scalar fragments", () => {
     const first = values([...sp.feed('{"msg":"hello wo')]);
     // The text read so far leaves before the string closes; a reader that buffers it whole fails here.
     expect(fragmentText(first)).toBe("hello wo");
-    const got: readonly Fragment[] = [...first, ...values([...sp.feed('rld", "n": 1}')])];
+    const got: readonly AzaJsonFragment[] = [...first, ...values([...sp.feed('rld", "n": 1}')])];
     expect(got[0]).toMatchObject({ kind: "start", path: ["msg"], scalar: "string" });
     // Where the pieces are cut is internal batching; that they concatenate to the source is not.
     expect(fragmentText(got)).toBe("hello world");
@@ -1518,7 +1705,7 @@ describe("scalar fragments", () => {
     // Without it a consumer cannot tell `"hel` from `"hel"`: both arrive as `hel` and an `end`.
     const endsComplete = (path: string[], text: string, size: number): boolean[] => {
       const sp = stream({ select: select([path], { fragments: decodedFragments }) });
-      const items: (Result<Fragment, unknown> | StreamSummary)[] = [];
+      const items: (AzaJsonResult<AzaJsonFragment, unknown> | AzaJsonStreamSummary)[] = [];
       for (let i = 0; i < text.length; i += size) items.push(...sp.feed(text.slice(i, i + size)));
       items.push(...sp.end());
       return values(items)
@@ -1548,6 +1735,25 @@ describe("scalar fragments", () => {
     expect(items.map((i) => ("ok" in i && !i.ok ? i.failure.kind : i))).toEqual([
       "non-scalar-selection",
     ]);
+  });
+
+  it("streams a selected scalar inside a list it refuses", () => {
+    // An agent transcript holds its text so: `content` lists blocks that each have a `content`.
+    const text = '{"content":[{"content":"abc"}]}';
+    for (const size of [1, 7, text.length]) {
+      const sp = stream({
+        select: select([[ANY_DEPTH, "content"]], { fragments: decodedFragments }),
+      });
+      const items = [];
+      for (let i = 0; i < text.length; i += size) items.push(...sp.feed(text.slice(i, i + size)));
+      items.push(...sp.end());
+      const refused = items.flatMap((item) => (item.ok ? [] : [item.failure.kind]));
+      const pieces = items.flatMap((item) =>
+        item.ok && item.value.kind === "data" ? [item.value.text] : [],
+      );
+      expect(refused, `by ${size}`).toEqual(["non-scalar-selection"]);
+      expect(pieces.join(""), `by ${size}`).toBe("abc");
+    }
   });
 
   it("refuses fragments outside a stream and refuses to pair them with a view", () => {

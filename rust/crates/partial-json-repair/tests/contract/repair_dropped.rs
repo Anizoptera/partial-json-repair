@@ -1,10 +1,10 @@
 //! Repair edits must preserve source offsets and the retained candidate's member boundaries.
 
-use partial_json_repair::{DangerousKeyPolicy, Parser, PathSegment};
+use partial_json_repair::{AzaJsonDangerousKeyPolicy, AzaJsonParser, AzaJsonPathSegment};
 
 #[test]
 fn discarded_invalid_bytes_do_not_erase_repair_source() {
-    let parser = Parser::default();
+    let parser = AzaJsonParser::default();
     for (input, expected) in [
         (b"/*\x81*/42".as_slice(), "42"),
         (b"/*\x81*/[42".as_slice(), "[42]"),
@@ -19,7 +19,7 @@ fn discarded_invalid_bytes_do_not_erase_repair_source() {
         );
     }
     let selected = parser
-        .select(vec![vec![PathSegment::Key("a".into())]])
+        .select(vec![vec![AzaJsonPathSegment::Key("a".into())]])
         .expect("valid selector");
     let result = selected
         .repair(b"/*\x81*/{\"a\":[42".as_slice())
@@ -30,10 +30,10 @@ fn discarded_invalid_bytes_do_not_erase_repair_source() {
 
 #[test]
 fn nested_drops_keep_valid_member_boundaries() {
-    let parser = Parser {
-        on_dangerous_key: DangerousKeyPolicy::Drop,
+    let parser = AzaJsonParser {
+        on_dangerous_key: AzaJsonDangerousKeyPolicy::Drop,
         custom_dangerous_keys: vec!["drop".into()],
-        ..Parser::default()
+        ..AzaJsonParser::default()
     };
     for (input, expected) in [
         (r#"{"keep":1,"drop":[1,2]}"#, r#"{"keep":1}"#),

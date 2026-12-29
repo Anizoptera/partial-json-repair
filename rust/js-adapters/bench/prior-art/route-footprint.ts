@@ -8,16 +8,23 @@ import { cpus, loadavg } from "node:os";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { parse } from "../../dist/index.js";
-import { stable } from "../estimator.ts";
-import type { Runner } from "./baseline.ts";
-import { acceptCandidate, retainCandidate } from "./baseline-candidate.ts";
+import { parse } from "../../../../dist/index.js";
+import { median, stable } from "../../../../bench/estimator.ts";
+import type { Runner } from "../../../../bench/prior-art/baseline.ts";
+import {
+  acceptCandidate,
+  prepareCandidate,
+} from "../../../../bench/prior-art/baseline-candidate.ts";
 import { availableEngineRoutes, buildEngineArtifacts, engineCommand } from "./baseline-engines.ts";
 import { loadEngine } from "./engine-load";
 import { engineHostOf, engineModeOf } from "./engine-routes";
 import type { EngineMode } from "./engine-routes";
-import { MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method.ts";
-import { supportedBunRuntimes, supportedDenoRuntime, supportedNodeRuntimes } from "./runtimes";
+import { memoryBatches } from "../../../../bench/prior-art/memory-method";
+import {
+  supportedBunRuntimes,
+  supportedDenoRuntime,
+  supportedNodeRuntimes,
+} from "../../../../bench/prior-art/runtimes";
 
 interface Observation {
   readonly runtime: string;
@@ -30,8 +37,8 @@ type Footprint = {
   readonly routes: Record<string, Partial<Record<EngineMode, Record<string, string | number>>>>;
 };
 
-const FILE = resolve("bench/prior-art/route-footprint.json");
-const CANDIDATE = resolve("bench/prior-art/.route-footprint-candidate.json");
+const FILE = resolve("rust/js-adapters/bench/prior-art/route-footprint.json");
+const CANDIDATE = resolve("evidence/route-footprint-candidate.json");
 
 const runtimeLabel = (): string => {
   const hosts = globalThis as {
@@ -61,21 +68,23 @@ const collect = async (): Promise<void> => {
   const startupMs = performance.now() - started;
   if (!loaded.ok) throw new Error(loaded.failure.reason);
   let peakBytes = process.memoryUsage().rss;
-  for (let index = 0; index < MEMORY_CALLS; index++) {
-    const text = index % 2 === 0 ? clean : damaged;
-    const outcome = loaded.value.parse(text);
-    const wanted = expected[index % 2];
-    if (
-      !outcome.ok ||
-      wanted === undefined ||
-      !wanted.ok ||
-      !isDeepStrictEqual(outcome.value, wanted.value)
-    )
-      throw new Error(outcome.ok ? "route answer differs from TypeScript" : outcome.failure.kind);
-    if (index % MEMORY_SAMPLE_INTERVAL === 0)
-      peakBytes = Math.max(peakBytes, process.memoryUsage().rss);
+  let index = 0;
+  for (const count of memoryBatches()) {
+    const end = index + count;
+    for (; index < end; index++) {
+      const text = index % 2 === 0 ? clean : damaged;
+      const outcome = loaded.value.parse(text);
+      const wanted = expected[index % 2];
+      if (
+        !outcome.ok ||
+        wanted === undefined ||
+        !wanted.ok ||
+        !isDeepStrictEqual(outcome.value, wanted.value)
+      )
+        throw new Error(outcome.ok ? "route answer differs from TypeScript" : outcome.failure.kind);
+    }
+    peakBytes = Math.max(peakBytes, process.memoryUsage().rss);
   }
-  peakBytes = Math.max(peakBytes, process.memoryUsage().rss);
   console.log(JSON.stringify({ runtime: `${runtimeLabel()} ${mode}`, startupMs, peakBytes }));
 };
 
@@ -95,6 +104,9 @@ const main = async (): Promise<void> => {
     console.log(`written: ${Object.keys(accepted.routes).join(", ")}`);
     return;
   }
+  // Binds the candidate to the tree as it was before the build, so a later edit cannot be stamped
+  // onto these measurements.
+  const retain = prepareCandidate(CANDIDATE);
   const machine = {
     arch: process.arch,
     logicalCpus: cpus().length,
@@ -106,7 +118,7 @@ const main = async (): Promise<void> => {
   const artifacts = buildEngineArtifacts();
   const runner = resolve("rust/target/release/route-footprint.js");
   const built = await Bun.build({
-    entrypoints: ["bench/prior-art/route-footprint.ts"],
+    entrypoints: ["rust/js-adapters/bench/prior-art/route-footprint.ts"],
     target: "node",
     format: "esm",
     outdir: resolve("rust/target/release"),
@@ -152,17 +164,17 @@ const main = async (): Promise<void> => {
           throw new Error(`asked for ${expected}, ran ${observed.runtime}`);
         observations.push(observed);
       }
-      const peaks = observations.map(({ peakBytes }) => peakBytes).toSorted((a, b) => a - b);
+      // One start-up and one peak per fresh process, so both summarise across processes: the median.
       byMode[route.mode] = {
         artifactBytes: statSync(artifact).size,
-        peakMiB: Math.round((peaks[2] ?? 0) / 1024 / 1024),
-        startupMs: stable(Math.min(...observations.map(({ startupMs }) => startupMs))),
+        peakMiB: Math.round(median(observations.map(({ peakBytes }) => peakBytes)) / 1024 / 1024),
+        startupMs: stable(median(observations.map(({ startupMs }) => startupMs))),
       };
     }
     report[runtime.expect] = byMode;
   }
   const output: Footprint = { machine, routes: report };
-  retainCandidate(CANDIDATE, output);
+  retain(output);
   console.log(JSON.stringify(output, null, 2));
   console.log("candidate retained; inspect it, then pass --accept");
 };

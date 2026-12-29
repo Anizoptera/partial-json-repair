@@ -65,16 +65,17 @@ describe("opt-in metrics", () => {
   });
 
   it("measures compaction and refusal at the streaming buffer owner", () => {
-    const measured = metrics({ maxBuffer: 1 });
+    // `maxRetained` defaults to `maxBuffer`; given room, the buffer bound alone is measured.
+    const measured = metrics({ maxBuffer: 1, maxRetained: 1024 });
     const completed = createStreamParser(measured);
 
-    expect([...completed.feed('{"a":1}')]).toHaveLength(1);
+    expect([...completed.feed('{"a":1}\n')]).toHaveLength(1);
     const refused = createStreamParser(measured);
     expect([...refused.feed("```")]).toMatchObject([
       { ok: false, failure: { kind: "limit-reached", resource: "buffer", limit: 1 } },
     ]);
     expect(measured.read()).toMatchObject({
-      memory: { bufferCleanups: 1, bufferOverflows: 1, maxBufferSize: 7 },
+      memory: { bufferCleanups: 1, bufferOverflows: 1, maxBufferSize: 8 },
     });
   });
 
@@ -235,7 +236,8 @@ describe("opt-in metrics", () => {
 
   it.each(["", ' {"b":2}'])("counts the buffer restored by ambiguous quote recovery %s", (tail) => {
     const body = "x".repeat(4096);
-    const source = `{"a":"v',${body}}${tail}`;
+    const behind = `,'b':${body}}`;
+    const source = `{"a":"v'${behind}${tail}`;
     // Replay retains raw input outside the window; permit it so this case measures restoration.
     const measured = metrics({ maxBuffer: source.length, maxRetained: 65536 });
     const stream = createStreamParser(measured);
@@ -244,7 +246,7 @@ describe("opt-in metrics", () => {
       for (const item of stream.feed(source.slice(at, at + 16))) {
         if ("ok" in item) {
           expect(item.ok).toBe(true);
-          expect(measured.read().memory.maxBufferSize).toBeGreaterThanOrEqual(body.length + 2);
+          expect(measured.read().memory.maxBufferSize).toBeGreaterThanOrEqual(behind.length);
           if (item.ok) values.push(item.value);
         }
       }
@@ -255,9 +257,10 @@ describe("opt-in metrics", () => {
         if (item.ok) values.push(item.value);
       }
     }
-    expect(values).toEqual(tail === "" ? [{ a: "v" }] : [{ a: "v" }, { b: 2 }]);
-    // Replay restores the comma, body and closer after their source chunks have been released.
-    if (tail === "") expect(measured.read().memory.maxBufferSize).toBe(body.length + 2);
+    const first = { a: "v", b: body };
+    expect(values).toEqual(tail === "" ? [first] : [first, { b: 2 }]);
+    // Replay restores everything behind the quote after their source chunks have been released.
+    if (tail === "") expect(measured.read().memory.maxBufferSize).toBe(behind.length);
   });
 
   it("refuses options it would otherwise drop: a non-object, or a report setting it overrides", () => {

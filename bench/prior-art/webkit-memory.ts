@@ -1,14 +1,15 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scratchDir } from "../../scripts/scratch";
 import { LANE_DEADLINE_MS, PLATFORM_OBSERVATION_MS } from "../../scripts/run-script";
-import { MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method";
+import { memoryBatches, MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method";
 
 // Build first. Each fresh helper owns one renderer; inspector heap counters omit backing storage.
-const work = await mkdtemp(join(tmpdir(), "pjr-webkit-memory-"));
+// Disposed at the end of this module, after the `finally` below has stopped the server.
+using folder = scratchDir("pjr-webkit-memory-");
+const work = folder.path;
 let server: ReturnType<typeof Bun.serve> | undefined;
 try {
   const run = async (argv: string[], input?: string): Promise<string> => {
@@ -67,7 +68,7 @@ try {
           url: server.url.href,
           library,
           calls: MEMORY_CALLS,
-          interval: MEMORY_SAMPLE_INTERVAL,
+          batches: memoryBatches(),
           operationMs: PLATFORM_OBSERVATION_MS,
         }),
       );
@@ -87,9 +88,5 @@ try {
     }),
   );
 } finally {
-  try {
-    await server?.stop(true);
-  } finally {
-    await rm(work, { recursive: true });
-  }
+  await server?.stop(true);
 }

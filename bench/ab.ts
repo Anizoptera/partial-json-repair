@@ -22,8 +22,7 @@
  * No build and no `node_modules`: the recovery core has zero runtime dependencies, so the revision's
  * `src/` runs straight from a `git archive` extraction.
  */
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { inspect } from "node:util";
 
@@ -31,34 +30,21 @@ import { LLM_FULL } from "../src/presets";
 import { resolveOptions } from "../src/options";
 import { scan } from "../src/scan-collect";
 import { createStreamParser, diagnostics } from "../src/index";
+import { scratchDir } from "../scripts/scratch";
+import { estimateEach } from "./estimator";
 import { firstDifference } from "./prior-art/same-value";
 
 const ref = process.argv[2];
 if (ref === undefined) throw new Error("usage: bun bench/ab.ts <git-ref>");
-
-const ROUNDS = 60;
-const BATCH = 20;
-/** Floored in INVOCATIONS, not milliseconds: a tiering JIT counts calls, and a duration-based floor
- *  satisfies itself on the first call for a slow subject and times it cold for ever. */
-const WARMUP = 200;
 
 const tree = Bun.spawnSync(["git", "rev-parse", "--verify", "--end-of-options", ref + "^{tree}"], {
   cwd: import.meta.dir + "/..",
 });
 if (tree.exitCode !== 0) throw new Error(`git ref ${ref}: ${tree.stderr.toString()}`);
 const treeId = tree.stdout.toString().trim();
-let root: string | undefined;
 {
-  // Register scratch cleanup before allocation; disposal preserves operation and cleanup errors.
-  using scratch = {
-    [Symbol.dispose]() {
-      if (root !== undefined) {
-        rmSync(root, { recursive: true });
-        if (existsSync(root)) throw new Error(`comparison scratch remains: ${root}`);
-      }
-    },
-  };
-  root = mkdtempSync(join(tmpdir(), "pjr-ab-"));
+  using scratch = scratchDir("pjr-ab-");
+  const root = scratch.path;
   // Revisions and paths are data, never shell syntax; reject Git failure before extracting.
   const archive = Bun.spawnSync(["git", "archive", treeId, "src"], {
     cwd: import.meta.dir + "/..",
@@ -157,26 +143,17 @@ let root: string | undefined;
       `public stream: ${ref} and the working tree differ at ${streamDifference.path.join(".")}`,
     );
 
-  // Minimum per subject: everything else on the machine can only ADD time, so the minimum converges
-  // on what the code costs uncontended while a median tracks how busy the machine was.
-  const best = new Map<string, number>();
-  for (let round = 0; round < ROUNDS; round++)
-    for (const [name, run] of subjects) {
-      if (round === 0) for (let i = 0; i < WARMUP; i++) run();
-      const started = Bun.nanoseconds();
-      for (let i = 0; i < BATCH; i++) run();
-      const each = (Bun.nanoseconds() - started) / BATCH;
-      best.set(name, Math.min(best.get(name) ?? Infinity, each));
-    }
+  // Both revisions' subjects interleaved, minimum per subject (`estimateEach` owns why).
+  const best: Record<string, number> = estimateEach(Object.fromEntries(subjects));
 
   const timing = (key: string): number => {
-    const value = best.get(key);
+    const value = best[key];
     if (value === undefined) throw new Error(`no timing recorded for ${key}`);
     return value;
   };
   const ratio = (subject: string) =>
     (timing(`${subject} after`) / timing(`${subject} before`) - 1) * 100;
-  for (const [name, value] of best)
+  for (const [name, value] of Object.entries(best))
     console.log(`${name.padEnd(15)} ${(value / 1000).toFixed(1)} us`);
   console.log(
     // Whole percent. This rig resolves about 5%, so a tenth of a percent is a digit it cannot

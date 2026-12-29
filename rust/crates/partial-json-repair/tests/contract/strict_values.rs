@@ -11,12 +11,17 @@
 
 use core::num::NonZeroUsize;
 use partial_json_repair::{
-    DiagnosticsMode, ParseFailure, Parser, Scanner, SwitchableRepair, canonical_of,
+    AzaJsonDiagnosticsMode, AzaJsonParseFailure, AzaJsonParser, AzaJsonSwitchableRepair,
+    canonical_of,
 };
 
 #[test]
 fn matches_json_parse() {
-    let options = Parser::default();
+    let options = AzaJsonParser {
+        // `JSON.parse` holds one member per key.
+        duplicate_keys: partial_json_repair::AzaJsonDuplicateKeys::Resolve,
+        ..AzaJsonParser::default()
+    };
     let mut checked = 0;
     let mut wrong = Vec::new();
     for line in include_str!("../js-strict-values.txt").lines() {
@@ -27,7 +32,7 @@ fn matches_json_parse() {
         // as a fixture problem rather than mistaken for a value mismatch.
         let document = serde_free_unquote(literal);
         checked += 1;
-        match Scanner::new(document.as_bytes(), &options).parse() {
+        match options.parse(&*document).map(|read| read.value) {
             Ok(value) => {
                 let actual = canonical_of(&value);
                 if actual != expected {
@@ -55,25 +60,98 @@ fn matches_json_parse() {
 
 #[test]
 fn a_strict_stop_keeps_the_container_prefix() {
-    let parser = Parser {
-        diagnostics: DiagnosticsMode::On,
-        recover: Parser::default()
+    let parser = AzaJsonParser {
+        diagnostics: AzaJsonDiagnosticsMode::On,
+        recover: AzaJsonParser::default()
             .recover
-            .without(SwitchableRepair::UnclosedObject),
+            .without(AzaJsonSwitchableRepair::UnclosedObject),
         max_errors: NonZeroUsize::MIN,
-        ..Parser::default()
+        ..AzaJsonParser::default()
     };
     let failed = parser
         .parse(r#"[{"name": "John""#)
         .expect_err("the unclosed object is refused");
-    let ParseFailure::PolicyRefused {
-        recovered: Some(value),
+    let AzaJsonParseFailure::PolicyRefused {
+        recovered: Some(partial_json_repair::AzaJsonRecovery { value, .. }),
         ..
     } = failed.failure
     else {
         panic!("expected a refused prefix, got {:?}", failed.failure);
     };
     assert_eq!(canonical_of(&value), r#"[{"name":"John"}]"#);
+}
+
+#[test]
+fn refused_literal_keeps_its_spelling_and_the_next_record() {
+    let parser = AzaJsonParser {
+        recover: partial_json_repair::AzaJsonRecoverSwitches::DEFAULT
+            .without(AzaJsonSwitchableRepair::NonJsonLiteral),
+        ..AzaJsonParser::default()
+    };
+    for word in ["-Infinity", "Infinity", "NaN", "undefined"] {
+        let input = format!("{word}\n{{}}\n");
+        let check = |items: Vec<partial_json_repair::AzaJsonStreamItem<'_>>| {
+            let [Err(first), Ok(second)] = items.as_slice() else {
+                panic!("{word}: {items:?}");
+            };
+            let AzaJsonParseFailure::PolicyRefused {
+                recovered: Some(first),
+                ..
+            } = &first.failure
+            else {
+                panic!("{word}: {first:?}");
+            };
+            assert_eq!(canonical_of(&first.value), format!(r#""{word}""#));
+            assert_eq!(canonical_of(&second.value), "{}");
+        };
+        check(parser.parse_many(input.as_str()).collect());
+        for split in 0..=input.len() {
+            let mut stream = partial_json_repair::AzaJsonStreamParser::new(parser.clone());
+            let mut items: Vec<_> = stream.feed(&input[..split]).collect();
+            items.extend(stream.feed(&input[split..]));
+            items.extend(stream.end());
+            check(items.into_iter().collect());
+        }
+    }
+}
+
+#[test]
+fn refused_quoted_tokens_finish_before_the_stream_releases_recovery() {
+    for text in [r#"{"a":'kept',"b":2}"#, r#"{'kept':1,"b":2}"#] {
+        let parser = AzaJsonParser::strict();
+        let whole = parser.parse(text).expect_err("strict refuses quotes");
+        let AzaJsonParseFailure::PolicyRefused {
+            recovered: Some(expected),
+            ..
+        } = whole.failure
+        else {
+            panic!("whole input must retain its refused prefix");
+        };
+        for split in 0..=text.len() {
+            let mut stream = partial_json_repair::AzaJsonStreamParser::new(parser.clone());
+            let mut items: Vec<_> = stream.feed(&text[..split]).collect();
+            items.extend(stream.feed(&text[split..]));
+            items.extend(stream.end());
+            let failed = items
+                .first()
+                .expect("terminal refusal")
+                .as_ref()
+                .expect_err("strict refusal");
+            let AzaJsonParseFailure::PolicyRefused {
+                recovered: Some(actual),
+                ..
+            } = &failed.failure
+            else {
+                panic!("{text} at split {split} lost refused recovery: {failed:?}");
+            };
+            assert_eq!(
+                canonical_of(&actual.value),
+                canonical_of(&expected.value),
+                "split {split}"
+            );
+            assert_eq!(actual.completion, expected.completion, "split {split}");
+        }
+    }
 }
 
 /// Reads a JSON string literal into the text it denotes, without a JSON library.
@@ -103,7 +181,7 @@ fn serde_free_unquote(literal: &str) -> String {
                 let hex: String = chars.by_ref().take(4).collect();
                 let code = u32::from_str_radix(&hex, 16).expect("four hex digits");
                 // A surrogate reaching here is one the generator escaped; it is re-emitted as the
-                // same escape so the document handed to the scanner is byte-identical to the source.
+                // same escape so the document handed to recovery is byte-identical to the source.
                 match char::from_u32(code) {
                     Some(ch) => out.push(ch),
                     None => out.push_str(&format!("\\u{hex}")),

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import ts from "typescript-6";
 import { PACKAGE_DIRECTORIES, archiveIntegrity, releaseManifests } from "./package-artifacts";
@@ -12,9 +11,12 @@ import { registryHistory, historicalVersion, downloadRegistryArchive } from "./r
 import { analyzeHistory } from "./release-analysis";
 import { satisfiesMinimum } from "./release-comparison";
 import { verifyExtractedVisibility } from "../test/api-extraction-probe";
+import { scratchDir } from "./scratch";
 
 const root = process.cwd();
-const work = await mkdtemp(path.join(tmpdir(), "pjr-release-contract-"));
+// Disposed at the end of this module, after the `finally` below has stopped the registry.
+using scratch = scratchDir("pjr-release-contract-");
+const work = scratch.path;
 let stopRegistry: (() => Promise<void>) | undefined;
 try {
   // Extraction invokes one fixed Bun/compiler toolchain, independent of the unit-test parent.
@@ -52,7 +54,7 @@ try {
     parse,
     "The real public parse contract must be reached before planting an old-caller break.",
   );
-  const oldApi = `${index.source.slice(0, parse.end)}\nexport declare function parse(input: Input, legacy: "previous-call"): unknown;\n${index.source.slice(parse.end)}`;
+  const oldApi = `${index.source.slice(0, parse.end)}\nexport declare function parse(input: AzaJsonInput, legacy: "previous-call"): unknown;\n${index.source.slice(parse.end)}`;
   const packFixtures = async (
     version: string,
     mode: "candidate" | "previous" = "candidate",
@@ -208,5 +210,4 @@ try {
 } finally {
   process.chdir(root);
   if (stopRegistry !== undefined) await stopRegistry();
-  await rm(work, { recursive: true, force: true });
 }

@@ -27,7 +27,7 @@ export const FFI_SIGNATURES = {
     result: "pointer",
   },
   pjr_ffi_stream_end: { parameters: ["pointer"], result: "pointer" },
-  pjr_ffi_stream_snapshot: { parameters: ["pointer"], result: "pointer" },
+  pjr_ffi_stream_read: { parameters: ["pointer", "u8"], result: "pointer" },
   pjr_ffi_stream_summary: { parameters: ["pointer"], result: "pointer" },
   pjr_ffi_stream_release: { parameters: ["pointer"], result: "void" },
   pjr_ffi_response_pointer: { parameters: ["pointer"], result: "pointer" },

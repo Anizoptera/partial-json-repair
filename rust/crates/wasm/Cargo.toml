@@ -11,10 +11,14 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 partial-json-repair-boundary = { path = "../boundary" }
-spin = { version = "0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+spin.workspace = true
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 dlmalloc = { version = "0.2.14", features = ["global"] }
+
+# WASI owns libc and host I/O; freestanding targets retain the allocator-only boundary.
+[target.'cfg(target_os = "wasi")'.dependencies]
+partial-json-repair-boundary = { path = "../boundary", features = ["std"] }
 
 [lints]
 workspace = true

@@ -15,7 +15,7 @@ import { bareFailure, spanOf } from "./parser-outcome";
 import { parseRouted, type Routed } from "./pre-scan";
 import { acceptsBuiltRoot, noMatch } from "./root-filter";
 import type { WholeInputSource } from "./whole-source";
-import type { Cut } from "./types";
+import type { AzaJsonRecovery } from "./types";
 
 /**
  * How far `JSON.parse` reads the text faithfully: up to a number it cannot keep unchanged, or a
@@ -237,8 +237,16 @@ const cutOffContainer = (text: string): boolean => {
  * it (the gate cost Node 24 5-19% on clean input). If it throws, the text was not JSON as written and
  * the gate may still read it (comments, trailing commas, a fence, a cut ending at an inner closer).
  */
+/**
+ * Whether `JSON.parse` may build `text` under `safeText`: it cannot clean what it decodes, so text
+ * holding a unit the feature removes, or an escape that can decode into one, goes to the scanner.
+ * Asked with the text in hand, once per attempt, and never without the feature.
+ */
+export const builtinSafe = (text: string, opts: ResolvedOptions): boolean =>
+  opts.safeText === false || !opts.safeText.risky(text);
+
 export const builtinRead = (text: string, opts: ResolvedOptions): Routed | undefined => {
-  if (!builtinAllowed(opts)) return undefined;
+  if (!builtinAllowed(opts) || !builtinSafe(text, opts)) return undefined;
   if (cutOffContainer(text)) return parseRouted(text, opts);
   const value = parsedWhole(text);
   if (value === undefined) return parseRouted(text, opts);
@@ -288,10 +296,15 @@ export const builtinParse = (source: WholeInputSource, opts: ResolvedOptions) =>
 export const builtinRepair = (
   source: WholeInputSource,
   opts: ResolvedOptions,
-  retain?: (value: unknown, cut: Cut | undefined) => void,
+  retain?: (recovery: AzaJsonRecovery) => void,
 ) => {
   const { text } = source;
-  if (source.malformed.length > 0 || !builtinAllowed(opts) || cutOffContainer(text))
+  if (
+    source.malformed.length > 0 ||
+    !builtinAllowed(opts) ||
+    cutOffContainer(text) ||
+    !builtinSafe(text, opts)
+  )
     return undefined;
   const parsed = parsedWhole(text);
   // Invalid JSON always needs the scanner; valid JSON may still need a configured policy.
@@ -305,7 +318,7 @@ export const builtinRepair = (
   }
   const span = nativeSpan(text);
   // A cancellable worker may need the original recovery after text projection; never reparse it.
-  retain?.(parsed, undefined);
+  retain?.({ value: parsed, complete: true });
   // A small input or native span can borrow an arbitrarily large caller source.
   const value = ownText(text.slice(span.start, span.end));
   return opts.locations

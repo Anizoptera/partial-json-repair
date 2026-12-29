@@ -1,9 +1,9 @@
 //! Decide declared byte encodings once, allowing a leading mark to span source chunks.
 
-use crate::outcome::Encoding;
-use crate::parse::Input;
+use crate::outcome::AzaJsonEncoding;
+use crate::parse::AzaJsonChunk;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) enum Declaration {
     #[default]
     Start,
@@ -11,16 +11,16 @@ pub(super) enum Declaration {
         bytes: [u8; 4],
         length: usize,
     },
-    Finished(Option<Encoding>),
+    Finished(Option<AzaJsonEncoding>),
 }
 
 impl Declaration {
-    pub(super) fn append(&mut self, input: Input<'_>) {
+    pub(super) fn append(&mut self, input: AzaJsonChunk<'_>) {
         if input.is_empty() {
             return;
         }
         if matches!(self, Self::Start) {
-            *self = if matches!(input, Input::Bytes(_)) {
+            *self = if matches!(input, AzaJsonChunk::Bytes(_)) {
                 Self::Prefix {
                     bytes: [0; 4],
                     length: 0,
@@ -30,27 +30,41 @@ impl Declaration {
             };
         }
         if let Self::Prefix { bytes, length } = self {
-            if let Input::Bytes(chunk) = input {
+            if let AzaJsonChunk::Bytes(chunk) = input {
                 let take = chunk.len().min(bytes.len() - *length);
                 bytes[*length..*length + take].copy_from_slice(&chunk[..take]);
                 *length += take;
-                if Encoding::declaration_pending(&bytes[..*length]) {
+                if AzaJsonEncoding::declaration_pending(&bytes[..*length]) {
                     return;
                 }
             }
-            *self = Self::Finished(Encoding::declared_by(&bytes[..*length]));
+            *self = Self::Finished(AzaJsonEncoding::declared_by(&bytes[..*length]));
         }
     }
 
-    /// `false` means the scanner must wait; exhaustion resolves a shorter complete mark.
-    pub(super) fn ready(&self, ending: bool) -> Result<bool, Encoding> {
-        match self {
-            Self::Start | Self::Finished(None) => Ok(true),
-            Self::Finished(Some(encoding)) => Err(*encoding),
-            Self::Prefix { bytes, length } if ending => {
-                Encoding::declared_by(&bytes[..*length]).map_or(Ok(true), Err)
-            }
-            Self::Prefix { .. } => Ok(false),
+    /// The end of input decides a mark a longer one could still have extended (`FF FE` alone is
+    /// UTF-16LE once no `00 00` can follow).
+    pub(super) fn settle(&mut self) {
+        if let Self::Prefix { bytes, length } = self {
+            *self = Self::Finished(AzaJsonEncoding::declared_by(&bytes[..*length]));
         }
+    }
+
+    /// The UTF-16 or UTF-32 encoding the stream's bytes declared, once decided.
+    pub(super) fn declared(&self) -> Option<AzaJsonEncoding> {
+        match self {
+            Self::Finished(encoding) => *encoding,
+            Self::Start | Self::Prefix { .. } => None,
+        }
+    }
+
+    /// Decided as UTF-8 (no mark, or text input): appends change nothing here.
+    pub(super) const fn is_utf8(&self) -> bool {
+        matches!(self, Self::Finished(None))
+    }
+
+    /// `false` means recovery must wait: the units depend on a mark still undecided.
+    pub(super) const fn ready(&self) -> bool {
+        !matches!(self, Self::Prefix { .. })
     }
 }

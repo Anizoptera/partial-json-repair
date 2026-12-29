@@ -34,7 +34,7 @@ export type FfiSymbols<
   pjr_ffi_stream_create(parser: Pointer, mode: number): Pointer;
   pjr_ffi_stream_feed(stream: Pointer, bytes: Uint8Array, length: ArgumentLength): Pointer;
   pjr_ffi_stream_end(stream: Pointer): Pointer;
-  pjr_ffi_stream_snapshot(stream: Pointer): Pointer;
+  pjr_ffi_stream_read(stream: Pointer, mode: number): Pointer;
   pjr_ffi_stream_summary(stream: Pointer): Pointer;
   pjr_ffi_stream_release(stream: Pointer): void;
   pjr_ffi_response_pointer(response: Pointer): Pointer;
@@ -49,6 +49,7 @@ export type FfiMemory<Pointer extends FfiPointer = FfiPointer> = {
 const absent = (pointer: FfiPointer): boolean =>
   pointer === null || pointer === 0 || pointer === 0n;
 
+/** @deprecated Raw-pointer handles (a stale or double-closed handle reads freed memory), `usize` lengths (`BigInt` in `bun:ffi`), and three FFI calls plus a copy per response. Replaced by slot-plus-generation handles crossing as `f64`, `u32` lengths, and responses handed over by `toArrayBuffer` with a deallocator or written into a JS-owned buffer (native-boundary study). */
 export const createFfiBinding = <Pointer extends FfiPointer, Length extends bigint | number>(
   symbols: FfiSymbols<Pointer, Length, bigint | number>,
   memory: FfiMemory<Pointer>,
@@ -60,7 +61,7 @@ export const createFfiBinding = <Pointer extends FfiPointer, Length extends bigi
     parser: Pointer,
     bytes: Uint8Array,
     length: Length,
-    cancellation: Pointer,
+    cancellation: Pointer | undefined,
   ) => Promise<Pointer>,
 ): NativeFactories => {
   const response = (handle: Pointer): Uint8Array => {
@@ -88,7 +89,7 @@ export const createFfiBinding = <Pointer extends FfiPointer, Length extends bigi
       feed: (bytes: Uint8Array) =>
         response(symbols.pjr_ffi_stream_feed(handle, bytes, encodeLength(bytes.byteLength))),
       end: () => response(symbols.pjr_ffi_stream_end(handle)),
-      snapshot: () => response(symbols.pjr_ffi_stream_snapshot(handle)),
+      read: (mode: number) => response(symbols.pjr_ffi_stream_read(handle, mode)),
       summary: () => response(symbols.pjr_ffi_stream_summary(handle)),
       close: () => {
         if (!open) return;
@@ -121,8 +122,6 @@ export const createFfiBinding = <Pointer extends FfiPointer, Length extends bigi
           ...parser,
           executeAsync: async (bytes: Uint8Array, cancellation?: { readonly opaque?: unknown }) => {
             const cancellationHandle = cancellation?.opaque as Pointer | undefined;
-            if (cancellationHandle === undefined || absent(cancellationHandle))
-              throw new Error("native FFI cancellation is required");
             return response(
               await executeControlled(
                 handle,

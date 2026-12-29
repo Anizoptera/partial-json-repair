@@ -3,10 +3,10 @@
 /** Run whole-input recovery through bounded host-task checkpoints. */
 
 import type { Exact, ResolvedOptions } from "./options";
-import type { AsyncParser } from "./async-configuration";
+import type { AzaJsonAsyncParser } from "./async-configuration";
 import { AsyncConfiguration, isAsyncParser } from "./async-configuration";
-import type { AsyncOptions, AsyncOverrides } from "./async";
-export type { AsyncOptions, AsyncOverrides } from "./async";
+import type { AzaJsonAsyncOptions, AzaJsonAsyncOverrides } from "./async";
+export type { AzaJsonAsyncOptions, AzaJsonAsyncOverrides } from "./async";
 import { resolveOptions } from "./options";
 import {
   resolveSignal,
@@ -18,53 +18,77 @@ import {
 import type { SameThreadStrategy } from "./same-thread-strategy";
 import type { WholeRequest, WholeSingleRequest } from "./whole-operation";
 import { manySteps } from "./whole-reader";
-import type { ManyOutcome, Overridden, ParseOutcome, RepairOutcome, SpanOutcome } from "./parser";
+import type {
+  AzaJsonManyOutcome,
+  Overridden,
+  AzaJsonParseOutcome,
+  AzaJsonRepairOutcome,
+  AzaJsonSpanOutcome,
+} from "./parser";
 import { bareFailure, shaped } from "./parser-outcome";
 import type { ReportFeature } from "./report";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop } from "./stop-signal";
 import type {
-  CleanupFailure,
-  Input,
-  ParseFailure,
-  ParserClosedFailure,
-  RepairFailure,
-  Result,
-  SchedulingFailure,
-  SignalFailure,
-  Recovery,
+  AzaJsonCleanupFailure,
+  AzaJsonDiagnostics,
+  AzaJsonInput,
+  AzaJsonParseFailure,
+  AzaJsonParserClosedFailure,
+  AzaJsonRepairFailure,
+  AzaJsonResult,
+  AzaJsonSchedulingFailure,
+  AzaJsonSignalFailure,
+  AzaJsonRecovery,
 } from "./types";
 import type { WorkerFailure } from "./worker-executor";
 import type { WorkerParserOptions } from "./worker-message";
 import type { WorkerStrategy } from "./worker-strategy";
-import type { AbortedFailure } from "./types";
+import type { AzaJsonAbortedFailure } from "./types";
 
-// Part of `AsyncFailure`, so a caller narrowing to it needs the name from the entry it imports.
-export type { AbortedFailure, SchedulingFailure, SignalFailure } from "./types";
+// Part of `AzaJsonAsyncFailure`, so a caller narrowing to it needs the name from the entry it imports.
+export type {
+  AzaJsonAbortedFailure,
+  AzaJsonSchedulingFailure,
+  AzaJsonSignalFailure,
+} from "./types";
 
-export type ExecutionUnavailableFailure = {
+export type AzaJsonExecutionUnavailableFailure = {
   readonly kind: "execution-unavailable";
   /** Only a worker can be unavailable: cooperative execution needs nothing from the host. */
   readonly execution: "worker";
   readonly reason: WorkerFailure | "unsupported";
   /** What failed, why, and what to do, in words for a log or a developer; branch on `reason`. */
   readonly message: string;
-  readonly recovered?: Recovery;
+  readonly recovered?: AzaJsonRecovery;
   // Keep an earlier source refusal inspectable when its result delivery subsequently fails.
-  readonly cause?: RepairFailure | AbortedFailure | SignalFailure;
+  readonly cause?: AzaJsonRepairFailure | AzaJsonAbortedFailure | AzaJsonSignalFailure;
 };
 
 // Cleanup must not replace a primary failure or its useful recovery.
-type WithCleanupFailure<Failure> = Failure & { readonly cleanupFailure?: CleanupFailure };
-export type AsyncFailure = WithCleanupFailure<
-  ParseFailure | AbortedFailure | SchedulingFailure | SignalFailure | ExecutionUnavailableFailure
+type WithCleanupFailure<Failure> = Failure & { readonly cleanupFailure?: AzaJsonCleanupFailure };
+export type AzaJsonAsyncFailure = WithCleanupFailure<
+  | AzaJsonParseFailure
+  | AzaJsonAbortedFailure
+  | AzaJsonSchedulingFailure
+  | AzaJsonSignalFailure
+  | AzaJsonExecutionUnavailableFailure
 >;
-export type AsyncRepairFailure = WithCleanupFailure<
-  RepairFailure | AbortedFailure | SchedulingFailure | SignalFailure | ExecutionUnavailableFailure
+export type AzaJsonAsyncRepairFailure = WithCleanupFailure<
+  | AzaJsonRepairFailure
+  | AzaJsonAbortedFailure
+  | AzaJsonSchedulingFailure
+  | AzaJsonSignalFailure
+  | AzaJsonExecutionUnavailableFailure
 >;
-export type OperationOutcome = Result<
+export type OperationOutcome = AzaJsonResult<
   unknown,
-  WithCleanupFailure<AsyncFailure | AsyncRepairFailure | ParserClosedFailure | CleanupFailure>
+  WithCleanupFailure<
+    | AzaJsonAsyncFailure
+    | AzaJsonAsyncRepairFailure
+    | AzaJsonParserClosedFailure
+    | AzaJsonCleanupFailure
+  >
 >;
 export type OperationRelease = (outcome?: unknown) => unknown;
 
@@ -72,20 +96,20 @@ export type OperationRelease = (outcome?: unknown) => unknown;
 export const finishOutcome = (outcome: unknown, release?: OperationRelease): unknown =>
   release?.(outcome) ?? outcome;
 // Keep the exact successful operation separate: repaired text and spans are not recovered data.
-type CompletedCleanupFailure<Outcome> = CleanupFailure & {
+type CompletedCleanupFailure<Outcome> = AzaJsonCleanupFailure & {
   readonly completed: Extract<Outcome, { readonly ok: true }>;
 };
-export type AsyncParseOutcome<O extends AsyncOverrides, F = never> = ParseOutcome<
+export type AsyncParseOutcome<O extends AzaJsonAsyncOverrides, F = never> = AzaJsonParseOutcome<
   O,
-  AsyncFailure | F | CompletedCleanupFailure<ParseOutcome<O>>
+  AzaJsonAsyncFailure | F | CompletedCleanupFailure<AzaJsonParseOutcome<O>>
 >;
-export type AsyncRepairOutcome<O extends AsyncOverrides, F = never> = RepairOutcome<
+export type AsyncRepairOutcome<O extends AzaJsonAsyncOverrides, F = never> = AzaJsonRepairOutcome<
   O,
-  AsyncRepairFailure | F | CompletedCleanupFailure<RepairOutcome<O>>
+  AzaJsonAsyncRepairFailure | F | CompletedCleanupFailure<AzaJsonRepairOutcome<O>>
 >;
-export type AsyncSpanOutcome<O extends AsyncOverrides, F = never> = SpanOutcome<
+export type AsyncSpanOutcome<O extends AzaJsonAsyncOverrides, F = never> = AzaJsonSpanOutcome<
   O,
-  AsyncFailure | F | CompletedCleanupFailure<SpanOutcome<O>>
+  AzaJsonAsyncFailure | F | CompletedCleanupFailure<AzaJsonSpanOutcome<O>>
 >;
 export type PlannedSuccess = {
   readonly ok: true;
@@ -93,7 +117,7 @@ export type PlannedSuccess = {
   readonly reported: false | ReportFeature;
   // Always an own key, `undefined` included: an absent one is read off `Object.prototype`, so a
   // host that extends it with `signal` would cancel every call.
-  readonly signal: StopSignal | undefined;
+  readonly signal: AzaJsonStopSignal | undefined;
 } & (
   | {
       readonly execution: "worker";
@@ -134,21 +158,21 @@ export type Planned =
   | PlannedSuccess
   | {
       readonly ok: false;
-      readonly failure: ParserClosedFailure | AbortedFailure | SignalFailure;
+      readonly failure: AzaJsonParserClosedFailure | AzaJsonAbortedFailure | AzaJsonSignalFailure;
       readonly reported: false | ReportFeature;
     };
 
 /** Throws the `configurationError` for invalid options (HLD), before any input is read. */
 export const plan = (
-  options?: AsyncOverrides,
-  capture?: (settings: AsyncOverrides) => void,
+  options?: AzaJsonAsyncOverrides,
+  capture?: (settings: AzaJsonAsyncOverrides) => void,
 ): PlannedSuccess => {
   if (options !== undefined && !isPlainObject(options))
     throw configurationError({ kind: "invalid-options", field: "options", reason: "object" });
   // Snapshot own values once; named destructuring would also invoke inherited getters.
   const given = options ?? {};
   const parserOptions = copyOwnOptions(given) as {
-    -readonly [Key in keyof AsyncOverrides]: AsyncOverrides[Key];
+    -readonly [Key in keyof AzaJsonAsyncOverrides]: AzaJsonAsyncOverrides[Key];
   };
   const { execution, signal: givenSignal } = parserOptions;
   delete parserOptions.execution;
@@ -221,7 +245,7 @@ export const ownIteration = <Terminal>(
 
 export function executePlanned(
   operation: WholeRequest,
-  input: Input,
+  input: AzaJsonInput,
   planned: Planned,
   release?: OperationRelease,
 ): AsyncGenerator<unknown, unknown, undefined> {
@@ -244,7 +268,7 @@ export function executePlanned(
 // Async by protocol, not by awaiting: callers iterate every plan the same way.
 // oxlint-disable-next-line typescript/require-await
 async function* refused(
-  failure: ParserClosedFailure | AbortedFailure | SignalFailure,
+  failure: AzaJsonParserClosedFailure | AzaJsonAbortedFailure | AzaJsonSignalFailure,
   planned: Planned,
   release?: OperationRelease,
 ): AsyncGenerator<unknown, void, undefined> {
@@ -256,7 +280,18 @@ async function* refused(
 }
 
 // Cleanup is secondary to failed recovery; after success it must preserve the completed outcome.
-export const cleanupOutcome = (outcome: OperationOutcome, cause: unknown) => {
+export const cleanupOutcome = <
+  Outcome extends AzaJsonResult<
+    unknown,
+    {
+      readonly kind: string;
+      readonly cleanupFailure?: AzaJsonCleanupFailure;
+    }
+  > & { readonly diagnostics?: AzaJsonDiagnostics },
+>(
+  outcome: Outcome,
+  cause: unknown,
+) => {
   if (outcome.ok) {
     // The failed call still owes its requested report; share the completed operation's report.
     return {
@@ -301,9 +336,9 @@ export const firstOutcome = async (
     await sequence.return(undefined);
   } catch (cause) {
     // This sequence is private and yields operation results, never arbitrary caller values.
-    const outcome = first.value as Result<
+    const outcome = first.value as AzaJsonResult<
       unknown,
-      AsyncFailure | AsyncRepairFailure | ParserClosedFailure
+      AzaJsonAsyncFailure | AzaJsonAsyncRepairFailure | AzaJsonParserClosedFailure
     >;
     return cleanupOutcome(outcome, cause);
   }
@@ -312,9 +347,9 @@ export const firstOutcome = async (
 
 export const runOne = (
   operation: WholeSingleRequest,
-  input: Input,
-  options: AsyncOverrides | AsyncParser | undefined,
-  overrides?: AsyncOverrides,
+  input: AzaJsonInput,
+  options: AzaJsonAsyncOverrides | AzaJsonAsyncParser | undefined,
+  overrides?: AzaJsonAsyncOverrides,
 ): Promise<unknown> => {
   if (isAsyncParser(options)) {
     const configuration = AsyncConfiguration.state(options);
@@ -330,35 +365,48 @@ export const runOne = (
  * Not a generator function: options are planned at the call, so invalid ones throw there like the
  * synchronous `parseMany`, not on the first pull of an iterator that may be stored for later.
  */
-export function parseManyAsync<O extends AsyncOverrides, C extends AsyncOverrides | undefined>(
-  input: Input,
-  parser: AsyncParser<O>,
-  options: Exact<C, AsyncOverrides>,
+export function parseManyAsync<
+  O extends AzaJsonAsyncOverrides,
+  C extends AzaJsonAsyncOverrides | undefined,
+>(
+  input: AzaJsonInput,
+  parser: AzaJsonAsyncParser<O>,
+  options: Exact<C, AzaJsonAsyncOverrides>,
 ): AsyncGenerator<
-  ManyOutcome<Overridden<O, C>, AsyncFailure | CleanupFailure | ParserClosedFailure>,
+  AzaJsonManyOutcome<
+    Overridden<O, C>,
+    AzaJsonAsyncFailure | AzaJsonCleanupFailure | AzaJsonParserClosedFailure
+  >,
   void,
   undefined
 >;
 export function parseManyAsync<
-  O extends AsyncOverrides,
-  C extends AsyncOverrides | undefined = undefined,
+  O extends AzaJsonAsyncOverrides,
+  C extends AzaJsonAsyncOverrides | undefined = undefined,
 >(
-  input: Input,
-  parser: AsyncParser<O>,
-  options?: Exact<NoInfer<C>, AsyncOverrides>,
+  input: AzaJsonInput,
+  parser: AzaJsonAsyncParser<O>,
+  options?: Exact<NoInfer<C>, AzaJsonAsyncOverrides>,
 ): AsyncGenerator<
-  ManyOutcome<Overridden<O, C>, AsyncFailure | CleanupFailure | ParserClosedFailure>,
+  AzaJsonManyOutcome<
+    Overridden<O, C>,
+    AzaJsonAsyncFailure | AzaJsonCleanupFailure | AzaJsonParserClosedFailure
+  >,
   void,
   undefined
 >;
-export function parseManyAsync<O extends AsyncOptions>(
-  input: Input,
-  options: Exact<O, AsyncOptions>,
-): AsyncGenerator<ManyOutcome<O, AsyncFailure | CleanupFailure>, void, undefined>;
+export function parseManyAsync<O extends AzaJsonAsyncOptions>(
+  input: AzaJsonInput,
+  options: Exact<O, AzaJsonAsyncOptions>,
+): AsyncGenerator<
+  AzaJsonManyOutcome<O, AzaJsonAsyncFailure | AzaJsonCleanupFailure>,
+  void,
+  undefined
+>;
 export function parseManyAsync(
-  input: Input,
-  options: AsyncOptions | AsyncParser,
-  overrides?: AsyncOverrides,
+  input: AzaJsonInput,
+  options: AzaJsonAsyncOptions | AzaJsonAsyncParser,
+  overrides?: AzaJsonAsyncOverrides,
 ): AsyncGenerator<unknown, unknown, undefined> {
   if (isAsyncParser(options)) {
     const configuration = AsyncConfiguration.state(options);

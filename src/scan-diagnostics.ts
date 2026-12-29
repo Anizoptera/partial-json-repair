@@ -3,12 +3,12 @@
 import type { LexicalWindow } from "./lexical-window";
 import type { ResolvedOptions } from "./options";
 import type {
-  Cut,
-  ErrorKind,
-  ParseError,
-  ParseFailure,
-  SourcePath,
-  SwitchableRepair,
+  AzaJsonCut,
+  AzaJsonErrorKind,
+  AzaJsonParseError,
+  AzaJsonParseFailure,
+  AzaJsonSourcePath,
+  AzaJsonSwitchableRepair,
 } from "./types";
 import type { BuildMode } from "./builder";
 import { Builder } from "./builder";
@@ -16,7 +16,7 @@ import type { Report } from "./report";
 import type { FinishedRoot } from "./root-log";
 import { RootLog } from "./root-log";
 
-export type Limit = Extract<ParseFailure, { kind: "limit-reached" }>;
+export type Limit = Extract<AzaJsonParseFailure, { kind: "limit-reached" }>;
 
 /** Everything a rewindable scope has to put back. Reused per scope; nothing allocates per token. */
 type Scope = {
@@ -24,11 +24,11 @@ type Scope = {
   kept: number;
   count: number;
   counted: number;
-  refusal: ParseError | undefined;
+  refusal: AzaJsonParseError | undefined;
   limit: Limit | undefined;
   stopped: number | undefined;
   errorsLimit: Limit | undefined;
-  deferred: ParseError["at"] | undefined;
+  deferred: AzaJsonParseError["at"] | undefined;
 };
 
 const newScope = (): Scope => ({
@@ -47,7 +47,7 @@ const newScope = (): Scope => ({
 const NO_FACTS = { refusal: undefined, limit: undefined };
 
 /** What decides a value's outcome instead of success. See `verdictAt` for which wins. */
-export type Verdict = Limit | Extract<ParseFailure, { kind: "policy-refused" }>;
+export type Verdict = Limit | Extract<AzaJsonParseFailure, { kind: "policy-refused" }>;
 
 /**
  * Owns scanner errors, their budgets, the verdict on each top-level value, and the Builder whose
@@ -65,7 +65,7 @@ export class ScanDiagnostics {
    * root changes them — every rewind scope belongs to it — so `finish` hands them to the root's
    * record and starts the next root clean.
    */
-  private openRefusal: ParseError | undefined;
+  private openRefusal: AzaJsonParseError | undefined;
   private openLimit: Limit | undefined;
   /** Every finished root not yet released, with its verdict facts. */
   readonly ledger = new RootLog<FinishedRoot>();
@@ -97,7 +97,7 @@ export class ScanDiagnostics {
    * prose, its errors leave with it; once it shows a mark of data or is accepted, the stop lands.
    * Reading an undecided candidate is still one linear pass over input already held.
    */
-  private deferred: ParseError["at"] | undefined;
+  private deferred: AzaJsonParseError["at"] | undefined;
   /** A buffer or scalar bound refused to hold more input: the scan is over for good. */
   terminalFailure: Limit | undefined;
   /**
@@ -153,23 +153,34 @@ export class ScanDiagnostics {
    * was asked for and the cap allows. `invalid-utf8` decides nothing: the bytes were recovered with
    * replacement characters, which is a repair of the source rather than a refusal of it.
    */
-  record(error: Omit<ParseError, "path" | "valueIndex">): ParseError | undefined {
+  record(error: Omit<AzaJsonParseError, "path" | "valueIndex">): AzaJsonParseError | undefined {
     const valueIndex = this.countError(error.at);
     if (valueIndex === undefined) return undefined;
-    const entry: ParseError = { ...error, path: Object.freeze(this.build.path()), valueIndex };
     if (error.kind === "depth-budget") {
       this.openLimit ??= this.limit("depth", this.opts.maxDepth, error.at);
-    } else if (error.kind !== "invalid-utf8") {
-      this.openRefusal ??= entry;
     }
+    const refusal =
+      error.kind !== "depth-budget" &&
+      error.kind !== "invalid-utf8" &&
+      this.openRefusal === undefined;
     const report = this.report;
-    if (report === undefined || !this.build.inScope || !report.countError()) return undefined;
-    report.errors.push(entry);
+    const retainedReport =
+      report !== undefined && this.build.inScope && report.countError() ? report : undefined;
+    // Counts and limits need no path. Only the first refusal and retained report detail do.
+    if (!refusal && retainedReport === undefined) return undefined;
+    const entry: AzaJsonParseError = {
+      ...error,
+      path: Object.freeze(this.build.path()),
+      valueIndex,
+    };
+    if (refusal) this.openRefusal = entry;
+    if (retainedReport === undefined) return undefined;
+    retainedReport.errors.push(entry);
     return entry;
   }
 
   // Budget and rewind state are required even when no diagnostic entry will survive.
-  private countError(at: ParseError["at"]): number | undefined {
+  private countError(at: AzaJsonParseError["at"]): number | undefined {
     // Closed once the budget is spent, even while its stop waits for the candidate to show a mark
     // (`deferred`): an accepted candidate stops at that point as if it never waited, and a rejected
     // one takes its errors back anyway. Counting on would report the unclosed string of
@@ -194,11 +205,11 @@ export class ScanDiagnostics {
     return valueIndex;
   }
 
-  fail(kind: ErrorKind, at: number, refused?: SwitchableRepair): void {
+  fail(kind: AzaJsonErrorKind, at: number, refused?: AzaJsonSwitchableRepair): void {
     this.record(this.source.locate(kind, at, refused));
   }
 
-  private exhaust(valueIndex: number, at: ParseError["at"]): void {
+  private exhaust(valueIndex: number, at: AzaJsonParseError["at"]): void {
     this.deferred = undefined;
     this.exhausted = true;
     this.stoppedAt = valueIndex;
@@ -242,7 +253,7 @@ export class ScanDiagnostics {
    */
   nestOpenRoot(): void {
     const index = this.build.completed;
-    const entries = new Set<{ path: SourcePath; readonly valueIndex: number }>();
+    const entries = new Set<{ path: AzaJsonSourcePath; readonly valueIndex: number }>();
     for (const log of [this.report?.repairs.items, this.report?.errors.items]) {
       for (let i = (log?.length ?? 0) - 1; i >= 0; i--) {
         const entry = log?.[i];
@@ -340,7 +351,7 @@ export class ScanDiagnostics {
     this.stoppedAt = this.build.completed;
   }
 
-  private limit(resource: Limit["resource"], limit: number, at: ParseError["at"]): Limit {
+  private limit(resource: Limit["resource"], limit: number, at: AzaJsonParseError["at"]): Limit {
     return { kind: "limit-reached", resource, limit, at };
   }
 
@@ -348,7 +359,7 @@ export class ScanDiagnostics {
    * Closes the open root: its record joins the ledger with both halves of its books, so every later
    * read of it comes from one place, and the next root starts with clean counters.
    */
-  finishRoot(start: number, end: number, cut: Cut | undefined): void {
+  finishRoot(start: number, end: number, cut: AzaJsonCut | undefined): void {
     this.ledger.push({
       cut,
       valueIndex: this.build.completed,
@@ -366,7 +377,7 @@ export class ScanDiagnostics {
   }
 
   /** Errors charged against a key still being read; see {@link keyRead}. */
-  private readonly keyErrors: ParseError[] = [];
+  private readonly keyErrors: AzaJsonParseError[] = [];
 
   /** A malformed UTF-8 sequence at absolute `at`; `inKey` while the scanner is reading a key. */
   malformedUtf8(at: number, inKey: boolean): void {

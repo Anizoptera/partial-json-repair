@@ -3,7 +3,7 @@
 import type { RootInfo } from "./builder";
 import type { Tally } from "./report";
 import type { Limit } from "./scan-diagnostics";
-import type { Cut, ParseError } from "./types";
+import type { AzaJsonCut, AzaJsonLimited, AzaJsonParseError } from "./types";
 
 /**
  * What a reader needs about a root after the scan has moved past it: the value, where it sat, its
@@ -17,12 +17,14 @@ export type FinishedRoot = {
   span: { readonly start: number; readonly end: number; readonly from?: number };
   /** Only when a root filter (`objectOnly`, `requiredKeys`) needs it. */
   info: RootInfo | undefined;
-  refusal: ParseError | undefined;
+  refusal: AzaJsonParseError | undefined;
   limit: Limit | undefined;
   /** Only when a report was asked for. */
   tally: Tally | undefined;
   /** Where the source ended inside the root; `undefined` when the source finished it. */
-  cut: Cut | undefined;
+  cut: AzaJsonCut | undefined;
+  /** The limit cuts inside the root; `undefined` when none fired. */
+  limited: readonly AzaJsonLimited[] | undefined;
 };
 
 /**

@@ -1,7 +1,98 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { expect, it } from "vitest";
-import { createStreamParser, diagnostics, parseStream, select } from "../src/index";
+import { createStreamParser, diagnostics, parseStream, select, streamPacing } from "../src/index";
+
+it("keeps unread selected matches when cancellation follows the first delivery", async () => {
+  const stop = new AbortController();
+  const call = parseStream(['{"a":1,"b":2}\n'], {
+    select: select([["a"], ["b"]]),
+    signal: stop.signal,
+    diagnostics,
+  });
+  try {
+    const first = await call.next();
+    expect(first.done).toBe(false);
+    if (first.done === true || !first.value.ok) throw new Error("missing first selected match");
+    expect(first.value.value.path).toEqual(["a"]);
+    stop.abort("stop");
+    const next = await call.next();
+    if (next.done === true || next.value.ok || next.value.failure.kind !== "aborted")
+      throw new Error("missing cancellation");
+    expect(next.value.failure.recovered).toEqual({
+      value: [
+        {
+          value: 2,
+          path: ["b"],
+          valueIndex: 0,
+          selectors: [1],
+          span: {
+            start: { chunk: 0, offset: 11, unit: "utf16" },
+            end: { chunk: 0, offset: 12, unit: "utf16" },
+          },
+        },
+      ],
+      complete: true,
+    });
+    expect(next.value.diagnostics).toEqual(first.value.diagnostics);
+  } finally {
+    await call.close();
+  }
+});
+
+it("does not finalize an unfinished number when host scheduling fails", async () => {
+  // The first scanner slice ends inside 123; a stopped operation has no evidence that 1 is final.
+  const input = '{"ready":true,"id":'.padEnd(511, " ") + "123}";
+  const cause = new Error("host scheduling stopped");
+  const original = globalThis.setImmediate;
+  let released = false;
+  function* source() {
+    try {
+      yield input;
+      throw new Error("read past the stopped slice");
+    } finally {
+      released = true;
+    }
+  }
+  const stream = parseStream(source(), {
+    pacing: streamPacing({ workMilliseconds: Number.MIN_VALUE }),
+  });
+  try {
+    globalThis.setImmediate = Object.assign(() => {
+      throw cause;
+    }, original);
+    const outcomes = [];
+    for await (const outcome of stream) outcomes.push(outcome);
+    expect(outcomes).toEqual([
+      {
+        ok: false,
+        failure: {
+          kind: "scheduling-failed",
+          cause,
+          recovered: {
+            value: { ready: true },
+            complete: false,
+            cut: { kind: "missing", path: ["id"], text: "1" },
+          },
+        },
+      },
+    ]);
+    expect(released).toBe(true);
+  } finally {
+    globalThis.setImmediate = original;
+    await stream.close();
+  }
+  const resumed = parseStream([input], {
+    pacing: streamPacing({ workMilliseconds: Number.MIN_VALUE }),
+  });
+  try {
+    const outcomes = [];
+    for await (const outcome of resumed) outcomes.push(outcome);
+    expect(outcomes).toMatchObject([{ ok: true, value: { ready: true, id: 123 } }]);
+  } finally {
+    await resumed.close();
+  }
+});
 
 it.each([
   { name: "object member", input: '{"content":"par', value: { content: "par" }, path: ["content"] },
@@ -157,7 +248,7 @@ it("keeps the fallback report across manual feed drains", () => {
 });
 
 it("charges the filtered fallback while building the next root", () => {
-  const parser = createStreamParser({ requiredKeys: ["id"], maxRetained: 16 });
+  const parser = createStreamParser({ requiredKeys: ["id"], failFast: true, maxRetained: 16 });
   try {
     expect([...parser.feed('{"a":"12345678"} ')]).toEqual([]);
     expect([...parser.feed('{"id":"12345678"}')]).toMatchObject([

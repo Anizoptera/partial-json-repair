@@ -6,11 +6,11 @@
  * receiver drag the planner into apps that keep the worker asset without calling any verb.
  */
 
-import type { ExecutionUnavailableFailure } from "./async-operation";
+import type { AzaJsonExecutionUnavailableFailure } from "./async-operation";
 
 export const unavailable = (
-  reason: ExecutionUnavailableFailure["reason"],
-): ExecutionUnavailableFailure => ({
+  reason: AzaJsonExecutionUnavailableFailure["reason"],
+): AzaJsonExecutionUnavailableFailure => ({
   kind: "execution-unavailable",
   execution: "worker",
   reason,

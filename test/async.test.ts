@@ -40,9 +40,9 @@ import {
   ANY,
   STRICT,
 } from "../src/index";
-import type { AsyncExecution } from "../src/async";
-import type { StopSignal } from "../src/stop-signal";
-import type { Match } from "../src/types";
+import type { AzaJsonAsyncExecution } from "../src/async";
+import type { AzaJsonStopSignal } from "../src/stop-signal";
+import type { AzaJsonMatch } from "../src/types";
 import { configurationCause, rejectedCause } from "./configuration-error";
 
 const collect = async <T>(source: AsyncIterable<T>): Promise<T[]> => {
@@ -155,7 +155,11 @@ it("keeps continuing roots nonterminal under an inherited terminal flag", async 
     );
     expect(outcomes).toEqual([expected, expected]);
     const stopped = [
-      ...wholeOperation(manySteps, '{"a":{"b":1}}', resolveOptions({ maxDepth: 1 })),
+      ...wholeOperation(
+        manySteps,
+        '{"a":{"b":1}}',
+        resolveOptions({ maxDepth: 1, failFast: true }),
+      ),
     ];
     expect(stopped.filter((step) => step.kind === "item").map((step) => step.terminal)).toEqual([
       true,
@@ -297,7 +301,7 @@ const refusalKinds = async (input: unknown): Promise<unknown[]> => {
 
 // A signal that turns aborted on its next read after `after` reads lands the stop at a chosen
 // checkpoint without timers. `after` is calibrated by counting reads on a run that never aborts.
-const abortsAfter = (after: number, reason: string): StopSignal => {
+const abortsAfter = (after: number, reason: string): AzaJsonStopSignal => {
   let reads = 0;
   return {
     get aborted() {
@@ -306,7 +310,7 @@ const abortsAfter = (after: number, reason: string): StopSignal => {
     reason,
   };
 };
-const readsOf = async (run: (signal: StopSignal) => Promise<unknown>): Promise<number> => {
+const readsOf = async (run: (signal: AzaJsonStopSignal) => Promise<unknown>): Promise<number> => {
   let reads = 0;
   await run({
     get aborted() {
@@ -330,11 +334,11 @@ const withFixedCostClock = async (run: () => Promise<void>): Promise<void> => {
   }
 };
 
-const sliceReads = (input: string, execution: AsyncExecution): Promise<number> =>
+const sliceReads = (input: string, execution: AzaJsonAsyncExecution): Promise<number> =>
   readsOf((signal) => parseAsync(input, { execution, signal }));
 
 /** What an always-aborted signal saw of one call: its reads, its subscriptions, and the outcome. */
-const alreadyAborted = async (input: string, execution: AsyncExecution) => {
+const alreadyAborted = async (input: string, execution: AzaJsonAsyncExecution) => {
   let reads = 0;
   let subscriptions = 0;
   const signal = {
@@ -389,7 +393,7 @@ describe("whole-input async entry", () => {
         if (typeof partial !== "object" || partial === null)
           throw new Error("missing built object");
         const tail: unknown = Reflect.get(partial, "tail");
-        if (typeof tail !== "string") throw new Error("missing decoded string prefix");
+        if (typeof tail !== "string") throw new TypeError("missing decoded string prefix");
         expect(tail.length).toBeGreaterThan(0);
         expect(tail.length).toBeLessThan(length);
         expect(tail).toBe("x".repeat(tail.length));
@@ -492,7 +496,7 @@ describe("whole-input async entry", () => {
         const recovery = item.failure.recovered?.value;
         if (Array.isArray(recovery)) {
           unread = recovery.length;
-          for (const match of recovery as Match[]) values.push(match.value);
+          for (const match of recovery as AzaJsonMatch[]) values.push(match.value);
           expect(item.failure.recovered?.complete).toBe(true);
         }
       }
@@ -627,7 +631,7 @@ describe("whole-input async entry", () => {
       const parser = initAsyncParser({
         execution: auto,
         signal: task.signal,
-        ...(exit === "limit" ? { maxDepth: 1 } : {}),
+        ...(exit === "limit" ? { maxDepth: 1, failFast: true } : {}),
       });
       const values = parseManyAsync('{"a":1} {"b":{"c":2}}', parser, { signal: local.signal });
       try {
@@ -969,7 +973,7 @@ describe("whole-input async entry", () => {
       reason: "execution",
     });
     const configured = initAsyncParser({ execution: auto });
-    const badDepth = { kind: "invalid-options", field: "maxDepth", reason: "positive-integer" };
+    const badDepth = { kind: "invalid-options", field: "maxDepth", reason: "limit" };
     expect(await rejectedCause(parseAsync("{}", configured, { maxDepth: 0 }))).toEqual(badDepth);
     expect(configurationCause(() => parseManyAsync("{}", configured, { maxDepth: 0 }))).toEqual(
       badDepth,

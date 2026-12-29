@@ -17,6 +17,7 @@ import { stoppedViewMemoryProbe } from "../test/resource-recovery-probe";
 import { textCopySafetyProbe } from "../test/text-copy-safety-probe";
 import { metricsMemoryProbe } from "../test/metrics-memory-probe";
 import { closedReaderMemoryProbe } from "../test/whole-reader-memory-probe";
+import { transferPacketMemoryProbe } from "../test/transfer-memory-probe";
 
 export type MemoryProbe = {
   start(width: number, retain: boolean): Promise<void>;
@@ -62,6 +63,7 @@ export const checkConsumerMemory = (
 ): void => {
   // Force collection through installed imports; workspace code cannot prove shipped ownership.
   run("bun", ["--eval", startupWaiterMemoryProbe("partial-json-repair/async")], extracted);
+  run("bun", ["--eval", transferPacketMemoryProbe("partial-json-repair")], extracted);
   run(
     "node",
     ["--expose-gc", "--input-type=module", "--eval", closedReaderMemoryProbe("./dist", "node")],

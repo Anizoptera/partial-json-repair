@@ -32,6 +32,12 @@ smaller complete consumer preserves these obligations; speed and memory need the
 
 ### Async admission and iteration cost
 
+Separate host cooperation from preview publication: callbacks need opportunities to run even when no update is worth sending, while each published snapshot can cause copying, serialization, network traffic and rendering. The UI work target is 3 ms to leave space within a 4 ms frame; its publication interval is 4 ms. The network preset keeps that work target and publishes at 32 ms, with an immediate first preview and immediate completed results. Larger work budgets remain explicit configuration; slower network publication does not establish a benefit from delaying unrelated host work.
+
+Packed public-route probes on Node 26.13.0, Bun 1.4.4, Chromium 156 and native WebKit varied work budgets, text/byte chunks, strings and wide arrays; separate-process loopback HTTP probes varied publication intervals with ready and live sources. Short sampling windows mostly failed convergence, and loopback is not a WAN, so these observations do not establish a throughput ranking or a universal optimum. Longer publication intervals reduced full-snapshot traffic on the measured inputs; smaller work budgets did not eliminate wide-array pauses on Bun/WebKit. Revisit the defaults when a complete changed-content route or a distinguishing caller workload changes those costs; retain responsiveness misses rather than claiming hard frame bounds.
+
+Choose network publication cadence by snapshot construction, transfer planning and consumer work, not wire bytes alone. Delta encoding already suppresses unchanged payloads; coalescing still avoids repeated copies of open containers. Ready/live text and byte loopback routes with direct and cloning consumers preserve useful partial readings under both presets, while the network preset reduces published array volume on the larger inputs. Keep the existing independent work budget and publication controls; these measurements do not justify a new default.
+
 Keep serial admission and direct cooperative iteration so resumed callers share the host-task budget
 without a forwarding generator for every delivered root. A shared wake-all wait grants each queued
 caller another scanner quantum; explicit queue storage adds another ownership mechanism. The native
@@ -220,6 +226,14 @@ A same-thread abort callback cannot run while a synchronous scan owns that threa
 yielding between calls; it does not enforce a wall-clock deadline inside one call. A worker,
 cooperative checkpoints with scheduling, or shared cancellation state changes those conditions.
 
+Compare cancellation outcomes independently of timing-dependent progress. An immediate abort can precede the first recovered node or follow it; validate any available recovery against the input, but require a progress signal before comparing whether recovery exists.
+
+Keep Rust's public verbs separate from the reader state they drive. Resumable repair output must share the direct-call projection, preserve borrowed unchanged source and retain the recovered value on cancellation; preparing output must neither reparse input nor change recovered data or its completion.
+
+Retain decoded selected matches until repaired output completes: cancellation must return those original values and paths without reparsing unfinished output. Ordinary operations and host transports must drive the same repair continuation so the transport cannot hide an indivisible output pass.
+
+An empty edit log does not prove repaired bytes can be borrowed: malformed UTF-8 still produces replacement text. Validate unchanged source once, lend it when valid, and send owned replacement output through the same continuation as edited text; borrowed UTF-8 validation remains separate decoding work.
+
 Cancellation must stop buffered deliveries too: a second value may already be available without
 another source read. Calling `return()` cannot preempt an arbitrary producer's pending `await`;
 the adapter needs producer cooperation to settle that read and acknowledge its cleanup.
@@ -405,7 +419,7 @@ API should imply that confidence authenticates data or validates an application 
 
 Measured: repairing `prefix {"a":1,} suffix` returns only `{"a":1}`. It does not preserve the
 surrounding document. `repair('{"a":NaN}', {allowJavaScript:true})` returns `{"a":null}` and reports
-`js-literal` at `["a"]`. The HLD specifies repaired candidate text, preserved source where no edit
+`non-json-literal` at `["a"]`. The HLD specifies repaired candidate text, preserved source where no edit
 is needed, and `null` in place of a value JSON cannot spell, so `repair` fails exactly when `parse` fails.
 
 Preserving exact numeric spelling in text and returning an approximate host number can both be
@@ -460,19 +474,22 @@ text the gate's grammar work repeats what `JSON.parse` validates. Both routes ar
 scanner's outcome by `test/pre-scan.test.ts`. `repair` keeps its byte edits and uses only the
 whole-text attempt, because the gate's text drops source whitespace the edits keep.
 
-Measured with `bun bench/whole-routes.ts` on an M4 Max at machine load 40-47 from unrelated
-processes, Bun 1.4.2 and Node 24, records of 40 KB to 1.4 MB, shipped `parse` against the scanner
-alone:
+Measured with `bun bench/whole-routes.ts` on an M4 Max at machine load 5-9 from unrelated
+processes, Bun 1.4.5 and Node 24 and 26, records of 40 KB to 1.4 MB, shipped `parse` against the
+scanner alone (the low end of each range is Node, the high end Bun):
 
-- complete JSON, pretty or compact: 3.9-7.6x faster;
-- cut off mid-stream: 2.7-4.8x;
-- trailing commas: 2.6-4.8x;
-- a comment before the root, damage the gate declines early: parity (the gate declines a comment
-  outside the root container rather than imitating the scanner there);
-- **damage late in text ending with a closer: 0.71-0.83x, the one loss.** `JSON.parse` and the gate
-  each read up to the damage before giving up, and the scanner then reads it all. Any speculative
-  route pays one read when it cannot serve; this class is where that read is longest. Damage an LLM
-  makes tends to repeat from the first record, which the early class covers.
+- complete JSON, pretty or compact: 4.9-17x faster;
+- cut off mid-stream: 3.3-9.6x;
+- trailing commas: 3.4-9.6x;
+- damage the gate declines early: 3.5-9.5x;
+- a comment before the root: 2.5-5.1x (the gate declines a comment outside the root container
+  rather than imitating the scanner there);
+- **damage late in text ending with a closer: 2.5-7.6x, the narrowest margin.** `JSON.parse` and
+  the gate each read up to the damage before giving up, and the scanner then reads it all. Any
+  speculative route pays one read when it cannot serve; this class is where that read is longest.
+  An earlier scanner made this class a loss (0.71-0.83x on Bun 1.4.2 and Node 24); the route
+  choice does not depend on it staying a win, since damage an LLM makes tends to repeat from the
+  first record, which the early class covers.
 
 Rejected:
 
@@ -736,6 +753,142 @@ Why: the readonly-callback counterexample permits corruption. This allows protec
 representations; it does not require copying. An explicitly unsafe raw view is the alternative,
 trading enforceable isolation for less mediation and placing lifetime and mutation duties on callers.
 
+### Structured transfer values
+
+Structured transfer must encode recovered values without JSON's silent scalar conversions or recursion over input depth. Use a flat node table inside changed-value payloads: explicit scalar kinds preserve undefined, non-finite numbers, signed zero and exact-number spelling; local references preserve shared values without repeated ancestor paths. Keep this value codec separate from update framing and parsing. Ordinary JSON serialization loses those scalar distinctions, while structured clone alone supplies no network representation.
+
+Rust snapshots are owned trees, so addresses cannot identify a branch moved between readings. A Rust sender must preserve unchanged payloads through these corrections without keeping history beyond the preceding reading or introducing shared containers that later changes update together.
+
+Match fresh owned subtrees by bottom-up structural interning across the preceding and current reading. Borrow scalar content while comparing, use child identifiers for containers, and retain linked parent locations rather than copying a path at every node. This gives moved owned subtrees an exact comparison without probabilistic hash equality, full-value serialization or scanning every prior subtree for each new member; discard the comparison index after producing the update. JavaScript selects subtree indexing only when deferred replacements need it; scalar-only changes use the cheaper scalar index, and appends need neither. Cyclic containers keep identity-based planning and scalar reuse rather than receiving an unproved structural identity; explicit links and independent copies preserve the requested sharing.
+
+Encode text corrections as ordered `[start, deleteCount, insert]` edits in UTF-16 units against the preceding string. Retain the gaps between edits, so corrections at the beginning or in separate places never resend their unchanged intervals. Apply validated edits in one forward pass before publishing; overlapping or out-of-range edits fail atomically. Native prefix checks handle appends and truncation without a diff frontier. Other corrections use bidirectional shortest-edit frontiers and an explicit range stack, preserving matching intervals without a quadratic backtracking history or recursion over text length. Generic readings still require comparing old content; source-aware incremental transfer needs change information from the producer to remove that work.
+
+Charge sender planning to the shared cooperative work budget even when it runs inside a source adapter. Long text comparisons need resumable checkpoints so queued cancellation can release the producer before publishing the correction. Compare matching edges in bounded native string blocks, then inspect only the mismatching block by UTF-16 unit: whole-string binary searches lose bounded checkpoints, while per-unit scans pay JavaScript comparison costs for retained content. Keep one source pull and one planner, release suspended planner state on close, and reuse the existing host-turn scheduler rather than adding a timer or pump. Discard a source read that settles after closure before inspecting its value; late work must not recreate released encoder state.
+
+Transfer only recovered values. Keep parser errors, repair reports, source positions and completion metadata on the producer; provide no metadata-transfer option. Backend error handling must not require serializing a cause or sending metadata to a client; preserve available recovered data independently of that error handling.
+
+Release the internal transport generator after close or terminal iteration while preserving cleanup acknowledgement and requested recovery separately. Native generator completion alone does not release its last awaited chunk on every host. Collect outside the resumed consumer frame and require a held-packet control; distinguish retaining a closed handle from dropping it before attributing storage to the library.
+
+Provide `encodeUpdateBytes(source, onFailure, options?)` for networking callers that need bytes rather than result envelopes. Require local failure handling so an HTTP body never silently drops a backend failure or serializes it to clients. Return an ordinary async byte iterator: Fetch responses use `ReadableStream.from`, and Node pipelines use `Readable.from`, preserving native backpressure without a framework dependency or DOM types in package declarations. The Web-stream bridge avoids Node's direct async-iterator Response cancellation defect. Iterator return must close the encoder immediately, including while its next input is pending; handler failures must release it too.
+
+Keep the wire version independent of package versions. The stream header identifies the format, and receipt rejects an unsupported header before applying updates. An unreleased format has no compatibility contract: replace it and update both senders, both receivers and their shared cases together. Support one current format without negotiation, a codec registry or legacy implementations. Compatibility and migration apply only to formats exposed by prior published releases; an internal version label alone preserves nothing.
+
+Keep framework integration outside the codec. Fetch handlers return a native byte Response; Node HTTP handlers use a native stream pipeline. Qualify those compositions over actual HTTP through native servers, Elysia, Hono and Fastify, including a source read pending when the client disconnects. An in-memory handler check cannot establish socket cancellation or producer release.
+
+Exercise each server's direct body interface: Fastify sends a Node readable, native Node uses a pipeline, and Fetch servers return a Web-stream Response. The Fetch bridge used for raw request recovery cannot substitute for testing those outgoing byte APIs.
+
+Keep Fetch bridges from replacing the host's Request and Response globals. Their lightweight wrappers can break Bun's native response handling and other Node adapters' captured primitives, so starting one server must not change what another server receives.
+
+Encode update operations as tuples and each path as its shared-prefix length with the preceding wire path followed by changed segments. Retain only that preceding path, not a growing dictionary: repeated updates to a deeply nested field then resend neither operation field names nor its ancestors. Keep this wire compression separate from change planning and atomic application; an invalid prefix or operation stops receipt without publishing a partial revision. Value payloads retain the lossless flat codec. Update frames carry their sequence and changes; terminal frames carry only their sequence, so their arity identifies them without repeated kind labels.
+
+Forward already encoded frames as whole chunks rather than splitting them at parser checkpoints. Their bytes are already materialized, and receipt cannot publish an incomplete frame, so splitting only adds byte views and byte-body deliveries. Keep bounded scanner slices for drivers that actually parse or decode input; transport cancellation and source ownership remain shared.
+
+Compact framing adds optional codec code in exchange for avoiding repeated path spelling and parsing on each update. Keep that cost confined to transfer consumers and measure their complete graphs and behavior before refreshing size references; an older, smaller codec is not the same capability. Revisit this trade-off if callers primarily need one final value rather than progressive updates.
+
+Qualify transfer with the actual TypeScript and Rust codecs in all sender/receiver combinations, using shared cases selected by wire version rather than duplicated language-specific expectations. Each supported version must traverse both same-language and both cross-language pairs; same-language round trips alone can hide matching encoder and decoder defects. Keep version registration in the interoperability runner, not a production multi-version registry.
+
+Decode wire tuples only after parsing a complete JSON frame. JSON arrays have dense own elements, so arity and element types establish field presence without repeating own-property checks at that private boundary. Keep full own-property validation in the applier, which also accepts internally supplied change objects.
+
+Rust receipt lends the applied graph until the next read; request a detached snapshot explicitly. Borrowing prevents a retained view from changing without copying every update. Keep aliases, cycles and sparse arrays in the transfer graph rather than coercing them into Rust's owned JSON tree. Stage changed containers before publication, reclaim detached nodes, and materialize text edits after obsolete references are released so ordinary append updates reuse their text buffer. A malformed frame must leave the preceding graph intact.
+
+Copying a prior subtree must create independent container identities throughout that copy while preserving its internal aliases and cycles. A shallow copy invents aliases between distinct nested values; explicit links, rather than copied child references, represent sharing with another branch. Reuse immutable scalar storage and traverse containers iteratively.
+
+Reuse prior scalar content by value when its location changes, including inside newly allocated subtrees. Build its location index only when a changed scalar needs lookup, traverse the preceding reading once without following accessors, and discard the index after that update. Preserve signed zero and exact-number spelling; an object identity map alone cannot recognize freshly recovered text. Append-only strings retain their direct prefix path without building the index.
+
+Protect JavaScript receipt with native frozen containers so ordinary values remain usable with structured clone and message passing. Freeze newly owned containers only after all frame edits and identity links land; never revisit the unchanged graph, and never freeze the encoder's private baseline. Proxy protection cannot serve these native consumer APIs.
+
+Do not publish an unchanged value merely because its source completion changed; refresh source-reference locations so later moves still reuse the preceding reading. Object member order is observable through entry conversion: rebuilding only changed fields cannot insert a newly ordered key before an existing one. Reinsert the affected suffix with prior-reading copies, preserving content and the existing wire grammar instead of retransmitting its values.
+
+Visit retained locations before newly replaced subtrees so existing content remains reusable, but apply those replacements in source order. A replacement stack reverses simultaneously added members; use a queue without shifting its remaining entries.
+
+Keep Rust preview work budgets separate from publication intervals. A standard-clock build can batch scanner checkpoints within its work budget; a clockless build keeps checkpoint-based cooperation. An application-supplied timer future must own idle publication waits, because the core cannot choose an executor or create a timer thread. Delay snapshot creation rather than queueing already copied previews, and drop the pending timer with the stream. Show a closed candidate held for lookahead immediately: its input is available even though the next source chunk is not.
+
+### Caller-declared normalization
+
+Rust normalization borrows typed rule links and source readings, then returns owned values with canonical pending paths. Borrowing the rule graph avoids a recursive configuration clone or destructor; explicit traversal frames avoid host-stack dependence. Missing values use `Option`, preserving actual `Undefined` as data. Completed parser outcomes, failed recovery and normalized results feed the same executor; source cuts are remapped once into canonical completion before aliases or merges change paths.
+
+Repeated canonical Rust field declarations follow ordinary object replacement: the last mapping wins at the first key position. Schedule only that mapping, because evaluating an overwritten one can leave a stale withheld marker on a completed replacement.
+
+A mapped unfinished numeric token is absent even if whole-input recovery carries its provisional number. A copied container may retain that source data under a withheld descendant path, but selecting that descendant must withhold it and continue to any completed fallback. Completion, not presence in the recovered tree, determines eligibility.
+
+Array positions supplied through completion metadata must not overflow an index calculation or force an unrepresentable allocation. Report an array-capacity issue at that position, retain its withheld path and continue other mappings; use checked arithmetic and the allocator's actual refusal, never an arbitrary library limit.
+
+Rust scalar conversion chains preserve the original selected value on any failed step. Numeric conversion must identify one unambiguous number without dropping source characters or losing precision, sharing recognition and fidelity across languages; neither JSON conformance nor a host-only spelling decides acceptance. Trim uses the recovery grammar's whitespace set, and lowercase preserves lone UTF-16 surrogates by casing valid runs between them. A numeric string waits for token completion, while explicit text cleanup can expose growing content.
+
+Accept the added recognition code for completed numeric spellings in normalization: JSON-only acceptance forces callers to preprocess useful values, while importing the recovery scanner would retain unrelated capabilities. Keep whole-string validation, exact magnitudes and failed source preservation in the numeric conversion owner. Its additional consumer bytes pay for that capability; preserve the size regression threshold and unrelated reference rows when recording this deliberate cost.
+
+Rust alternatives distinguish a usable mapped value from preserved data after that branch's own failure. A child field's issue does not reject its otherwise usable object. Try branches lazily, retain the first failed value if none works, and carry only the chosen branch's completion; rejected alternatives must not leave stale withheld markers on a completed fallback.
+
+Only significand digits determine whether a floating-point zero lost a nonzero value. Exponent digits cannot make a zero significand nonzero; preserve ordinary signed zero for those spellings and reserve exact-number recovery for actual overflow, underflow or precision loss.
+
+Arithmetic may use an exact-number leaf only when its decimal value equals a finite double exactly. Compare normalized decimal digits and scale with that double's full decimal expansion; derive its required precision from the remaining binary denominator after cancelling mantissa zero bits. This avoids both rounding through a shortest display spelling and expanding an arbitrary source exponent. Ordinary double arithmetic remains approximate, as in TypeScript.
+
+Rust rounding follows JavaScript's ties toward positive infinity, including negative zero, so the same mapping does not change across languages. Values at or above the double's integer-precision boundary already have no fractional bits; below it, conversion through an integer truncates exactly within range. Derive floor, ceiling and nearest rounding from that truncation without adding a math dependency to the `no_std` core.
+
+Configured Rust arithmetic borrows no source and validates finite endpoints once through constructors. Private bounds prevent reversed clamp or eligibility intervals; a separate scale accepts descending endpoints but requires distinct source endpoints. This keeps malformed configuration out of ordinary value recovery without making every normalization call return a configuration error. Eligibility rejects an out-of-range contributor before scaling; clamping instead would invent a plausible endpoint. Preserve exact configured scale endpoints and use halved differences or weighted interpolation when direct finite arithmetic overflows.
+
+Rust collections execute source-specific rules through the same continuation as alternatives, but retain every usable result at its accepted index. Rejected branches keep their issues without occupying an index or publishing pending paths. Accepted pending paths move under their collected index; a growing source keeps the collection or aggregate open. Apply explicit aggregate conversions to those usable contributors, preserving the collected array on failure.
+
+Joining a growing string array produces one revisable string, so its completion collapses to the output root; source item paths cannot describe a scalar. Keep string input unchanged, reject non-string array members without committing partial output, and borrow the separator from the reusable rule. Accumulate UTF-8 directly until UTF-16 content requires a lossless code-unit buffer, preserving lone surrogates without decoding and re-encoding ordinary text.
+
+Check token eligibility at each conversion step, against that step's current value. A collected mean may use available contributors, but joining unfinished text and then reading its digits must withhold the result. One typed deferred outcome from the conversion loop keeps that distinction identical for direct mappings and collections; testing only the initial input shape misses it.
+
+Record-entry conversion uses JavaScript property enumeration order in both languages: canonical array-index keys first in ascending order, then other keys in source order. This defines the requested array conversion without changing Rust's recovered object order. Entry keys are complete; only each entry's value inherits the source member's completion. Resolve those members through the existing completion trie rather than building another key registry.
+
+Literal split declarations own their separator list, so temporary string arrays remain convenient and rules can borrow one reusable declaration. Empty text alone splits UTF-16 code units; mixed empty alternatives are invalid because they cannot advance a literal match. Choose the earliest match and declaration order on ties. Use native UTF-8 splitting for a single nonempty UTF-8 separator; alternatives use forward-only KMP cursors with cached next matches, bounding repeated search by the input length per separator. Preserve UTF-16 units when either side needs them. A growing split keeps only its final piece open when prefixes are stable; contextual lowercase, joining or overlapping long alternatives keep every piece open because later input can move earlier boundaries.
+
+Domain lookup uses caller-declared exact string keys and scalar replacements, never application vocabulary or truthiness. A closed literal type forbids container and undefined replacements at construction; preserve false, zero, empty text and null as actual mapped values. Store one ordered lookup map, compare UTF-16 keys without decoding, and wait for the source token to finish before choosing a domain meaning. Keys and replacements may borrow different owners; shorten their loans to the declaration instead of copying configuration text. Missing keys retain the selected source with an unmapped-value issue.
+
+Keep successful internal conversion outcomes on a null prototype and read optional input and failed-result metadata only from own properties. An inherited `split` flag can bypass snapshot ownership, an inherited `entries` flag can discard completion, and an inherited `present: false` can erase source data. Prevent these states by construction instead of adding a separate guard at every successful-result metadata reader.
+
+Recover JSON-encoded fields through an imported `json` conversion, so ordinary normalization retains no parser. A growing source string feeds the existing stream parser without EOF; treating it as finished would publish `12` before `123` arrived. Finished strings use the ordinary whole-input engine. Keep decoded completion and typed recovery failures through composition; a refused decode exposes its available recovery with the cause, while ordinary failed conversions preserve the selected source. Publish the decoder's already-owned containers without copying them again. Already structured values need no decoding.
+
+Rust's imported `JSON` step carries an opaque reader function, so Cargo feature unification does not make ordinary normalization call or retain the JSON decoder. Keep decoded metadata behind an optional boxed list on the existing change record: ordinary conversions allocate no JSON report, repeated decoding retains each step's metadata, and failed recovery moves its value into output while the report keeps its typed cause and completion. Canonical pending paths, not the outer encoded string's cut, govern later conversions.
+
+Convert a record to `[key, value]` entries so existing item rules can map or format it without an expression language. Read only own data properties, retain values without stringifying containers, and remap completion to each entry's value slot. Explicit scalar `string` conversion can then compose with `collect` and `join`; exact numbers retain their digits and containers remain a typed conversion failure rather than becoming `[object Object]`. No formatting or entry conversion belongs in plain recovery.
+
+Choose a source's numeric interpretation before scaling it. An explicit `within` step accepts an inclusive finite range without changing the value; outside it, the chain fails atomically so `first` can try another interpretation or `collect` can omit that source. Clamping cannot do this job because it turns an ineligible value into an apparently valid endpoint. Preserve the original value and issue if no alternative succeeds; this is caller-declared normalization, never schema enforcement or a recovery default.
+
+Split label lists only on caller-declared literal separators, preserving empty entries and whitespace unless another rule trims them. Use the host split for one separator and cache each next match for several separators, so an absent delimiter is not searched over the same suffix repeatedly. With one separator or single-code-unit alternatives, completed segments may feed later conversions while the source string grows; its final segment remains open. A joined mutable input or multiple long separators cannot make that prefix guarantee: a later delimiter can swallow previously split pieces, so all segments remain open. Conversion failure still preserves the original value atomically. The conversion owns its new string array; publishing it must not copy it again.
+
+Read shared metadata from the original reading with an explicit root selector, even inside a selected wrapper or array item. Relative selectors keep their existing wrapper-first priority; a root alternative is visited once at its declared priority, not once per wrapper. Preserve its actual source path and completion, including withheld tokens. Reuse `first: [{ items: itemRule }, { collect: [itemRule] }]` for list-or-singleton input instead of adding another operator; select the containing field explicitly so missing input stays absent.
+
+Allow object fields to map a scalar or array through explicit current-value or indexed selectors. Publish the canonical object only when a declared field produces data; otherwise preserve the preferred source with its wrong-shape issue. A deferred field retains canonical completion without inventing a value. This uses existing selectors rather than adding a separate object-construction operator, and must not let a lower-priority wrapper override a present preferred scalar.
+
+Normalize recovered readings separately from parsing so application names and conversions never change source recovery. Ordered source paths choose aliases; object rules merge declared fields and array rules merge current candidates by index. Recompute from the current reading, rather than retaining earlier fields, because later parser corrections can retract them. Missing, null, false, zero and empty text remain distinct. Keep source completion separate from canonical open paths, and record selected source paths and conversions so callers can inspect how each output arose.
+
+Use plain rule data rather than schema extensions: schemas describe acceptable shapes, whereas alias priority, wrapper removal and index merging describe an application transformation. A rule tree avoids an expression language and caller callbacks. Start with real parser snapshots; conversion must wait for an open string to close, and failed conversions preserve their source value with an issue. A caller requiring identity-based array matching would invalidate index merging for that rule; it must not silently change the default interpretation.
+
+Infer object rules from `fields`, array rules from `items`, and value rules otherwise; repeating a kind adds no information. Keep explicit kinds accepted and reject contradictions. Accept a key directly in the ordered `from` list, reserving segment arrays for nested paths; dots remain literal key text. Accept one conversion directly, with a list only for a chain, and name argument-free conversions as `number` or `mean`. Resolve these forms once into the same internal rules so caller convenience adds no alternate execution path.
+
+Accept a normalized reading as input to another normalization without losing its canonical completion. Its original source cut cannot describe renamed or duplicated target fields; use its canonical open paths instead. Otherwise a growing string renamed from one field to another becomes a falsely complete number in the next call. Keep the single-cut input on its existing cursor path; build a shared-prefix completion tree only for composed readings with canonical open paths.
+
+Apply declared scalar conversions in order and commit their result only when every step succeeds. Numeric strings use shared recognition and fidelity rules, accepting useful nonstandard spellings when their meaning is unambiguous rather than rejecting them for conformance; lookup tables, source/target scale ranges, clamping, rounding, text joins and arithmetic means stay explicit caller data. Do not apply a conversion to unfinished scalar content. Preserve the original selected value when conversion fails, report the cause and target path, and never turn a failed conversion into a missing field or an invented default.
+
+Use `first` for ordered alternatives with different conversions, and `collect` to gather separately normalized sources before an aggregate conversion. A plain alias list cannot express either job: its first present value may have the wrong type or use another scale. Reuse ordinary rules inside both constructs and schedule them on the same iterative executor; do not recursively call normalization or copy each intermediate result again. `first` stops at the first present branch whose own shape or conversion succeeds; if none succeeds, preserve the first available failed value and its issue. Nested field issues do not reject an otherwise usable object. `collect` omits unusable branches while keeping their issues, and can aggregate the completed values available so far while reporting that its result remains open.
+
+An open calculated number is usable by a later arithmetic conversion: its contributing tokens are complete even though more contributors may arrive. Preserve its open state through that conversion. A source numeric token is different and remains withheld; an unfinished numeric string still waits for its closing quote. Blocking every open value would make an aggregate impossible to round in a later stage until the entire source ends.
+
+Carry canonical pending paths with an explicit `open` or `withheld` state through normalization. A copied container can still contain a provisional source number, so its value type and an open path cannot establish whether that number is usable. The original source cut cannot settle this after aliases or collection rebasing. Derived arithmetic remains open and usable; source tokens and deferred conversions remain withheld. Keep `open` as a derived path-only view rather than maintaining two completion records.
+
+Source alternatives, aggregates, completion-preserving composition and explicit text cleanup increase the normalization import's code size because ordinary aliases cannot choose a conversion by source, combine differently scaled values or preserve transformed partial fields. Keep that cost in normalization only: consumers that do not normalize must ship none of its executor, rule resolver, completion mapping or conversion code. The consumer matrix must measure the new operators through the packed package while preserving unrelated size references.
+
+Collection completion follows the accepted output index, not the source field name or the collection root alone. Otherwise a later item conversion can mistake a growing collected string for a completed number. Rebase open paths only for accepted entries; if an aggregate turns the collection into a scalar, keep only that scalar's open path. Failed aggregate conversion preserves the collection and its indexed completion.
+
+Child alternatives inherit the containing field's default source when neither rule names a source. A conversion-only alternative in `score` must read `score`, not the entire parent object. An explicit `from` on the composite selects the child's current input instead. Explicit child sources still resolve relative to that selected scope, so different-source alternatives need no repeated parent selection.
+
+Keep canonical open paths even when no value is publishable there. A withheld number or conversion leaves a missing member, not completed absence; later normalization must carry that distinction through aliases and array indexes without inserting undefined or placeholder data. Source traversal must follow completion through missing members separately from own data properties, and a present fallback still outranks a missing candidate.
+
+Stop ordinary value selection at its first present source, including false, zero, empty text and own undefined. Reading lower-priority aliases cannot change that result and needlessly repeats property lookups on every update. Keep full source traversal for field and array merges, and keep looking past withheld candidates because they are not values yet.
+
+Make label trimming and case normalization explicit reusable conversion steps. `trim` and locale-independent `lowercase` serve metadata and declared domain lookups; prose and code must keep their whitespace and case by default. These text steps may process growing strings while retaining completion, but a later numeric or lookup step in the same atomic chain still waits. When joining an open array into text, map completion to the resulting string instead of retaining nonexistent item paths.
+
+Resolve whether a conversion chain needs completed source content once with its immutable rule. Rechecking every step on each growing reading repeats a configuration decision; cached rule identity already owns the correct lifetime for it.
+
+Return primitive values and immutable exact numbers before creating graph-copy state. Only selected containers need alias tracking and traversal storage; scalar fields must not initialize that bookkeeping on every update. Classify the root and each child once, then copy only containers.
+
+Scaling must not fail merely because intermediate arithmetic overflows while the requested result is finite. Return a constant target directly and preserve configured endpoints. If the ratio overflows, try the finite slope first, then multiply before dividing if the slope also overflows. If a same-sign target cancels an overflowing extrapolation term, halve the target arithmetic before restoring its scale. A true non-finite result still preserves the source with a conversion issue. Keep these rare paths out of ordinary scale arithmetic.
+
 ### I-MIXED — Positions in mixed streams
 
 > For mixed text-and-byte streams, positions identify the original chunk and an offset in that chunk's own units.
@@ -807,7 +960,7 @@ retaining the full input.
 | --- | --- |
 | Buffer the token, then split it | Preserves output but still requires memory for the whole scalar. |
 | Send only a stable recovered prefix | A long hex prefix can become a decimal number or a string starting with `0x`; even the first output character is unsettled. |
-| Keep a bounded numeric summary | A later word suffix needs the original digits. Keeping them in a BigInt still uses storage that grows with the token. |
+| Keep a bounded numeric summary | Fixed-precision state can recover a rounded number, but cannot reconstruct the original spelling needed by a source-copy sink or a later word suffix. It cannot replace either fragment mode. |
 | Require exact-number mode | Preserves decimal spelling, but radix conversion and later string recovery still disagree at the first character. |
 | Send corrections or replacements | A direct pipe cannot retract bytes; file output needs buffering or seek/rewrite. Both add caller work. |
 | Spill or replay input | Moves storage and cleanup to another owner; live producers need not support replay, and portable storage is not part of this API. |
@@ -823,6 +976,42 @@ The deciding difference is consumer work: a source-copying sink can write each p
 text sink keeps its existing output without parsing JSON escapes. Neither must implement corrections.
 Revisit the second mode if recovered numeric fragments may preserve source spelling instead of
 normalized output; that would remove the incompatibility it addresses.
+
+#### Bounded ordinary numeric recovery
+
+Keep quoted decoding and its continuation state together, with bare-word and numeric recovery in the extending reader. Existing protected hooks supply streaming delivery without another reader object or callback context. Keep numeric token facts and separator admission together, while the lexical window retains source ownership and cursor movement. Preserve recovery unchanged across both ownership boundaries.
+
+Retract a dropped root's own repairs with its value, then record the retained cut. Its numeric conversion must not lower the next record's confidence, and chunk boundaries must not decide whether that stale report survives.
+
+Bound root scalar storage independently of candidacy. Retain the lexical evidence that distinguishes a numeric or literal root from prose, not its entire spelling; the same bounded value continuation used by members must preserve recoverable root numbers. A root whose value cannot fit is dropped whole with a retained cut and scanning continues, as for an oversized member. Judge the completed value as well as its source: radix-to-decimal conversion can expand exact output past a fitting source bound. Keeping the old terminal stop loses later records; accepting a fabricated prefix or treating discarded source as empty violates recovery. Candidate acceptance owns root-loss rejection so an absent value cannot be published as undefined; accept its shared code cost to keep candidacy and loss reporting in one mechanism.
+
+Recover radix integers from a bounded significant-bit prefix and bounded packed spelling after their source exceeds retained storage. The first binary64 significand bits, total bit length and whether omitted bits contain a one decide exact floating-point representability; redundant source zeros need no storage. Pack significant digits into hexadecimal for exact conversion so binary spelling cannot exceed the budget merely because its radix uses more characters than decimal output. Whole-token integer accumulation retains unbounded magnitude, while floating-point accumulation can silently round; neither satisfies recovery and ownership together. If exact decimal output no longer fits, drop that member and continue. The lexical scanner still decides syntax and policy before using the conversion. Accept this conversion's code cost in streaming consumers: omitting it loses recoverable radix values and later records, while ordinary whole-input parsing must exclude the continuation module.
+
+Keep numeric conversion state bounded without discarding a usable final number merely because its source spelling is long. A long fraction can round to a small value; discarding every token past the retained bound loses that value, while retaining its entire spelling defeats the bound.
+
+Accept the consumer code cost of continuing after a retained-token cut and identifying discarded source: stopping loses later records, while treating discarded spelling as empty hides damage. Keep the pending-limit projection in the stream reader and preserve missing-value semantics in schema and normalization projections. Record this required behavior in only the affected size-reference rows after the complete consumer matrix proves behavior and dependency boundaries; the regression threshold stays unchanged.
+
+Binary64 rounding boundaries have terminating decimal coefficients of bounded precision. A fixed-precision design must retain more significant digits than any such coefficient, the decimal scale and whether any discarded digit was nonzero. The prefix interval then contains no rounding boundary in its interior; a nonzero discarded tail chooses its interior rather than the prefix's potentially tied endpoint. Native conversion of that representative supplies the same rounded value. Signs, zero, overflow and underflow remain distinct.
+
+This does not reconstruct source spelling. Exact-number output still needs its canonical spelling within the caller's retained bound; a later word suffix needs the original text or a reported whole-member cut. Pending source omitted from a stopped or preview outcome must be explicit, never an apparently complete prefix. Source-fragment delivery keeps its existing mechanism because already delivered bytes cannot be withdrawn.
+
+An unfinished token whose source was discarded must reach the normal retained-cut writer at EOF: ordinary missing-item cleanup would hide the storage loss and leave stale pending-key paths in later diagnostics.
+
+Keep a numeric separator in input carry until its follower arrives or EOF settles it. Releasing it as numeric source would require rewinding into discarded input when the next character makes it word content.
+
+Accept the stream consumer's bounded-decimal conversion cost: stopping on long numeric source loses recoverable small values and later records. The rounding state belongs to ordinary recovery, not a caller opt-in; whole-input consumers must still remove it. Update only affected size-reference rows after packed behavior and dependency checks, without changing their regression threshold.
+
+Whole selected values and decoded numeric fragments need the same bounded conversion as ordinary values: selection changes delivery, not numeric meaning. Keep source-fragment draining separate because it owns already delivered spelling; a value-only continuation cannot replace those bytes.
+
+Apply the undecided-source bound inside a complete caller chunk too. If numeric source outgrows it before its follower settles the type, only bounded conversion state can supply the final value; borrowing the whole chunk must not make an unavailable exact spelling or numeric-to-word prefix recoverable only on that route.
+
+Bound report-entry cursors by the current root's start as well as the last delivered fragment. A root can finish without emitting any fragment; its repairs must not appear on a later root whose totals correctly exclude them.
+
+Drop a storage-cut member before selection can publish it. A decoder's empty internal placeholder is not recovered content and must never become an empty successful match. Retention cuts apply to selected whole values too; preserve later matches and report the discarded member instead of stopping at its prefix.
+
+Refund replaced final matches when they alone own the removed content; a built ancestor owns nested matches' storage instead. Count an outer selected subtree once, including its keys and descendants. Charging retired readings makes later valid replacements disappear even though the live content fits the bound.
+
+Charge unfinished numeric source while it is retained, but judge a completed number by its recovered value. A borrowed completed spelling can be long while its value fits; rejecting its source length after conversion becomes possible would make chunk boundaries change recovery, including fail-fast recovery.
 
 Source mode must classify tokens without constructing their recovered values. Its completion needs
 only `string`, `number`, `literal` or `missing`; exact and floating-point numbers share `number`.
@@ -1052,6 +1241,8 @@ contracts themselves live in `docs/API.md`; measurements cite their machine, run
 fragments })`, `skip(paths)`. Passing `true` is a compile error and a run-time `TypeError` naming the
 import. Everything is exported from the package root, plus the async entry HLD requires.
 
+Rust reporting follows the same ownership rule: the selected mode carries its report collectors. A shared enum dispatch would reference those collectors even from parsers that never request reports after Cargo unifies features. Opaque mode values keep one runtime-configurable parser without multiplying parser types; ordinary refusal construction stays separate because failed recovery needs it without a report. Compare both requested reports and unused-feature consumers before accepting this boundary.
+
 **Why.** A boolean leaves the feature's code reachable from `parse`, so no bundler can drop it: the
 feature is disabled at run time but present in every build. An imported value makes the feature's
 code reachable only through the caller's own import. Which options became values was decided by
@@ -1206,8 +1397,10 @@ a caller job that needs to hand the open copy to code that must not mutate it.
 
 **Decision.** `feed()` returns a lazy iterator. A later `feed`, `end` or `snapshot` first finishes an
 unread drain into a held queue; the next iteration read delivers held items before its own. Held
-items count toward `maxRetained`; past it the stream ends with `limit-reached` naming `unread`, after
-every held item. `break` still closes the stream.
+items count toward `maxRetained`; past it the oldest unread items are dropped and reported, and under
+`failFast` the stream ends with `limit-reached` naming `unread`, after every held item. `break` still
+closes the stream. Dropping and reporting beats failing by default: a failure ends all recovery for a
+caller who merely stopped reading.
 
 **Why**, by modelling the uses against four designs:
 
@@ -1216,10 +1409,10 @@ every held item. `break` still closes the stream.
 | UI over one root, snapshots only | ok | ok | ok | ok |
 | JSONL or selection consumer reading every iterator | ok | ok | ok | ok |
 | `feed()` ignored, values expected from `end()` | **silent loss** | ok | **silent loss** | ok |
-| Snapshot-only UI over endless JSONL | ok | **memory grows without limit** | ok | **typed failure that names the fix** |
+| Snapshot-only UI over endless JSONL | ok | **memory grows without limit** | ok | **oldest unread dropped and reported** (typed failure under `failFast`) |
 | One huge chunk processed item by item, with yields | ok | ok | **all items held at once** | ok |
 
-The bounded carry is the only design with no silent loss and no unbounded growth. Its failure tells
+The bounded carry is the only design with no silent loss and no unbounded growth. Its report tells
 the caller what to do: read the items `feed()` returns, or raise `maxRetained`. Its cost is one queue
 and accounting against an existing limit.
 
@@ -1296,7 +1489,7 @@ compares value, `complete`, `cut`, `ok` and failure kind with `Object.is` at the
 divergence is a pre-scan defect.
 
 **Routes and figures.** F14b: per input class on Bun and Node, from `bun bench/whole-routes.ts`,
-including the one losing class (damage late in text ending with a closer, 0.71-0.83x).
+including the narrowest class (damage late in text ending with a closer, 2.5-7.6x).
 
 **Overturn.** A route that diverges from the scanner on any input, or that measures no win on a
 runtime; that class then stays on the scanner there.

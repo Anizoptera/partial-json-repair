@@ -58,7 +58,7 @@ export function releaseInputs(value: unknown): ReleaseInputs {
     !Array.isArray(input.comparisons) ||
     !Array.isArray(input.packages)
   )
-    throw new Error(
+    throw new TypeError(
       "Retained release inputs are incomplete; restore the original workflow evidence.",
     );
   if (input.packages.length !== PACKAGE_DIRECTORIES.length)
@@ -74,7 +74,7 @@ export function releaseInputs(value: unknown): ReleaseInputs {
       typeof item.file !== "string" ||
       typeof item.integrity !== "string"
     )
-      throw new Error("Retained package identity is incomplete.");
+      throw new TypeError("Retained package identity is incomplete.");
     if (item.directory !== PACKAGE_DIRECTORIES[index])
       throw new Error("Retained package order changed.");
     const file = path.resolve(RELEASE_DIRECTORY, item.file);

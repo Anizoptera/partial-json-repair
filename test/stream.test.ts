@@ -12,8 +12,8 @@ import { describe, expect, it } from "vitest";
 
 import { parseStream } from "../src/stream";
 import { initParser } from "../src/parser";
-import type { Parser, StreamItem } from "../src/parser";
-import type { Exact, ParserOptions } from "../src/options";
+import type { AzaJsonParser, AzaJsonStreamItem } from "../src/parser";
+import type { Exact, AzaJsonParserOptions } from "../src/options";
 import { configurationCause } from "./configuration-error";
 import { ANY, diagnostics, parse, select, skip } from "../src/index";
 import {
@@ -28,7 +28,7 @@ const drain = async <T>(source: AsyncIterable<T>): Promise<T[]> => {
   return out;
 };
 
-const parsedValues = async (source: AsyncIterable<StreamItem>): Promise<unknown[]> =>
+const parsedValues = async (source: AsyncIterable<AzaJsonStreamItem>): Promise<unknown[]> =>
   (await drain(source)).map((item) => {
     if ("kind" in item) throw new Error("Unexpected stream summary");
     if (!item.ok)
@@ -36,8 +36,9 @@ const parsedValues = async (source: AsyncIterable<StreamItem>): Promise<unknown[
     return item.value;
   });
 
-const parserOf = <P extends ParserOptions>(parserOptions: Exact<P, ParserOptions>): Parser<P> =>
-  initParser<P>(parserOptions);
+const parserOf = <P extends AzaJsonParserOptions>(
+  parserOptions: Exact<P, AzaJsonParserOptions>,
+): AzaJsonParser<P> => initParser<P>(parserOptions);
 
 const emit = async function* (
   ...chunks: (string | Uint8Array)[]
@@ -130,7 +131,7 @@ describe("parseStream covers every source shape with one entry point", () => {
     expect(configurationCause(() => parseStream(source, { maxDepth: 0 }))).toEqual({
       kind: "invalid-options",
       field: "maxDepth",
-      reason: "positive-integer",
+      reason: "limit",
     });
     expect(pulled).toBe(false);
   });
@@ -858,8 +859,9 @@ describe("summary through the transport", () => {
       { kind: "summary", complete: false },
     ]);
   });
-  const summaryOf = async (items: AsyncIterable<StreamItem<{ summary: true }>>): Promise<unknown> =>
-    (await drain(items)).find((item) => "kind" in item);
+  const summaryOf = async (
+    items: AsyncIterable<AzaJsonStreamItem<{ summary: true }>>,
+  ): Promise<unknown> => (await drain(items)).find((item) => "kind" in item);
 
   it("follows the tail after normal exhaustion", async () => {
     expect(await summaryOf(parseStream(emit('{"a":1} ', "[1,2"), { summary: true }))).toEqual({

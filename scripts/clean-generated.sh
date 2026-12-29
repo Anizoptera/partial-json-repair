@@ -10,7 +10,8 @@ if [[ "${1-}" == "--after" ]]; then
   "$@"
   exit
 fi
-targets=(dist release-artifacts)
+# Retained npm-release archives enable partial-release recovery; only alias staging is reproducible.
+targets=(dist release-artifacts/recover-json)
 if [[ $# == 0 ]]; then
   targets+=(rust/target rust/bench/target corpus/.reach
     bench/prior-art/.rival-tests bench/prior-art/.native-build

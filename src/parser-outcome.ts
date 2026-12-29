@@ -8,18 +8,22 @@ import type { PositionAt } from "./positions";
 import type { Scanner } from "./scan-contract";
 import type { Limit } from "./scan-diagnostics";
 import type {
-  Completion,
-  Cut,
-  Diagnostics,
-  Match,
-  ParseFailure,
-  Recovery,
-  Span,
-  Value,
+  AzaJsonCompletion,
+  AzaJsonCut,
+  AzaJsonLimited,
+  AzaJsonDiagnostics,
+  AzaJsonMatch,
+  AzaJsonParseFailure,
+  AzaJsonRecovery,
+  AzaJsonSpan,
+  AzaJson,
 } from "./types";
 
 /** Scanner offsets are UTF-16 indexes into the decoded text; the source's owner says what that is in its own units. */
-export const spanOf = (span: { start: number; end: number }, positionAt: PositionAt): Span => ({
+export const spanOf = (
+  span: { start: number; end: number },
+  positionAt: PositionAt,
+): AzaJsonSpan => ({
   start: positionAt(span.start),
   end: positionAt(span.end),
 });
@@ -29,11 +33,21 @@ export const spanOf = (span: { start: number; end: number }, positionAt: Positio
  * options ask for them, which is what the `Shaped` type parameter mirrors — so the one cast in this
  * file, at `shaped`, states a fact the code above it made true rather than asserting anything new.
  */
-export type Outcome<T, F, C = Completion> = (
-  | ({ ok: true; value: T; span?: Span } & C)
+export type Outcome<T, F, C = AzaJsonCompletion> = (
+  | ({ ok: true; value: T; span?: AzaJsonSpan } & C)
   | { ok: false; failure: F }
 ) & {
-  diagnostics?: Diagnostics;
+  diagnostics?: AzaJsonDiagnostics;
+};
+
+// View metadata describes this reading; the selected view owns the value's copying and lifetime.
+export const snapshotRecord = (recovery: AzaJsonRecovery, valueIndex: number) => {
+  const { value, cut, limited } = recovery;
+  const record =
+    cut === undefined
+      ? { value, valueIndex, complete: true as const }
+      : { value, valueIndex, complete: false as const, cut };
+  return limited === undefined ? record : { ...record, limited };
 };
 
 export const takeOutcome = <Payload>(slot: { value: Payload | undefined }): Payload => {
@@ -49,25 +63,43 @@ export const takeOutcome = <Payload>(slot: { value: Payload | undefined }): Payl
  * A success and its completion facts, written in one literal per case so every success has one of
  * two fixed shapes, and `cut` is absent (not `undefined`) on a value the source finished.
  */
-export const success = <T>(value: T, cut: Cut | undefined): { ok: true; value: T } & Completion =>
-  cut === undefined
-    ? { ok: true, value, complete: true }
-    : { ok: true, value, complete: false, cut };
+export const success = <T>(
+  value: T,
+  cut: AzaJsonCut | undefined,
+  limited: readonly AzaJsonLimited[] | undefined,
+): { ok: true; value: T } & AzaJsonCompletion => {
+  const result: { ok: true; value: T } & AzaJsonCompletion =
+    cut === undefined
+      ? { ok: true, value, complete: true }
+      : { ok: true, value, complete: false, cut };
+  return limited === undefined ? result : { ...result, limited };
+};
 
 /** `value` as a failure's recovery, with the same completion facts a success would carry. */
-export const recovered = (value: unknown, cut: Cut | undefined): Recovery =>
-  cut === undefined ? { value, complete: true } : { value, complete: false, cut };
+// `limited` is required, not optional, so the compiler names every route that must carry it.
+export const recovered = <T = unknown>(
+  value: T,
+  cut: AzaJsonCut | undefined,
+  limited: readonly AzaJsonLimited[] | undefined,
+): { value: T } & AzaJsonCompletion => {
+  const result: { value: T } & AzaJsonCompletion =
+    cut === undefined ? { value, complete: true } : { value, complete: false, cut };
+  return limited === undefined ? result : { ...result, limited };
+};
 
 // oxlint-disable-next-line typescript/no-unnecessary-type-parameters -- `S` is the option-typed shape the caller promises; this is the one cast between the runtime object and it.
 export const shaped = <S>(
-  outcome: Outcome<unknown, unknown, { complete?: boolean; cut?: Cut | undefined }>,
+  outcome: Outcome<unknown, unknown, { complete?: boolean; cut?: AzaJsonCut | undefined }>,
 ): S => outcome as S;
 
 /**
  * A failure that reached no scanner. The report is empty rather than absent when one was asked
  * for, so a caller whose type promises `diagnostics` finds it on every branch.
  */
-export const bareFailure = <F>(failure: F, reported: false | ReportFeature): Outcome<never, F> =>
+export const bareFailure = <F>(
+  failure: F,
+  reported: false | ReportFeature,
+): Extract<Outcome<never, F>, { ok: false }> =>
   reported === false ? { ok: false, failure } : { ok: false, failure, diagnostics: reported.empty };
 
 /**
@@ -88,11 +120,11 @@ export const reportOf = (
   feature: ReportFeature,
   valueIndex: number,
   cursor: LogCursor,
-): Diagnostics => feature.project(scanner, opts, valueIndex, cursor);
+): AzaJsonDiagnostics => feature.project(scanner, opts, valueIndex, cursor);
 
 /** The matches among a batch of deliveries; fragments and refusals are stream items in their own right. */
-export const matchesOf = (deliveries: readonly Delivery[]): Match[] => {
-  const out: Match[] = [];
+export const matchesOf = (deliveries: readonly Delivery[]): AzaJsonMatch[] => {
+  const out: AzaJsonMatch[] = [];
   for (const d of deliveries) if (!("kind" in d)) out.push(d);
   return out;
 };
@@ -107,13 +139,14 @@ export const outcomeAt = (
   valueIndex: number,
   value: unknown,
   cursor: LogCursor,
-): Outcome<Value, ParseFailure> => {
+): Outcome<AzaJson, AzaJsonParseFailure> => {
   const verdict = scanner.verdictAt(valueIndex);
   const cut = scanner.cutAt(valueIndex);
-  const outcome: Outcome<Value, ParseFailure> =
+  const limited = scanner.limitedAt(valueIndex);
+  const outcome: Outcome<AzaJson, AzaJsonParseFailure> =
     verdict === undefined
-      ? success(value, cut)
-      : { ok: false, failure: { ...verdict, recovered: recovered(value, cut) } };
+      ? success(value, cut, limited)
+      : { ok: false, failure: { ...verdict, recovered: recovered(value, cut, limited) } };
   if (outcome.ok && opts.locations) {
     outcome.span = spanOf(scanner.spanAt(valueIndex), scanner.positionAt);
   }
@@ -131,10 +164,10 @@ export const stoppedAt = (
   opts: ResolvedOptions,
   valueIndex: number,
   limit: Limit,
-  open: Recovery | undefined,
+  open: AzaJsonRecovery | undefined,
   cursor: LogCursor,
-): Outcome<never, ParseFailure> => {
-  const outcome: Outcome<never, ParseFailure> = {
+): Outcome<never, AzaJsonParseFailure> => {
+  const outcome: Outcome<never, AzaJsonParseFailure> = {
     ok: false,
     failure: open === undefined ? limit : { ...limit, recovered: open },
   };

@@ -23,24 +23,32 @@ import { createScanner } from "./scan";
 import type { Scanner, ScanEnd } from "./scan-contract";
 import { ScanCursor } from "./scan-cursor";
 import type { Limit } from "./scan-diagnostics";
-import type { Diagnostics, Input, Match, ParseFailure, Recovery, Span, Value } from "./types";
+import type {
+  AzaJsonDiagnostics,
+  AzaJsonInput,
+  AzaJsonMatch,
+  AzaJsonParseFailure,
+  AzaJsonRecovery,
+  AzaJsonSpan,
+  AzaJson,
+} from "./types";
 import { wholeInputScanSource, type WholeInputScanSource } from "./whole-source";
 
 type ReaderStep =
   | { kind: "checkpoint" }
-  | { kind: "deliveries"; matches: Match[]; valueIndex: number }
-  | { kind: "root"; value: unknown; matches: Match[]; valueIndex: number }
+  | { kind: "deliveries"; matches: AzaJsonMatch[]; valueIndex: number }
+  | { kind: "root"; value: unknown; matches: AzaJsonMatch[]; valueIndex: number }
   | {
       kind: "stopped";
-      matches: Match[];
-      open: Recovery | undefined;
+      matches: AzaJsonMatch[];
+      open: AzaJsonRecovery | undefined;
       valueIndex: number;
       limit: Limit;
     }
-  | { kind: "done"; failure: ParseFailure | undefined };
+  | { kind: "done"; failure: AzaJsonParseFailure | undefined };
 
 export type ReaderResult = {
-  outcome: Outcome<Value, ParseFailure>;
+  outcome: Outcome<AzaJson, AzaJsonParseFailure>;
   options: ResolvedOptions;
   scanner: Scanner;
   valueIndex: number;
@@ -54,7 +62,7 @@ export const WHOLE_INPUT_SLICE = 4096;
 // Projections are free functions: retaining scan state must not retain every delivery strategy.
 const readerResult = (
   reader: WholeInputReader,
-  outcome: Outcome<Value, ParseFailure>,
+  outcome: Outcome<AzaJson, AzaJsonParseFailure>,
   valueIndex: number,
   root = false,
 ): ReaderResult => ({ outcome, options: reader.opts, scanner: reader.scanner, valueIndex, root });
@@ -66,7 +74,7 @@ const readerResult = (
  * construction. A default call has no feature and never scans past its value.
  */
 export function* laterValueSteps(
-  input: Input,
+  input: AzaJsonInput,
   result: ReaderResult,
   units: number,
 ): Generator<void, void> {
@@ -137,7 +145,7 @@ export const withMore = <T extends { readonly ok: boolean }>(
 };
 
 /** Synchronous calls drain the later-value scan's checkpoints, as `readFirst` drains its own. */
-export const withLaterValues = (input: Input, result: ReaderResult): ReaderResult => {
+export const withLaterValues = (input: AzaJsonInput, result: ReaderResult): ReaderResult => {
   const steps = laterValueSteps(input, result, WHOLE_INPUT_SLICE);
   while (steps.next().done !== true);
   return result;
@@ -154,7 +162,7 @@ export const readFirst = (reader: WholeInputReader): ReaderResult => {
 
 export function* firstSteps(reader: WholeInputReader): Generator<void, ReaderResult> {
   // Each batch already owns its array; accumulate occurrences without copying the first batch.
-  let matches: Match[] = [];
+  let matches: AzaJsonMatch[] = [];
   while (true) {
     const step = reader.next();
     if (step.kind === "checkpoint") {
@@ -186,7 +194,7 @@ export function* firstSteps(reader: WholeInputReader): Generator<void, ReaderRes
     if (step.kind === "stopped") {
       const open =
         reader.scanner.selecting && step.open !== undefined
-          ? { ...step.open, value: [...matches, ...(step.open.value as Match[])] }
+          ? { ...step.open, value: [...matches, ...(step.open.value as AzaJsonMatch[])] }
           : step.open;
       return readerResult(
         reader,
@@ -194,7 +202,7 @@ export function* firstSteps(reader: WholeInputReader): Generator<void, ReaderRes
         step.valueIndex,
       );
     }
-    const outcome = bareFailure<ParseFailure>(
+    const outcome = bareFailure<AzaJsonParseFailure>(
       step.failure ?? { kind: "no-json-found" },
       reader.opts.diagnostics,
     );
@@ -208,7 +216,10 @@ export function* firstSteps(reader: WholeInputReader): Generator<void, ReaderRes
 
 export function* readMany(
   reader: WholeInputReader,
-): Generator<Outcome<unknown, ParseFailure>, Outcome<unknown, ParseFailure> | undefined> {
+): Generator<
+  Outcome<unknown, AzaJsonParseFailure>,
+  Outcome<unknown, AzaJsonParseFailure> | undefined
+> {
   // Hide checkpoints; returning terminal recovery lets the owning handle release before delivery.
   const steps = manySteps(reader);
   try {
@@ -229,12 +240,14 @@ export function* readMany(
 export function* manySteps(
   reader: WholeInputReader,
 ): Generator<
-  Outcome<unknown, ParseFailure> | undefined,
-  Outcome<unknown, ParseFailure> | undefined
+  Outcome<unknown, AzaJsonParseFailure> | undefined,
+  Outcome<unknown, AzaJsonParseFailure> | undefined
 > {
   const reported = reader.opts.diagnostics;
   const selection = reader.scanner.selectionRoots;
-  const delivery: { value: Outcome<unknown, ParseFailure> | undefined } = { value: undefined };
+  const delivery: { value: Outcome<unknown, AzaJsonParseFailure> | undefined } = {
+    value: undefined,
+  };
   while (true) {
     let step: ReturnType<typeof reader.next> | undefined = reader.next();
     if (step.kind === "checkpoint") {
@@ -282,7 +295,7 @@ export function* manySteps(
       selection.retainDeliveries(step.matches, step.kind === "root" ? step.valueIndex : "open");
       const matches = step.matches;
       for (let index = 0; index < matches.length; index++) {
-        delivery.value = selection.outcome(matches[index] as Match, reader.scanner);
+        delivery.value = selection.outcome(matches[index] as AzaJsonMatch, reader.scanner);
         selection.consumeDelivery();
         if (diagnostics !== undefined) delivery.value.diagnostics = diagnostics;
         else if (reported !== false && step.kind !== "root")
@@ -356,11 +369,13 @@ class WholeInputReader {
   scanned = 0;
   private accepted = 0;
   // Later roots retire their logs; a fallback must keep its own requested explanation.
-  compatible: { readonly recovery: Recovery; readonly diagnostics?: Diagnostics } | undefined;
+  compatible:
+    | { readonly recovery: AzaJsonRecovery; readonly diagnostics?: AzaJsonDiagnostics }
+    | undefined;
   private rest: ScanEnd | undefined;
   private supplied = 0;
   private malformed = 0;
-  private sourceFailure: ParseFailure | undefined;
+  private sourceFailure: AzaJsonParseFailure | undefined;
   private source: WholeInputScanSource | undefined;
 
   constructor(
@@ -442,7 +457,7 @@ class WholeInputReader {
     }
   }
 
-  private accept(value: unknown, matches?: Match[]): ReaderStep | undefined {
+  private accept(value: unknown, matches?: AzaJsonMatch[]): ReaderStep | undefined {
     if (matches === undefined) {
       const prepared = this.scanner.selectionRoots?.prepareRoot(value, this.units);
       if (prepared === "checkpoint") return { kind: "checkpoint" };
@@ -463,6 +478,7 @@ class WholeInputReader {
         const recovery = recovered(
           this.scanner.selecting ? matches : value,
           this.scanner.cutAt(valueIndex),
+          this.scanner.limitedAt(valueIndex),
         );
         this.compatible =
           this.opts.diagnostics === false
@@ -499,10 +515,6 @@ class WholeInputReader {
         this.sourceFailure = piece;
         return false;
       }
-      if ("unsupported" in piece) {
-        this.sourceFailure = { kind: "unsupported-encoding", encoding: piece.unsupported };
-        return false;
-      }
       this.scanner.supply(piece.text, piece.malformed);
       return true;
     }
@@ -525,7 +537,7 @@ class WholeInputReader {
 // Projection changes the payload while retaining the scan's requested report.
 const projectedSpan = (
   outcome: Extract<ReaderResult["outcome"], { ok: true }>,
-  value: Span | Match<Span>[],
+  value: AzaJsonSpan | AzaJsonMatch<AzaJsonSpan>[],
 ) =>
   outcome.diagnostics === undefined
     ? { ok: true as const, value }
@@ -535,15 +547,18 @@ const projectedSpan = (
 export function* spanSteps(
   { outcome }: ReaderResult,
   units: number,
-): Generator<void, Outcome<Span | Match<Span>[], ParseFailure, unknown>> {
+): Generator<
+  void,
+  Outcome<AzaJsonSpan | AzaJsonMatch<AzaJsonSpan>[], AzaJsonParseFailure, unknown>
+> {
   if (!outcome.ok) return outcome;
   // Both callers establish selection before entering; refusal retains its original source data.
-  const matches = outcome.value as Match[];
-  const spans: Match<Span>[] = [];
+  const matches = outcome.value as AzaJsonMatch[];
+  const spans: AzaJsonMatch<AzaJsonSpan>[] = [];
   for (let index = 0; index < matches.length; index++) {
     // Final projection grows with matches even after the scanner's bounded work is finished.
     if (index > 0 && index % units === 0) yield;
-    const match = matches[index] as Match;
+    const match = matches[index] as AzaJsonMatch;
     spans.push({
       value: match.span,
       path: match.path,
@@ -557,7 +572,7 @@ export function* spanSteps(
 
 export const spanOutcome = (
   result: ReaderResult,
-): Outcome<Span | Match<Span>[], ParseFailure, unknown> => {
+): Outcome<AzaJsonSpan | AzaJsonMatch<AzaJsonSpan>[], AzaJsonParseFailure, unknown> => {
   if (!result.outcome.ok) return result.outcome;
   // A single source span needs no match traversal or scheduling allocation.
   if (!result.scanner.selecting)

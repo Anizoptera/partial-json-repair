@@ -4,7 +4,7 @@ Covers `src/` and `scripts/`. Two runners gate it: `test` (vitest) and `test:bun
 
 ## Check value
 
-Keep a verifier only when its extra defect evidence exceeds its total cost.
+Keep a verifier only when its extra defect evidence exceeds its total cost. For comparison tests, plant a cheaper call that omits required work and a valid alternative that differs only in implementation. Assert the expected choice independently of the selector. Remove the same required job from all results, then remove just one pairing while keeping each dimension covered. The check must name each loss. A correct sort can rank the wrong population.
 Before adding or revising one, and during test/gate audits, name the material wrong behavior it rejects, existing guarantees, the extra evidence and the decision it changes. Charge runtime, flakiness, setup, isolation, fixtures, coupling and maintenance. Exercise a representative defect when its reach is uncertain; acceptable behavior must still pass. Consolidate or delete tautologies, implementation copies, incidental structure and duplicate evidence; preserve every distinct behavioral regression. Prefer the real implementation and state, observe readiness instead of sleeping, and reuse an existing owner before adding another check. This project's explicit test location is `test/`.
 
 Before calling an adversarial probe a contract defect, read that operation's boundary and exclusions in `docs/API.md` against the HLD. An old test or implementation behavior cannot establish a stronger promise by itself.
@@ -21,6 +21,7 @@ Vitest isolates files. `bun test` keeps one global across the files each worker 
 leaked global state. It also runs JavaScriptCore instead of V8. Both differences matter to prototype
 safety, number spelling, and UTF-8 decoding.
 
+- **A test or helper that names its runtime (`process.execPath`, `Bun.*`, `process.versions.bun`) must also work under vitest, which runs on Node.** The commit hook runs committed test files under both runners (`test:bun:commit`, `test:commit`); a helper in `scripts/` reached only through a test is judged there too.
 - Keep `--no-isolate` with `--parallel`: plain `--parallel` implies `--isolate`, a fresh global per
   file, which removes the shared-global exposure. Run serially, Bun's sum of case times was the
   commit hook's critical path.
@@ -44,6 +45,9 @@ safety, number spelling, and UTF-8 decoding.
 - Test scheduled-render failures from a callback outside the producer's call stack, after a visible
   prefix exists. Invoking the callback inside `next()` can turn a rendering fault into a source
   fault; require consumption to stop, source cleanup to run and the original render cause to survive.
+- A host-yield fault probe MUST first require a yield and observe its host operation. Padding length or checkpoint count does not establish that work-time pacing will yield. Cross a real delivery bound or request a cooperation policy; preserve failure recovery and cleanup assertions independently of timing.
+- Test cancellation of an always-ready source with an ongoing producer and an external process deadline. A finite producer can finish before the queued cancellation runs; exhausting its read count does not prove starvation. Require the aborted outcome and producer cleanup.
+- Judge failed recovery against source order: a delivered root must not repeat, but an unread next root or its unfinished prefix must remain available. Requiring all recovery to be absent confuses preservation with replay.
 - Test printed preview failures after a completed root too: keep that root rendered, but never return it as the result of a later failed outcome.
 - If a file passes alone and fails in the suite, inspect shared global state before blaming the runner.
 - Before planting prototype options, save each touched own descriptor. Define temporary own data properties, then restore the exact descriptors in `finally`; delete only keys originally absent. Assignment can invoke a host setter, and unconditional deletion destroys borrowed host state.
@@ -63,6 +67,7 @@ safety, number spelling, and UTF-8 decoding.
   the end, and a source that then fails or aborts returns it as recovery instead.
 - Run a test that can hang under `timeout`. A stalled transport outlived Bun's 5 s test timeout
   even though a plain never-settling `await` times out normally.
+- Keep potentially unfulfilled event assertions out of cleanup joins: an external deadline rejects its race, not the pending task. Guard the assertion separately while joining the actual close operations, so cleanup cannot hide the failure.
 - **Read per-case times from a JUnit report on both runners.** Bun prints nothing for a passing
   test, so its times exist only in `bun test ./test/ --reporter=junit --reporter-outfile=<file>`;
   vitest writes the same with `--reporter=junit --outputFile=<file>`. Keep each case under 0.3 s
@@ -71,12 +76,19 @@ safety, number spelling, and UTF-8 decoding.
 - **Assert a cost as a ratio to same-size work, never as a millisecond limit.** Validate both results reach the intended processing boundary before timing; an early refusal in the reference compares different work. CI's shared runner
   ran ~15x slower than a laptop and failed a bound "30x from both outcomes". Time the subject
   against a reference of the same size that is read in one linear pass, with `costRatio` in
-  `cost-ratio.ts`. Comparing n with 8n fails too: the short run fits in one scheduler slice while
-  the long one is preempted. Prove the bound by re-planting the defect.
+  `cost-ratio.ts` (its `below` re-estimates a preempted reading); never raise a bound to quiet an intermittent failure. Comparing n with 8n fails too: the short run fits in one scheduler slice while
+  the long one is preempted. Exclude preparation from both sides when measuring a decision.
+  Use a neighbouring input that forces a different decision on the same path. Prove the bound by re-planting the defect.
 - Redirect Bun test output before searching for `(fail)`. Terminal output uses a glyph instead of
   that word; stripping ANSI escapes cannot restore text that was never written.
 
 ## Inspecting recovered values
+
+Before a runtime probe, read the public function's signature and result types; keep its results typed rather than guessing nesting, position units or failure fields. A probe failing on its own result handling provides no library evidence.
+
+Bun's `console.log` and `Bun.inspect` omit an own `constructor` key, so dangerous-key recovery can appear to have dropped it. Use `Reflect.ownKeys` or `inspect` from `node:util`.
+
+Assert held mutable results through primitives or plain expected objects. Bun 1.4.4's asymmetric `toMatchObject` replaces matching own fields with matcher objects, so passing a held result to it can corrupt the state a later preservation assertion measures. A plain object and `bun:test` reproduce the write without this library; do not misclassify that mutation as a parser defect.
 
 NEVER inspect recovered values through `JSON.stringify`: it maps `NaN` and infinities to `null` and
 drops `undefined`. Use `Object.is` or inspect the value directly.
@@ -91,7 +103,7 @@ objects with equal contents distinct.
 Make both retained-control and subject bounds reject non-finite readings; ordinary comparisons with NaN can otherwise pass both checks.
 
 Keep an ownership proof in `artifact:check` when its installed probe already checks the same lifetime and bounds. Do not duplicate it with a shared-process heap assertion that cannot distinguish parser references from caller data held by native GC roots.
-Generate large text with reused bounded binary scratch; unrelated fixture buffers must not dominate the returned-storage bound. Preserve input digests and the held-source control. If a heap failure lacks a retaining path, repeat the same fixture with a constant result before attributing it to the library.
+Generate large text with reused bounded binary scratch; unrelated fixture buffers must not dominate the returned-storage bound. Warm the measured route with the same selection and skipped fields. Shrink the padding alone so a different workload cannot hide setup costs. Preserve input digests and the held-source control. Report excess process heap as such. If a heap failure lacks a retaining path, repeat the same fixture with a constant result before attributing it to the library.
 
 Test retention as heap after a forced full collection, compared across input sizes an order of
 magnitude apart: `Bun.gc(true)` on Bun, `gc()` under vitest (`--expose-gc` in `vitest.config.ts`).

@@ -12,11 +12,11 @@ import { decodedFragments } from "../src/index";
  * they tighten past what a caller may write.
  */
 import type {
-  ExactNumber,
-  ParserOptions,
-  StopSignal,
-  SourceFragment,
-  SourceFragmentsFeature,
+  AzaJsonExactNumber,
+  AzaJsonParserOptions,
+  AzaJsonStopSignal,
+  AzaJsonSourceFragment,
+  AzaJsonSourceFragmentsFeature,
 } from "../src/index";
 import { auto, initAsyncParser, parseAsync, cooperative } from "../src/async";
 import { createMetrics } from "../src/metrics";
@@ -41,9 +41,9 @@ import { sharedView, ownedView } from "../src/index";
 
 declare const text: string;
 declare const chunks: AsyncIterable<string>;
-declare const signal: StopSignal;
+declare const signal: AzaJsonStopSignal;
 declare const dynamic: boolean;
-declare const exactNumber: ExactNumber;
+declare const exactNumber: AzaJsonExactNumber;
 
 exactNumber.toNumber();
 exactNumber.toNumber({ allowRounding: true });
@@ -66,7 +66,7 @@ void closing.close({ signal });
 const badClose = { signal, singal: signal };
 // @ts-expect-error -- a misspelled close bound must not stop delivery.
 void closing.close(badClose);
-declare const unionClose: { signal: StopSignal } | typeof badClose;
+declare const unionClose: { signal: AzaJsonStopSignal } | typeof badClose;
 // @ts-expect-error -- cancellation settings must keep every union member's keys.
 void closing.close(unionClose);
 
@@ -116,7 +116,7 @@ declare const unionFragmentView:
 createStreamParser(unionFragmentView);
 const sourceParser = createStreamParser({ select: select([], { fragments: sourceFragments }) });
 declare const selectionSettings:
-  | { fragments: SourceFragmentsFeature | typeof decodedFragments }
+  | { fragments: AzaJsonSourceFragmentsFeature | typeof decodedFragments }
   | { occurrences: true };
 const unionSelection = select([], selectionSettings);
 const sourceMode: typeof unionSelection.fragments = sourceFragments;
@@ -127,7 +127,7 @@ void matchMode;
 void decodedMode;
 for (const item of sourceParser.feed(text))
   if (item.ok) {
-    const fragment: SourceFragment = item.value;
+    const fragment: AzaJsonSourceFragment = item.value;
     if (fragment.kind === "end") void fragment.scalar;
   }
 // @ts-expect-error -- source fragments retain no recovered value for a view.
@@ -191,7 +191,7 @@ declare const nestedRecover: { recover: typeof recovered.recover | typeof misspe
 initParser(nestedRecover);
 
 // Every whole-input verb accepts an options value that may be absent.
-declare const maybe: ParserOptions | undefined;
+declare const maybe: AzaJsonParserOptions | undefined;
 parse(text, maybe);
 parseMany(text, maybe);
 repair(text, maybe);

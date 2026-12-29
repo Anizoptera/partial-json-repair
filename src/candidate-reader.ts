@@ -15,6 +15,7 @@ import {
   COLON,
   COMMA,
   IS_WS,
+  isDelimiter,
   isExtraWhitespace,
   isInfoChar,
   CR,
@@ -24,6 +25,7 @@ import {
   OPEN_BRACKET,
   QUOTE,
   SLASH,
+  LESS_THAN,
   SPACE,
   STAR,
   TAB,
@@ -60,6 +62,8 @@ type SkipState = {
  * would have without the subtree, and the skip holds bounded state however deep the input nests.
  */
 const SKIP_KINDS = 64;
+/** Reasoning-block opening tags, lower case; matched case-insensitively. */
+const THINK_TAGS = ["<think>", "<thinking>"] as const;
 const SLOT_VALUE = 1;
 const SLOT_KEY = 2;
 
@@ -150,7 +154,11 @@ export class CandidateReader {
    * it: `x\n{"b":1}` is a word, then data, while `1\n{"b":1}` is two values.
    */
   private heldSpelled = false;
+  /** Whether the held root is a double-quoted string, which a line break after it settles as data. */
+  private heldQuoted = false;
   private skipped: SkipState | undefined;
+  /** The rest of a root token `maxScalar` cut is still arriving; `finishWordSkip` drops it. */
+  private skippingWord = false;
   /**
    * Where the first scalar of a depth-refused subtree began, or `-1`, and whether a second one was
    * seen. Skipped values are never placed, yet they are the source's evidence of data all the same.
@@ -170,10 +178,14 @@ export class CandidateReader {
     private readonly scalars: ScalarReader,
     private readonly opts: ResolvedOptions,
   ) {
-    this.literals = opts.recover["js-literal"] ? JS_LITERALS : LITERALS;
+    this.literals = opts.recover["non-json-literal"] ? JS_LITERALS : LITERALS;
     // Selection and root filters judge each root on its own; a list would hide every root inside it.
+    // A skip-only filter (`picks` without `delivery`) drops members, never roots, so it keeps lists:
+    // removing a key must not split `{..},{..}` into separate roots.
     this.lists =
-      diagnostics.build.picks === undefined && !opts.objectOnly && opts.requiredKeys.length === 0;
+      diagnostics.build.picks?.delivery === undefined &&
+      !opts.objectOnly &&
+      opts.requiredKeys.length === 0;
     this.trim();
   }
 
@@ -288,6 +300,70 @@ export class CandidateReader {
     return end + this.cursor.base;
   }
 
+  /**
+   * An open reasoning block at the root: absolute end of its opening tag, how far the search for
+   * its closing tag has read (carried, so a long streamed block is searched once), and that tag.
+   */
+  private think: { open: number; scanned: number; closer: string } | undefined;
+
+  /**
+   * Skips a `<think>` or `<thinking>` block at the root. Reasoning models draft JSON there before
+   * the answer, and the draft read as the root returned the wrong value (`<think>{"a":0}</think>
+   * {"a":1}` gave `{"a":0}`). Nothing inside is delivered while the block is open; if the input ends
+   * with it still open, the reply holds nothing else, so its inside is read as ordinary text.
+   */
+  /** A reasoning block is open: the scan resumes inside it and must not read its text. */
+  get thinking(): boolean {
+    return this.think !== undefined;
+  }
+
+  readThink(): "none" | "consumed" | "wait" {
+    const { cursor } = this;
+    const text = cursor.text;
+    let think = this.think;
+    if (think === undefined) {
+      if (text.charCodeAt(cursor.pos) !== LESS_THAN) return "none";
+      for (const tag of THINK_TAGS) {
+        const seen = text.slice(cursor.pos, cursor.pos + tag.length).toLowerCase();
+        if (seen.length < tag.length && !cursor.atEnd && tag.startsWith(seen)) return "wait";
+        if (seen !== tag) continue;
+        const open = cursor.pos + tag.length + cursor.base;
+        // The closing tag in the case the opening one was written in (`<THINKING>`).
+        const closer = `</${text.slice(cursor.pos + 1, cursor.pos + tag.length)}`;
+        think = this.think = { open, scanned: open, closer };
+        break;
+      }
+      if (think === undefined) return "none";
+    }
+    const found = text.indexOf(think.closer, think.scanned - cursor.base);
+    if (found >= 0) {
+      // Skipped only when the answer follows: a block with nothing after it holds the reply.
+      let after = found + think.closer.length;
+      while (after < cursor.length && IS_WS[text.charCodeAt(after)] === 1) after++;
+      if (after < cursor.length) {
+        cursor.pos = found + think.closer.length;
+        this.think = undefined;
+        // The answer starts here, as a document does: `[2]` after the block stands alone.
+        this.startAt(cursor.pos + cursor.base);
+        return "consumed";
+      }
+      if (!cursor.atEnd) {
+        think.scanned = found + cursor.base;
+        cursor.pos = think.open - cursor.base;
+        return "wait";
+      }
+    }
+    if (cursor.atEnd) {
+      cursor.pos = think.open - cursor.base;
+      this.think = undefined;
+      return "consumed";
+    }
+    // The block's text stays in the window (the position holds at its start) until it closes.
+    think.scanned = Math.max(think.open, cursor.length - think.closer.length + 1 + cursor.base);
+    cursor.pos = think.open - cursor.base;
+    return "wait";
+  }
+
   /** A fence marker is structural only at a line head; an incomplete backtick run must wait. */
   readFence(): "none" | "consumed" | "wait" {
     if (
@@ -349,8 +425,14 @@ export class CandidateReader {
     // must precede its own repairs rather than retain an earlier candidate's confidence.
     if (!this.cursor.window.inWord && !this.cursor.window.inNumber) {
       this.begin();
-      // Known only here for a string: its opener can leave the buffer before a long one completes.
-      this.heldSpelled = c === QUOTE;
+      // Keep opening evidence before bounded continuation releases source and settles its follower.
+      this.heldSpelled =
+        c === QUOTE ||
+        (c >= 0x30 && c <= 0x39) ||
+        (c === MINUS &&
+          this.cursor.text.charCodeAt(this.cursor.pos + 1) >= 0x30 &&
+          this.cursor.text.charCodeAt(this.cursor.pos + 1) <= 0x39);
+      this.heldQuoted = c === QUOTE;
     }
     const bare = c !== QUOTE && c !== APOSTROPHE;
     build.markInto(this.tokenMark);
@@ -362,6 +444,11 @@ export class CandidateReader {
     if (this.cursor.needMore) {
       if (this.scalars.continuation !== undefined) return { kind: "wait" };
       build.retract(this.tokenMark);
+      if (
+        this.cursor.window.sourceDiscarded &&
+        this.cursor.pos + this.cursor.base - scalarAt <= this.opts.maxScalar
+      )
+        return { kind: "wait" };
       return this.rewindScalar(bare, scalarAt);
     }
     this.noteQuoted(token.quoted);
@@ -377,8 +464,21 @@ export class CandidateReader {
       this.cursor.pos++;
       return { kind: "skip" };
     }
-    // A bare token stays buffered while it is read, so its first character is still here.
-    if (bare) this.heldSpelled = this.bareSpelled(scalarAt, token.value);
+    if (this.discardScalar(scalarAt)) return { kind: "skip" };
+    if (bare && this.wordEnd(scalarAt) - scalarAt > this.opts.maxScalar) {
+      if (this.opts.failFast) {
+        this.diagnostics.refuse("scalar", this.opts.maxScalar, scalarAt);
+        return { kind: "wait" };
+      }
+      this.cutScalar(scalarAt);
+      return { kind: "skip" };
+    }
+    // Kept spelling proves candidacy directly; discarded spelling needs its saved opening evidence.
+    if (bare)
+      this.heldSpelled =
+        token.literalSpelling === undefined
+          ? this.bareSpelled(scalarAt, token.value)
+          : this.literals.includes(token.literalSpelling);
     if (fenced) {
       const verdict = this.fenceEndsAt(this.cursor.pos);
       // Another value after it is a run of values in the block (```jsonl), settled by `resolveHeld`.
@@ -409,7 +509,14 @@ export class CandidateReader {
         return { kind: "value", value: token.value, start: scalarAt, hold: true };
       const next = this.cursor.text.charCodeAt(look);
       const fenceCloses = this.inFence && next === BACKTICK;
-      if (mayTrailRoot(next) || fenceCloses || (mayChainRoot(next) && this.heldSpelled))
+      if (
+        mayTrailRoot(next) ||
+        fenceCloses ||
+        (mayChainRoot(next) && this.heldSpelled) ||
+        (this.heldQuoted && this.breakIn(this.cursor.pos, look)) ||
+        // `"a": 1`: the first key of an object the source never braced (`resolveHeld`'s `key`).
+        (this.heldQuoted && next === COLON && this.lists)
+      )
         return { kind: "value", value: token.value, start: scalarAt, hold: true };
       build.retract(this.tokenMark);
       this.diagnostics.retractCandidate();
@@ -464,7 +571,10 @@ export class CandidateReader {
   hold(end: number, scalar: boolean, marked = false): void {
     this.heldEnd = end;
     this.heldMarked = marked;
-    if (!scalar) this.heldSpelled = true;
+    if (!scalar) {
+      this.heldSpelled = true;
+      this.heldQuoted = false;
+    }
     this.gapBreak = false;
     this.diagnostics.build.markInto(this.tailMark);
     this.diagnostics.beginTail();
@@ -501,7 +611,7 @@ export class CandidateReader {
    * root followed by prose is still rejected on its own.
    */
   resolveHeld(consumeTrivia: () => void): {
-    kind: "continue" | "wait" | "completed" | "rejected" | "list";
+    kind: "continue" | "wait" | "completed" | "rejected" | "list" | "key";
     end?: number;
   } {
     const end = this.heldEnd;
@@ -514,6 +624,17 @@ export class CandidateReader {
         this.cursor.pos = comma;
         this.heldEnd = undefined;
         return { kind: "list", end };
+      }
+      // `"a": 1, "b": 2`: a quoted root a colon follows is the first key of an object the source
+      // never braced; read as a root, it stood before prose and the whole input was lost. The
+      // quotes and the colon are the marks of data. The cursor stays before the colon.
+      if (comma === NO_COMMA && this.heldQuoted && this.lists) {
+        const colon = colonFollows(this.cursor.text, this.cursor.pos);
+        if (colon === undefined && !this.cursor.atEnd) return { kind: "wait" };
+        if (colon === true) {
+          this.heldEnd = undefined;
+          return { kind: "key", end };
+        }
       }
       // Without lists the comma still separates values, as a line break does, so a root filter
       // judges each one (`[1],[2]` is two arrays to `objectOnly`, not prose).
@@ -559,8 +680,25 @@ export class CandidateReader {
       this.diagnostics.retractTail();
       return { kind: "completed", end };
     }
+    // A quoted root that ends its line is data whatever the next line says (`"x"` then `hello`):
+    // the quotes mark it, and the line break shows it was not quoted mid-sentence, which
+    // `"just a string" and more` on one line still is.
+    if (this.heldQuoted && this.gapBreak) {
+      this.diagnostics.build.retract(this.tailMark);
+      this.diagnostics.retractTail();
+      return { kind: "completed", end };
+    }
     this.reject();
     return { kind: "rejected" };
+  }
+
+  /** Whether a line break sits in the buffer between `from` and `to`. */
+  private breakIn(from: number, to: number): boolean {
+    for (let i = from; i < to; i++) {
+      const c = this.cursor.text.charCodeAt(i);
+      if (c === LF || c === CR) return true;
+    }
+    return false;
   }
 
   /** The first character after whitespace from the cursor, or `NaN` when the buffer ends first. */
@@ -585,6 +723,11 @@ export class CandidateReader {
    * word is not, and neither is a JavaScript literal the policy does not read.
    */
   private bareSpelled(at: number, value: unknown): boolean {
+    if (this.cursor.window.sourceDiscarded)
+      return (
+        this.heldSpelled &&
+        (typeof value === "number" || (typeof value === "object" && value !== null))
+      );
     const i = this.cursor.relative(at);
     const first = this.cursor.text.charCodeAt(i);
     const digit = (c: number): boolean => c >= 0x30 && c <= 0x39;
@@ -767,15 +910,72 @@ export class CandidateReader {
    * rewind points in `scan.ts`: re-reading consumed trivia lexes it differently once a chunk
    * boundary has split it.
    */
-  private rewindScalar(bare: boolean, scalarAt: number): { kind: "wait" } {
+  private rewindScalar(bare: boolean, scalarAt: number): { kind: "wait" | "skip" } {
     const start = this.cursor.relative(scalarAt);
-    if (bare && this.cursor.pos - start > this.opts.maxScalar) {
-      this.diagnostics.refuse("scalar", this.opts.maxScalar, scalarAt);
-      return { kind: "wait" };
+    const length = this.cursor.pos - start;
+    // Held whole, a stream's token is buffer carry too: past `maxBuffer` it is cut the same way.
+    const overBuffer = !this.opts.failFast && length > this.scalars.carryBound;
+    if (bare && (length > this.opts.maxScalar || overBuffer)) {
+      if (this.opts.failFast) {
+        this.diagnostics.refuse("scalar", this.opts.maxScalar, scalarAt);
+        return { kind: "wait" };
+      }
+      this.cutScalar(scalarAt);
+      return { kind: "skip" };
     }
     this.cursor.pos = start;
     this.diagnostics.retractToken();
     return { kind: "wait" };
+  }
+
+  /**
+   * A root past a scalar or retained bound is dropped and reported (HLD: reaching a
+   * limit skips the part past it, reports it and recovers the rest). Never a prefix: a number's
+   * prefix is a different number. The token is rejected as a candidate, then the repair is logged
+   * BEFORE the next candidate's mark, so a later prose rejection cannot erase it and it reaches the
+   * next root's report and confidence, as a leading BOM's does: that root may not be the value the
+   * input meant. With no later root the loss has no report to join.
+   */
+  private cutScalar(scalarAt: number, kind: "scalar-cut" | "retained-cut" = "scalar-cut"): void {
+    this.cursor.window.dropToken();
+    this.diagnostics.build.retract(this.valueMark);
+    this.diagnostics.retractToken();
+    this.diagnostics.retractCandidate();
+    this.diagnostics.build.repair(kind, scalarAt);
+    this.begin();
+    // A token that ran into the chunk edge continues in the next one; a held finished one does not.
+    this.skippingWord = this.cursor.needMore;
+  }
+
+  /** Where the bare token read from `at` ends, without the layout a word reads after itself. Absolute. */
+  wordEnd(at: number): number {
+    const { base, text } = this.cursor;
+    let end = this.cursor.pos;
+    while (end + base > at && IS_WS[text.charCodeAt(end - 1)] === 1) end--;
+    return end + base;
+  }
+
+  // Both first-read and resumed strings must drop the same root, never publish an empty stand-in.
+  discardScalar(at: number): boolean {
+    if (!this.diagnostics.build.cutNext) return false;
+    this.diagnostics.build.cutNext = false;
+    this.cutScalar(at, "retained-cut");
+    return true;
+  }
+
+  /** Skips the rest of a cut root token; whether it ended in this chunk. */
+  finishWordSkip(): boolean {
+    if (!this.skippingWord) return true;
+    while (this.cursor.pos < this.cursor.length) {
+      const c = this.cursor.text.charCodeAt(this.cursor.pos);
+      if ((c < 128 && IS_WS[c] === 1) || isDelimiter(c) || c === QUOTE || c === APOSTROPHE) {
+        this.skippingWord = false;
+        return true;
+      }
+      this.cursor.pos++;
+    }
+    this.skippingWord = !this.cursor.atEnd;
+    return !this.skippingWord;
   }
 
   private atLineStart(i: number): boolean {
@@ -823,4 +1023,16 @@ export class CandidateReader {
         : CANDIDATE_REJECT;
     return CANDIDATE_ACCEPT;
   }
+}
+
+/**
+ * Whether a colon is the first unit at or after `from` past spaces and tabs; `undefined` while that
+ * unit has not arrived.
+ */
+export function colonFollows(text: string, from: number): boolean | undefined {
+  for (let at = from; at < text.length; at++) {
+    const c = text.charCodeAt(at);
+    if (c !== 0x20 && c !== 0x09) return c === COLON;
+  }
+  return undefined;
 }

@@ -2,7 +2,7 @@
 // test-scope: private-modules
 
 import { describe, expect, it } from "vitest";
-import { ANY, select } from "../src/index";
+import { ANY, parse, select } from "../src/index";
 import { MODE_VALUE } from "../src/builder";
 import { MODE_EDITS } from "../src/edit-log";
 import { resolveOptions } from "../src/options";
@@ -12,12 +12,12 @@ import type { WholeInputReader } from "../src/whole-reader";
 import { wholeInputSource } from "../src/whole-source";
 import { stopReader, wholeOperation } from "../src/whole-operation";
 import type { stoppedOutcome } from "../src/whole-operation";
-import type { AbortedFailure, Match, SchedulingFailure } from "../src/types";
+import type { AzaJsonAbortedFailure, AzaJsonMatch, AzaJsonSchedulingFailure } from "../src/types";
 
 // Drain the production checkpointed stop for assertions that need its final recovery synchronously.
 const stop = (
   reader: WholeInputReader,
-  failure: AbortedFailure | SchedulingFailure,
+  failure: AzaJsonAbortedFailure | AzaJsonSchedulingFailure,
 ): ReturnType<typeof stoppedOutcome> => {
   const operation = stopReader(reader, failure, 8);
   let step = operation.next();
@@ -37,6 +37,23 @@ const readerFor = (text: string) => {
 };
 
 describe("final selection preparation", () => {
+  it("shares frozen singleton memberships without merging different selectors", () => {
+    const result = parse('[{"a":1,"b":2},{"a":3,"b":4}]', {
+      select: select([
+        [ANY, "a"],
+        [ANY, "b"],
+      ]),
+    });
+    if (!result.ok) throw new Error("selector allocation control refused");
+    const indices = result.value.map((match) => match.selectors);
+    expect(indices).toEqual([[0], [1], [0], [1]]);
+    // This pins TS allocation reuse, not foreign transport identity.
+    expect(indices[0]).toBe(indices[2]);
+    expect(indices[1]).toBe(indices[3]);
+    expect(indices[0]).not.toBe(indices[1]);
+    expect(indices.every((membership) => Object.isFrozen(membership))).toBe(true);
+  });
+
   it.each(['"abcdefghijklmnopqrstuvwxyz"', '["abcdefghijklmnopqrstuvwxyz"]'])(
     "preserves a stopped root or array string in %s",
     (text) => {
@@ -113,7 +130,7 @@ describe("final selection preparation", () => {
     }
     const outcome = stop(reader, { kind: "aborted", reason: "stop" });
     if (outcome.ok) throw new Error("stop succeeded");
-    const matches = outcome.failure.recovered?.value as Match[];
+    const matches = outcome.failure.recovered?.value as AzaJsonMatch[];
     expect(matches.map((match) => match.path)).toEqual([["outer"], ["outer", "tail"]]);
     const parent = matches[0]?.value as { tail: string };
     const tail = matches[1]?.value;
@@ -145,7 +162,7 @@ describe("final selection preparation", () => {
         if (reading.next().done === true) throw new Error("root closed before stop");
       const outcome = stop(reader, { kind: "aborted", reason: "stop" });
       if (outcome.ok) throw new Error("abort succeeded");
-      const matches = outcome.failure.recovered?.value as Match[];
+      const matches = outcome.failure.recovered?.value as AzaJsonMatch[];
       expect(matches.map((match) => match.path)).toEqual([["outer"], ["outer", "child"]]);
       const parent = matches[0]?.value as { child: { n: number } };
       const child = matches[1]?.value as { n: number };
@@ -215,7 +232,7 @@ describe("final selection preparation", () => {
       while (result.done !== true) result = operation.next();
       const outcome = result.value as ReturnType<typeof stoppedOutcome>;
       if (outcome.ok) throw new Error("abort succeeded");
-      const matches = outcome.failure.recovered?.value as Match[] | undefined;
+      const matches = outcome.failure.recovered?.value as AzaJsonMatch[] | undefined;
       expect(matches?.slice(0, count).map((match) => match.path)).toEqual(
         Array.from({ length: count }, (_, index) => ["items", index]),
       );
@@ -415,7 +432,7 @@ describe("final selection preparation", () => {
       const stopped = stop(reader, { kind: "aborted", reason: "stop" });
       if (stopped.ok) throw new Error("abort succeeded");
       expect(stopped.failure.recovered?.complete).toBe(true);
-      const matches = stopped.failure.recovered?.value as Match[];
+      const matches = stopped.failure.recovered?.value as AzaJsonMatch[];
       expect(matches).toHaveLength(2);
       const parentMatch = matches[0];
       const childMatch = matches[1];
@@ -450,7 +467,7 @@ describe("final selection preparation", () => {
       );
       const result = readFirst(reader);
       if (!result.outcome.ok) throw new Error("JSON input refused");
-      const matches = result.outcome.value as Match[];
+      const matches = result.outcome.value as AzaJsonMatch[];
       let reads = 0;
       Object.defineProperty(matches[0]?.value, "v", {
         enumerable: true,

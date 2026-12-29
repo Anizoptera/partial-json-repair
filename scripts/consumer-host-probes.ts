@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { availableParallelism, loadavg } from "node:os";
 
 export const run = (command: string, args: string[], cwd = process.cwd()): string => {
   const result = spawnSync(command, args, { cwd, encoding: "utf8", timeout: 15_000 });
@@ -20,6 +21,22 @@ export type HostProbe = {
 const readProbeOutput = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
   const output = await new Response(stream).text();
   return output;
+};
+
+// Per-probe wall-clock deadline; the kill it triggers is reported as a deadline, never a crash.
+const PROBE_DEADLINE_MS = 15_000;
+
+/**
+ * What a deadline kill means depends on the host: with more runnable work than cores the probe was
+ * starved, not hung, and its printed samples still say whether its assertions held. The one-minute
+ * load average at the kill tells those apart; a wall-clock kill alone cannot.
+ */
+const starvation = (): string => {
+  const [load = 0] = loadavg();
+  const cores = availableParallelism();
+  return load > cores
+    ? `while the host was oversubscribed (load ${load.toFixed(0)} on ${String(cores)} cores): a starved probe, not evidence of a package defect. Read the samples printed above for failed assertions, then rerun this step alone after its build (\`bun run build && bun run artifact:check\`) once your own bench runs have ended, beside no run you started`
+    : `on a host with spare cores (load ${load.toFixed(0)} on ${String(cores)} cores): read it as a package or host defect, since a bench run beside the gate would also show as load`;
 };
 
 export const runHostProbes = async (probes: readonly HostProbe[]): Promise<void> => {
@@ -48,7 +65,7 @@ export const runHostProbes = async (probes: readonly HostProbe[]): Promise<void>
           cwd,
           stdout: "pipe",
           stderr: "pipe",
-          timeout: 15_000,
+          timeout: PROBE_DEADLINE_MS,
           // A probe can install signal handlers; its deadline must still end owned work.
           killSignal: "SIGKILL",
         });
@@ -75,9 +92,15 @@ export const runHostProbes = async (probes: readonly HostProbe[]): Promise<void>
                 ),
               `Unable to observe ${command} probe completion`,
             );
+          // A deadline kill exits 137 like an out-of-memory kill; name the deadline so a probe starved
+          // by a bench run its own agent started beside the gate is not read as a package crash.
           if (exit.value !== 0)
             throw new Error(
-              `${command} ${args.join(" ")} failed (${exit.value})\n${stdout.value}\n${stderr.value}`,
+              `${command} ${args.join(" ")} ${
+                child.signalCode === "SIGKILL" && !interrupted
+                  ? `hit the ${PROBE_DEADLINE_MS / 1000} s probe deadline and was killed ${starvation()}`
+                  : `failed (${exit.value})`
+              }\n${stdout.value}\n${stderr.value}`,
             );
           // An unreferenced child can exit zero before an awaited observation completes.
           for (const marker of expectedOutput)

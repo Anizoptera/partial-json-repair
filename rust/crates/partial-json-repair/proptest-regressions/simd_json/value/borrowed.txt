@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b525f9882529694d6b92921ff9ceea4fecffcaf0b9bda675b83af0737f40f9da # shrinks to borrowed = Array([Array([Array([Static(F64(2.858422421245666e-109))])])])

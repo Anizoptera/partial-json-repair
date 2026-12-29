@@ -24,6 +24,7 @@ import { bench, describe, run } from "./harness.ts";
 
 import { createStreamParser } from "../src/parser";
 import { ownedView, sharedView } from "../src/index";
+import { deepSnapshot, openSnapshot } from "./snapshot-source";
 
 /** How many chunks a stream is cut into — one view per chunk, as a UI would. */
 const CHUNKS = 1000;
@@ -48,18 +49,39 @@ const deepText = (depth: number): string => {
  * the snapshot's true cost is the difference between the pair. Reading the with-snapshot number
  * alone would have attributed the scan of a 5x longer document to the view.
  */
-const stream = (text: string, snapshot: boolean): (() => void) => {
+const stream = (name: string, text: string, snapshot: boolean) => {
   const size = Math.ceil(text.length / CHUNKS);
   const chunks = Array.from({ length: CHUNKS }, (_, i) => text.slice(i * size, (i + 1) * size));
-  return () => {
-    const sp = createStreamParser({ maxDepth: 600, view: sharedView });
+  const maxDepth = 600;
+  const read = (capture?: unknown[]) => {
+    const sp = createStreamParser({ maxDepth, view: sharedView });
     for (const chunk of chunks) {
-      for (const _ of sp.feed(chunk)) {
-        /* drain */
-      }
-      if (snapshot) sp.snapshot();
+      const feed: unknown[] | undefined = capture ? [] : undefined;
+      for (const item of sp.feed(chunk)) feed?.push(item);
+      // The input stays open. Snapshot after every feed, even when timing discards it.
+      const view = snapshot ? sp.snapshot() : undefined;
+      capture?.push(snapshot ? [feed, view] : [feed]);
     }
   };
+  bench(
+    name,
+    () => {
+      read();
+    },
+    () => {
+      const actual: unknown[] = [];
+      read(actual);
+      const expected = chunks.map((_, i) =>
+        snapshot ? [[], deepSnapshot(text.slice(0, (i + 1) * size))] : [[]],
+      );
+      return {
+        input: chunks,
+        settings: { maxDepth, view: "shared", snapshot },
+        expected,
+        actual,
+      };
+    },
+  );
 };
 
 /**
@@ -73,35 +95,56 @@ const stream = (text: string, snapshot: boolean): (() => void) => {
  * shallowly, so a snapshot of an array still being filled costs its width. One space is fed before
  * each pull because a pull with nothing new returns the memoised snapshot and would measure nothing.
  */
-const wide = (width: number, view: "shared" | "owned"): (() => void) => {
-  const sp = createStreamParser({
-    view: view === "owned" ? ownedView : sharedView,
-    maxBuffer: 1 << 26,
-    maxRetained: 1 << 26,
-  });
-  for (const _ of sp.feed(`[${Array.from({ length: width }, (_v, i) => i).join(",")},`)) {
+const wide = (width: number, view: "shared" | "owned") => {
+  const settings = { maxBuffer: 1 << 26, maxRetained: 1 << 26 };
+  const create = () =>
+    createStreamParser({
+      view: view === "owned" ? ownedView : sharedView,
+      ...settings,
+    });
+  const sp = create();
+  const values = Array.from({ length: width }, (_v, i) => i);
+  const prefix = `[${values.join(",")},`;
+  const advance = " ";
+  const pull = (parser: typeof sp, feed?: unknown[]) => {
+    for (const item of parser.feed(advance)) feed?.push(item);
+    return parser.snapshot();
+  };
+  for (const _ of sp.feed(prefix)) {
     /* drain */
   }
-  return () => {
-    for (const _ of sp.feed(" ")) {
-      /* drain */
-    }
-    sp.snapshot();
-  };
+  bench(
+    `width ${width}: ${view}`,
+    () => {
+      pull(sp);
+    },
+    () => {
+      const parser = create();
+      const first = [...parser.feed(prefix)];
+      const feed: unknown[] = [];
+      const snapshot = pull(parser, feed);
+      return {
+        input: [prefix, advance],
+        settings: { ...settings, view },
+        expected: [[], [], openSnapshot(values, [], "between")],
+        actual: [first, feed, snapshot],
+      };
+    },
+  );
 };
 
 describe("one snapshot of an open root array, by width", () => {
   for (const width of [1_000, 10_000, 100_000]) {
-    bench(`width ${width}: shared`, wide(width, "shared"));
-    bench(`width ${width}: owned`, wide(width, "owned"));
+    wide(width, "shared");
+    wide(width, "owned");
   }
 });
 
 describe(`a shared view over a ${CHUNKS}-chunk stream`, () => {
   for (const depth of [512, 64, 4]) {
     const text = deepText(depth);
-    bench(`depth ${depth}: feed + snapshot`, stream(text, true));
-    bench(`depth ${depth}: feed only (control)`, stream(text, false));
+    stream(`depth ${depth}: feed + snapshot`, text, true);
+    stream(`depth ${depth}: feed only (control)`, text, false);
   }
 });
 

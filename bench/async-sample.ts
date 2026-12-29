@@ -2,6 +2,7 @@
 
 import type { AsyncWorkload } from "./async-cases";
 import type { AsyncRoute } from "./async-routes";
+import { cancellationReason, preparationRoute } from "./async-schedule";
 import { canonical } from "../scripts/corpus/canonical";
 
 type Cpu = { readonly user: number; readonly system: number };
@@ -111,9 +112,9 @@ const once = async (
         : () => {
             if (cancellationStarted !== undefined) return;
             cancellationStarted = performance.now();
-            controller.abort("benchmark stop");
+            controller.abort(cancellationReason);
           },
-      route.id === "cooperative-worker-preparation"
+      route.id === preparationRoute
         ? () => {
             recoveryMilliseconds = performance.now() - started;
           }
@@ -223,7 +224,7 @@ export const sampleRoute = async (
     retain(measured);
   }
   if (!Number.isFinite(fastestMilliseconds))
-    throw new Error(`${workload.id}: ${route.id} produced no timed call`);
+    throw new TypeError(`${workload.id}: ${route.id} produced no timed call`);
   await verification.finish((1 + warmupCalls + timedCalls) * (settings.concurrency ?? 1));
   return {
     firstMilliseconds: first.elapsed,

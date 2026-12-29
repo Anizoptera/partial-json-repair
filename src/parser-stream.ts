@@ -3,25 +3,23 @@
 /** Build and drive mutable per-stream parser state. */
 import type { Delivery } from "./picks";
 import { MODE_FRAGMENTS, MODE_STREAM } from "./stream-scalars";
-import type { StreamParser, StreamItem, SnapshotResult } from "./parser";
+import type {
+  AzaJsonStreamParser,
+  AzaJsonStreamItem,
+  AzaJsonSnapshotResult,
+  StreamBuild,
+} from "./parser";
 import type {
   Exact,
   Given,
-  ParserOptions,
+  AzaJsonParserOptions,
   ResolvedOptions,
-  StreamOnlyOptions,
-  StreamParserOptions,
+  AzaJsonStreamOnlyOptions,
+  AzaJsonStreamParserOptions,
 } from "./options";
-import type { Parser } from "./parser-configuration";
+import type { AzaJsonParser } from "./parser-configuration";
 import { isParser, ParserConfiguration } from "./parser-configuration";
-import { isParseOption, resolveOptions } from "./options";
-import {
-  resolveSignal,
-  configurationError,
-  copyOwnOptions,
-  isPlainObject,
-  ownOption,
-} from "./configuration-error";
+import { ownOption } from "./configuration-error";
 import {
   RELEASED,
   bareFailure,
@@ -30,6 +28,7 @@ import {
   recovered,
   reportOf,
   shaped,
+  snapshotRecord,
   type Outcome,
 } from "./parser-outcome";
 import { PositionMap } from "./positions";
@@ -37,23 +36,28 @@ import { acceptsRoot, noMatch } from "./root-filter";
 import { createScanner } from "./scan";
 import { ScanCursor } from "./scan-cursor";
 import type { Limit, Verdict } from "./scan-diagnostics";
-import type { RuntimeView, Snapshotter } from "./snapshot";
+import type { Snapshotter } from "./snapshot";
+import { exposeView, splitSignal, streamSettings } from "./stream-settings";
 import { retainedUnits } from "./tree";
-import type { StopSignal } from "./stop-signal";
-import type { ChunkSource, ParsedStream } from "./transport";
+import type { AzaJsonStopSignal } from "./stop-signal";
+import type { AzaJsonChunkSource, AzaJsonParsedStream } from "./transport";
 import { describeInput, drive, isBytes } from "./transport";
 import type {
-  CloseFailure,
-  ConfigurationFailure,
-  Cut,
-  Diagnostics,
-  Recovery,
-  Result,
-  StreamFailure,
-  StreamSummary,
+  AzaJsonCloseFailure,
+  AzaJsonCut,
+  AzaJsonLimited,
+  AzaJsonDiagnostics,
+  AzaJsonFragment,
+  AzaJsonRecovery,
+  AzaJsonResult,
+  AzaJsonStreamFailure,
+  AzaJsonStreamSummary,
 } from "./types";
-import type { DecodedBytes, DeclaredEncoding } from "./utf8";
+import type { DecodedBytes } from "./utf8";
 import { Utf8Decoder } from "./utf8";
+import { recoverStream } from "./stream-recovery";
+import { createManualDelivery } from "./manual-delivery";
+import type { DeliveredRoot } from "./stream-recovery";
 
 /**
  * Mints the mutable scan state for one stream, for the caller who has one stream and one
@@ -70,35 +74,46 @@ import { Utf8Decoder } from "./utf8";
  * A separate controls argument preserves per-stream settings such as `view` without revalidating
  * the immutable parse configuration or retaining unrelated operations on the handle.
  */
-export function createStreamParser<O extends ParserOptions, S extends StreamOnlyOptions>(
-  parser: Parser<O>,
-  options: Exact<S, StreamOnlyOptions>,
-): StreamParser<O & S>;
 export function createStreamParser<
-  O extends ParserOptions,
-  S extends StreamOnlyOptions | undefined,
->(parser: Parser<O>, options: Exact<S, StreamOnlyOptions>): StreamParser<O & Given<S>>;
-export function createStreamParser<O extends ParserOptions>(parser: Parser<O>): StreamParser<O>;
-export function createStreamParser<O extends ParserOptions, S extends StreamOnlyOptions = never>(
-  parser: Parser<O>,
-  options?: Exact<NoInfer<S>, StreamOnlyOptions>,
-): StreamParser<O & S>;
-export function createStreamParser<O extends StreamParserOptions>(
-  options: Exact<O, StreamParserOptions>,
-): StreamParser<O>;
-export function createStreamParser<O extends StreamParserOptions | undefined>(
-  options: Exact<O, StreamParserOptions>,
-): StreamParser<Given<O>>;
+  O extends AzaJsonParserOptions,
+  S extends AzaJsonStreamOnlyOptions,
+>(
+  parser: AzaJsonParser<O>,
+  options: Exact<S, AzaJsonStreamOnlyOptions>,
+): AzaJsonStreamParser<O & S>;
 export function createStreamParser<
-  O extends StreamParserOptions = Record<never, never>,
->(): StreamParser<O>;
-export function createStreamParser<O extends StreamParserOptions = never>(
-  options?: Exact<NoInfer<O>, StreamParserOptions>,
-): StreamParser<O>;
+  O extends AzaJsonParserOptions,
+  S extends AzaJsonStreamOnlyOptions | undefined,
+>(
+  parser: AzaJsonParser<O>,
+  options: Exact<S, AzaJsonStreamOnlyOptions>,
+): AzaJsonStreamParser<O & Given<S>>;
+export function createStreamParser<O extends AzaJsonParserOptions>(
+  parser: AzaJsonParser<O>,
+): AzaJsonStreamParser<O>;
+export function createStreamParser<
+  O extends AzaJsonParserOptions,
+  S extends AzaJsonStreamOnlyOptions = never,
+>(
+  parser: AzaJsonParser<O>,
+  options?: Exact<NoInfer<S>, AzaJsonStreamOnlyOptions>,
+): AzaJsonStreamParser<O & S>;
+export function createStreamParser<O extends AzaJsonStreamParserOptions>(
+  options: Exact<O, AzaJsonStreamParserOptions>,
+): AzaJsonStreamParser<O>;
+export function createStreamParser<O extends AzaJsonStreamParserOptions | undefined>(
+  options: Exact<O, AzaJsonStreamParserOptions>,
+): AzaJsonStreamParser<Given<O>>;
+export function createStreamParser<
+  O extends AzaJsonStreamParserOptions = Record<never, never>,
+>(): AzaJsonStreamParser<O>;
+export function createStreamParser<O extends AzaJsonStreamParserOptions = never>(
+  options?: Exact<NoInfer<O>, AzaJsonStreamParserOptions>,
+): AzaJsonStreamParser<O>;
 export function createStreamParser(
-  options?: StreamParserOptions | Parser,
-  streamOptions?: StreamOnlyOptions,
-): StreamParser {
+  options?: AzaJsonStreamParserOptions | AzaJsonParser,
+  streamOptions?: AzaJsonStreamOnlyOptions,
+): AzaJsonStreamParser {
   if (isParser(options)) {
     const state = ParserConfiguration.state(options);
     if (state.closed)
@@ -125,29 +140,13 @@ export function createStreamParser(
  * Invalid options throw before the source is touched (HLD): they are the caller's bug, not an
  * ending. Every way the stream itself can end short of its input is an item.
  */
-export const driveStream = <O extends StreamParserOptions>(
-  source: ChunkSource,
-  options?: O & { signal?: StopSignal },
+export const driveStream = <O extends AzaJsonStreamParserOptions>(
+  source: AzaJsonChunkSource,
+  options?: O & { signal?: AzaJsonStopSignal },
   resolved?: ResolvedOptions,
-): ParsedStream<O> => {
+): AzaJsonParsedStream<O> => {
   const [streamOptions, signal] = splitSignal(options);
   return drive(buildStreamParser<O>(streamOptions, resolved), source, signal);
-};
-
-/**
- * `signal` belongs to the drive, the rest to the stream. The same `O` the items are typed by:
- * `signal` is the only key removed, and it shapes nothing. Checked as an object first, or `null`
- * would pass as no options and a string as its characters.
- */
-export const splitSignal = <O extends StreamParserOptions>(
-  options: (O & { signal?: StopSignal }) | undefined,
-): readonly [O | undefined, StopSignal | undefined] => {
-  if (options === undefined) return [undefined, undefined];
-  if (!isPlainObject(options)) refuse("options", "object");
-  const streamOptions = copyOwnOptions(options);
-  const signal = resolveSignal(streamOptions.signal);
-  delete streamOptions.signal;
-  return [streamOptions, signal];
 };
 
 /**
@@ -159,30 +158,35 @@ export const splitSignal = <O extends StreamParserOptions>(
  * that channel would need `SnapshotFailure` widened with a variant no live stream can ever produce,
  * taxing every healthy consumer to restate what the one item already said.
  */
-const nothingToClose = (): Promise<Result<undefined, CloseFailure>> =>
+const nothingToClose = (): Promise<AzaJsonResult<undefined, AzaJsonCloseFailure>> =>
   Promise.resolve({ ok: true, value: undefined });
 
 /** Frozen once: a fixed-shape record, so this is O(1) and no caller pays per refusal. */
 const noRootYet = /* @__PURE__ */ Object.freeze({ ok: true, value: undefined } as const);
 
-export const rejectedStream = <O extends StreamParserOptions>(
-  failure: StreamFailure,
-  options: (O & { signal?: StopSignal }) | undefined,
+export const rejectedStream = <O extends AzaJsonStreamParserOptions>(
+  failure: AzaJsonStreamFailure,
+  options: (O & { signal?: AzaJsonStopSignal }) | undefined,
   reported: ResolvedOptions["diagnostics"],
-): ParsedStream<O> => {
-  // An async generator is async by protocol, not by awaiting: the interface `ParsedStream` promises
+): AzaJsonParsedStream<O> => {
+  // An async generator is async by protocol, not by awaiting: the interface `AzaJsonParsedStream` promises
   // is what forces the keyword here, and the body has one item and nothing to wait for.
   // oxlint-disable-next-line typescript/require-await
-  const items = (async function* one(): AsyncGenerator<StreamItem<O>, void, undefined> {
+  const items = (async function* one(): AsyncGenerator<AzaJsonStreamItem<O>, void, undefined> {
     yield shaped(bareFailure(failure, reported));
   })();
   // Attached on the same condition the driver uses, so a refused stream carries exactly the members
   // a built one would have carried for these options.
-  const viewed =
-    options === undefined || ownOption(options, "view") === undefined
-      ? {}
-      : { snapshot: (): SnapshotResult<O> => noRootYet };
-  return Object.assign(items, { close: nothingToClose }, viewed) as ParsedStream<O>;
+  const requestedView = options === undefined ? undefined : ownOption(options, "view");
+  const requestedPreview =
+    options === undefined || requestedView != null ? undefined : ownOption(options, "preview");
+  const feature =
+    requestedView ??
+    (requestedPreview == null || requestedPreview === false
+      ? undefined
+      : ownOption(requestedPreview, "view"));
+  const viewed = exposeView(feature, () => noRootYet);
+  return Object.assign(items, { close: nothingToClose }, viewed) as AzaJsonParsedStream<O>;
 };
 
 /**
@@ -190,135 +194,32 @@ export const rejectedStream = <O extends StreamParserOptions>(
  * `end` answers `parser-closed`, the same typed answer every other verb of that parser gives, and
  * no scanner is built because nothing may be scanned.
  */
-export const closedStreamParser = <O extends StreamParserOptions>(
+export const closedStreamParser = <O extends AzaJsonStreamParserOptions>(
   view: unknown,
   reported: ResolvedOptions["diagnostics"],
-): StreamParser<O> => {
-  const answer = (): IterableIterator<StreamItem<O>> =>
-    [shaped<StreamItem<O>>(bareFailure({ kind: "parser-closed" }, reported))].values();
+): AzaJsonStreamParser<O> => {
+  const answer = (): IterableIterator<AzaJsonStreamItem<O>> =>
+    [shaped<AzaJsonStreamItem<O>>(bareFailure({ kind: "parser-closed" }, reported))].values();
   const parser = { feed: answer, end: answer, close: () => RELEASED };
-  return (
-    view === undefined ? parser : { ...parser, snapshot: (): SnapshotResult<O> => noRootYet }
-  ) as StreamParser<O>;
+  return Object.assign(
+    parser,
+    exposeView(view, () => noRootYet),
+  ) as AzaJsonStreamParser<O>;
 };
 
-/**
- * Everything the transport needs from a stream parser, and nothing else.
- *
- * It carries the tally behind the `summary` item because the transport ends a stream itself — after
- * an abort or a failed source, where the tail is never drained — and still owes the caller the same
- * summary the manual parser would have written. One tally, one writer; the transport asks for it
- * rather than counting a second time.
- */
-export type StreamBuild<O extends StreamParserOptions> = {
-  parser: StreamParser<O>;
-  /** Feed one bounded slice while preserving the source chunk's caller-visible coordinates. */
-  feedSlice: (
-    chunk: string | Uint8Array,
-    sourceOffset: number,
-    finalSlice: boolean,
-  ) => IterableIterator<StreamItem<O>>;
-  summary: boolean;
-  summarise: (complete: boolean) => StreamItem<O>;
-  /** A failure as an item; only the parser knows whether a report was asked for. */
-  failed: (failure: StreamFailure, report?: Diagnostics) => StreamItem<O>;
-  /**
-   * Whether the stream is over. The transport asks THIS rather than classifying failure kinds: a
-   * root that hit `maxDepth` is a failed root and the stream goes on, while a buffer or scalar
-   * bound ends it — and only the parser knows which, since it is what closed.
-   */
-  closed: () => boolean;
-  /** Leaving a drain is cancellation, not a delivered terminal parser cause. */
-  abandoned: () => boolean;
-  /**
-   * Ends a stopped stream and recovers only its received prefix, as a whole parse of the same
-   * text recovers it: under `select` every match with the ROOT's
-   * completion, which no single match item carries when the cut falls between them.
-   */
-  recoverOpen: () => { recovered?: Recovery; diagnostics?: Diagnostics };
-  /** Recovery already built when processing stops, including an item not yet delivered. */
-  recovery: (pending?: StreamItem<O>) => {
-    recovered?: Recovery;
-    diagnostics?: Diagnostics | undefined;
-  };
-};
-
-/** Stream-only options are validated here; the parse options go through `resolveOptions`. */
-const refuse = (field: string, reason: ConfigurationFailure["reason"]): never => {
-  throw configurationError({ kind: "invalid-options", field, reason });
-};
-
-/** The value an item hands over, which is what holding it unread costs. */
-const itemUnits = (item: StreamItem): number => {
-  if ("ok" in item) {
-    if (item.ok) return retainedUnits(item.value);
-    const held = (item.failure as { recovered?: { value: unknown } }).recovered;
-    return held === undefined ? 1 : retainedUnits(held.value);
-  }
-  return 1;
-};
-
-/**
- * `resolved` is the parse options already validated by the configuration handle. Supplying
- * it skips their validation and keeps ONE code path for the stream-only half: a second branch per
- * entry point lets the two forms drift apart.
- *
- * The stream-only check stays here even so: a `fragments` selection may not be paired with a
- * `view`, and only the resolved options say whether the selection asks for fragments. A released
- * parser runs this too, without building a stream: a bad option is a bug at its call site, which
- * answering `parser-closed` would hide until the same call reaches an open parser.
- */
-export const streamSettings = (
-  requested: StreamParserOptions | undefined,
-  resolved?: ResolvedOptions,
-): {
-  readonly opts: ResolvedOptions;
-  readonly view: RuntimeView | undefined;
-  readonly summary: boolean;
-  readonly fragments: boolean;
-} => {
-  if (requested !== undefined && !isPlainObject(requested)) refuse("options", "object");
-  const given = requested ?? {};
-  const parseOptions = copyOwnOptions(given);
-  const { view, summary } = parseOptions;
-  delete parseOptions.view;
-  delete parseOptions.summary;
-  // A parse option here is a caller who thinks this stream can still change how parsing works.
-  // Ignoring it would silently drop what they asked for, so name it and where it belongs. Any other
-  // key is a misspelling or belongs to another call, and saying "set it in `initParser`" would send
-  // the caller to a second refusal.
-  if (resolved !== undefined) {
-    const stray = Object.keys(parseOptions)[0];
-    if (stray !== undefined)
-      refuse(stray, isParseOption(stray) ? "parse-option-on-stream" : "unknown");
-  }
-  if (view !== undefined) {
-    if (typeof view !== "object" || view === null) refuse("view", "view");
-    const mode = ownOption(view, "mode");
-    if (
-      ownOption(view, "feature") !== "view" ||
-      (mode !== "shared" && mode !== "owned") ||
-      typeof ownOption(view, "open") !== "function"
-    )
-      refuse("view", "view");
-  }
-  if (summary !== undefined && typeof summary !== "boolean") refuse("summary", "boolean");
-  const opts = resolved ?? resolveOptions(parseOptions, undefined, undefined, true);
-  if (opts.fragments && view !== undefined) refuse("view", "fragments-view");
-  return {
-    opts,
-    view: view as RuntimeView | undefined,
-    summary: summary ?? false,
-    fragments: opts.fragments,
-  };
-};
-
-export function buildStreamParser<O extends StreamParserOptions = Record<never, never>>(
+export function buildStreamParser<O extends AzaJsonStreamParserOptions = Record<never, never>>(
   requested?: O,
   resolved?: ResolvedOptions,
   cursorFor?: (positionAt: PositionMap["positionAt"]) => ScanCursor,
 ): StreamBuild<O> {
-  const { opts, view, summary, fragments } = streamSettings(requested, resolved);
+  const {
+    opts,
+    view,
+    summary,
+    fragments,
+    preview: previewFeature,
+    pacing,
+  } = streamSettings(requested, resolved);
   const reported = opts.diagnostics;
   /** Matches leave as they close: `occurrences`, or `fragments`, which implies it. */
   const eager = opts.occurrences || fragments;
@@ -345,30 +246,17 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
   /** Roots whose success or failure is relevant under the configured acceptance filter. */
   let matched = 0;
   /** First object candidate retained when required keys reject every root. */
-  let compatible: { recovered: Recovery; diagnostics: Diagnostics | undefined } | undefined;
+  let compatible:
+    | { recovered: AzaJsonRecovery; diagnostics: AzaJsonDiagnostics | undefined }
+    | undefined;
   /** Recognised roots: every delivered one, plus a root a bound cut short. */
   let roots = 0;
   /** The last delivered root, kept for the view until the next root begins. */
-  let last:
-    | { value: unknown; index: number; verdict: Verdict | undefined; cut: Cut | undefined }
-    | undefined;
+  let last: DeliveredRoot | undefined;
   let closed = false;
   let abandoned = false;
   let disposed = false;
   let scanReleased = false;
-  /**
-   * The drain of the last `feed` or `end`, until something settles it. A caller may skip reading
-   * one; the next `feed`, `end` or `snapshot` then runs its rest into `unread`, so no value and
-   * no chunk is lost (HLD: each completed value is delivered exactly once).
-   */
-  let pendingDrain: Generator<StreamItem<O>, void, undefined> | undefined;
-  /** Items a skipped drain produced, delivered first by whichever iteration is read next. */
-  const unread: ({ readonly item: StreamItem<O>; readonly units: number } | undefined)[] = [];
-  let unreadHead = 0;
-  /** `retainedUnits` of everything in `unread`, bounded by `maxRetained`. */
-  let unreadUnits = 0;
-  /** The typed stop once `unread` passed `maxRetained`: delivered after every held item. */
-  let unreadStop: StreamItem<O> | undefined;
   /** Ordinal of the next chunk `feed` receives; every chunk counts, an empty one included. */
   let chunkIndex = 0;
   /**
@@ -382,36 +270,53 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
    * re-renders forever on a fresh object per call), and an unchanged view costs nothing to hand back.
    * `owned` is never reused, because its caller may have modified the previous copy.
    */
-  let memo: { readonly revision: number; readonly result: SnapshotResult } | undefined;
-  let closedSnapshot: (() => SnapshotResult) | undefined;
+  let memo: { readonly revision: number; readonly result: AzaJsonSnapshotResult } | undefined;
+  let closedSnapshot: (() => AzaJsonSnapshotResult) | undefined;
 
-  const failed = (failure: StreamFailure, report?: Diagnostics): StreamItem<O> =>
-    shaped<StreamItem<O>>(
+  const failed = (
+    failure: AzaJsonStreamFailure,
+    report?: AzaJsonDiagnostics,
+  ): AzaJsonStreamItem<O> =>
+    shaped<AzaJsonStreamItem<O>>(
       report === undefined
         ? bareFailure(failure, reported)
         : { ok: false, failure, diagnostics: report },
     );
-  const one = (failure: StreamFailure): IterableIterator<StreamItem<O>> =>
+  const one = (failure: AzaJsonStreamFailure): IterableIterator<AzaJsonStreamItem<O>> =>
     [failed(failure)].values();
-  const none = (): IterableIterator<StreamItem<O>> => ([] as StreamItem<O>[]).values();
+  const none = (): IterableIterator<AzaJsonStreamItem<O>> =>
+    ([] as AzaJsonStreamItem<O>[]).values();
+  const drains = createManualDelivery<AzaJsonStreamItem<O>>(opts, {
+    failed,
+    halt: () => {
+      halt();
+    },
+    close: () => {
+      close();
+    },
+    closed: () => closed,
+    pieceOf: (item) =>
+      fragments && "ok" in item && item.ok ? (item.value as AzaJsonFragment).id : undefined,
+    pieceEnded: (item) => (item as { value: AzaJsonFragment }).value.kind === "end",
+  });
   // Only the imported selection feature can produce and shape match or fragment deliveries.
   const selection = scanner.selectionRoots;
   const piecewise = fragments ? selection?.fragmentDelivery?.fragmentPieces : undefined;
   const deliveryItem =
     selection === undefined
       ? undefined
-      : (delivery: Delivery, report: Diagnostics | undefined): StreamItem<O> => {
+      : (delivery: Delivery, report: AzaJsonDiagnostics | undefined): AzaJsonStreamItem<O> => {
           // Fragments describe scalar occurrences, so only a match receives value-completion facts.
-          const outcome: Outcome<Delivery, StreamFailure, unknown> =
+          const outcome: Outcome<Delivery, AzaJsonStreamFailure, unknown> =
             "kind" in delivery
               ? delivery.kind === "non-scalar-selection"
                 ? { ok: false, failure: delivery }
                 : { ok: true, value: delivery }
               : selection.outcome(delivery, scanner);
           if (report !== undefined) outcome.diagnostics = report;
-          return shaped<StreamItem<O>>(outcome);
+          return shaped<AzaJsonStreamItem<O>>(outcome);
         };
-  function* deliveryItems(): Generator<StreamItem<O>> {
+  function* deliveryItems(): Generator<AzaJsonStreamItem<O>> {
     if (deliveryItem === undefined) return;
     for (const delivery of scanner.deliveries()) {
       const parts = piecewise?.(delivery);
@@ -436,7 +341,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
    * since they are not final; under `occurrences` they are source occurrences and leave as items
    * before the failure.
    */
-  function* rootItems(value: unknown): Generator<StreamItem<O>> {
+  function* rootItems(value: unknown): Generator<AzaJsonStreamItem<O>> {
     const index = delivered;
     // Nothing reads a root once the next one is delivered: `last` carries what the view needs.
     scanner.releaseBefore(index, cursor);
@@ -449,7 +354,10 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
         // Later roots release their scan logs; the fallback owns its report until acceptance.
         const diagnostics =
           reported === false ? undefined : reportOf(scanner, opts, reported, index, cursor);
-        compatible = { recovered: recovered(selected, scanner.cutAt(index)), diagnostics };
+        compatible = {
+          recovered: recovered(selected, scanner.cutAt(index), scanner.limitedAt(index)),
+          diagnostics,
+        };
         scanner.build.heldContent =
           retainedUnits(selected) +
           (diagnostics === undefined ? 0 : diagnostics.repairs.length + diagnostics.errors.length);
@@ -463,25 +371,46 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     }
     matched++;
     if (deliveryItem === undefined) {
-      last = { value, index, verdict, cut: scanner.cutAt(index) };
-      yield shaped<StreamItem<O>>(outcomeAt(scanner, opts, index, value, cursor));
+      last = {
+        value,
+        index,
+        verdict,
+        cut: scanner.cutAt(index),
+        limited: scanner.limitedAt(index),
+      };
+      yield shaped<AzaJsonStreamItem<O>>(outcomeAt(scanner, opts, index, value, cursor));
       return;
     }
     const deliveries = scanner.deliveries();
     if (verdict !== undefined && !eager) {
       const matches = matchesOf(deliveries);
-      last = { value: matches, index, verdict, cut: scanner.cutAt(index) };
-      yield shaped<StreamItem<O>>(outcomeAt(scanner, opts, index, matches, cursor));
+      last = {
+        value: matches,
+        index,
+        verdict,
+        cut: scanner.cutAt(index),
+        limited: scanner.limitedAt(index),
+      };
+      yield shaped<AzaJsonStreamItem<O>>(outcomeAt(scanner, opts, index, matches, cursor));
       return;
     }
     const report =
       reported === false ? undefined : reportOf(scanner, opts, reported, index, cursor);
-    last = { value: matchesOf(deliveries), index, verdict, cut: scanner.cutAt(index) };
+    last = {
+      value: matchesOf(deliveries),
+      index,
+      verdict,
+      cut: scanner.cutAt(index),
+      limited: scanner.limitedAt(index),
+      ...(fragments ? {} : { unread: 0, diagnostics: report }),
+    };
     // Publish the view before the first item; only delivery pieces, never the scalar, are sliced.
     for (const delivery of deliveries) {
       const parts = piecewise?.(delivery);
-      if (parts === undefined) yield deliveryItem(delivery, report);
-      else {
+      if (parts === undefined) {
+        if (last.unread !== undefined) last.unread++;
+        yield deliveryItem(delivery, report);
+      } else {
         let first = true;
         for (const part of parts) {
           if (closed) return;
@@ -497,9 +426,9 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       }
     }
     if (verdict !== undefined) {
-      const refusal: Outcome<never, StreamFailure> = { ok: false, failure: verdict };
+      const refusal: Outcome<never, AzaJsonStreamFailure> = { ok: false, failure: verdict };
       if (report !== undefined) refusal.diagnostics = report;
-      yield shaped<StreamItem<O>>(refusal);
+      yield shaped<AzaJsonStreamItem<O>>(refusal);
     }
   }
   const releaseScan = (): void => {
@@ -511,6 +440,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       const state = {
         verdict: scanner.failure() ?? scanner.verdictAt(delivered),
         cut: scanner.cut(),
+        limited: scanner.openLimited(),
       };
       views.detach();
       closedSnapshot = () => takeSnapshot(views, state);
@@ -523,7 +453,9 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     if (views === undefined) last = undefined;
     memo = undefined;
   };
-  const stopRecovery = (open: Recovery | undefined): ReturnType<StreamBuild<O>["recovery"]> => {
+  const stopRecovery = (
+    open: AzaJsonRecovery | undefined,
+  ): ReturnType<StreamBuild<O>["recovery"]> => {
     // Selection can return an empty list without an open root; it must not hide the fallback.
     // With no open tree, a between-items cut is idle; missing/string cuts still own scalar source.
     if (
@@ -546,7 +478,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     };
   };
   /** A live prefix takes precedence; otherwise root filtering still owes its stored fallback. */
-  const terminal = (limit: Limit, open: Recovery | undefined): StreamItem<O> => {
+  const terminal = (limit: Limit, open: AzaJsonRecovery | undefined): AzaJsonStreamItem<O> => {
     closed = true;
     const held = stopRecovery(open);
     if (open !== undefined && held.recovered === open) roots++;
@@ -557,7 +489,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     releaseScan();
     return item;
   };
-  const summarise = (complete: boolean): StreamSummary => ({
+  const summarise = (complete: boolean): AzaJsonStreamSummary => ({
     kind: "summary",
     complete,
     roots,
@@ -566,8 +498,8 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
   });
   // `complete` is whether the scanner read the whole source. Once every root is delivered,
   // "the root at index `delivered` was read to its end" holds exactly when nothing stopped the scan.
-  const summaryItem = (): StreamItem<O> =>
-    summarise(scanner.scanCompleteAt(delivered)) as unknown as StreamItem<O>;
+  const summaryItem = (): AzaJsonStreamItem<O> =>
+    summarise(scanner.scanCompleteAt(delivered)) as unknown as AzaJsonStreamItem<O>;
   const supplyDecoded = (decoded: DecodedBytes): void => {
     for (const run of decoded.runs) {
       positions.add(decoded.start + run.start, run.chunk, "byte", run.byte, run.width);
@@ -575,13 +507,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     scanner.supply(decoded.text, decoded.malformed);
     revision++;
   };
-  /** A leading UTF-16 or UTF-32 mark ends the stream before any byte of it is read as data. */
-  const refuseEncoding = (encoding: DeclaredEncoding): IterableIterator<StreamItem<O>> => {
-    closed = true;
-    releaseScan();
-    return one({ kind: "unsupported-encoding", encoding: encoding.unsupported });
-  };
-  const halt = (): Result<undefined, never> => {
+  const halt = (): AzaJsonResult<undefined, never> => {
     if (!closed) {
       abandoned = true;
       closed = true;
@@ -590,19 +516,13 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
     }
     return RELEASED;
   };
-  const close = (): Result<undefined, never> => {
+  const close = (): AzaJsonResult<undefined, never> => {
     if (disposed) return RELEASED;
     disposed = true;
     // Capture the cut before halt releases input; terminal stops already detached their view.
     releaseScan();
     halt();
-    const rest = pendingDrain;
-    pendingDrain = undefined;
-    unread.length = 0;
-    unreadHead = 0;
-    unreadUnits = 0;
-    unreadStop = undefined;
-    rest?.return();
+    drains.clear();
     return RELEASED;
   };
   /**
@@ -613,7 +533,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
   function* drain(
     ending: boolean,
     includeSummary = true,
-  ): Generator<StreamItem<O>, void, undefined> {
+  ): Generator<AzaJsonStreamItem<O>, void, undefined> {
     let exhausted = false;
     try {
       for (;;) {
@@ -641,7 +561,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       // source EOF would keep pulling input the scanner cannot read and withhold its failure.
       ending ||= scanner.stopped();
       revision++;
-      let open: Recovery | undefined;
+      let open: AzaJsonRecovery | undefined;
       if (ending) {
         const rest = scanner.end();
         open = rest.open;
@@ -690,7 +610,7 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
         // EOF recovery still serves transport source failures; its owner closes the scan afterwards.
         closed = true;
         if (delivered === 0)
-          yield shaped<StreamItem<O>>(bareFailure({ kind: "no-json-found" }, reported));
+          yield shaped<AzaJsonStreamItem<O>>(bareFailure({ kind: "no-json-found" }, reported));
         else if (matched === 0)
           yield failed(noMatch(opts, compatible?.recovered), compatible?.diagnostics);
         if (summary && includeSummary) yield summaryItem();
@@ -700,125 +620,37 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       if (!exhausted) halt();
     }
   }
-  /**
-   * Runs a drain the caller left unread to its end, holding what it yields for the next iteration.
-   * Past `maxRetained` the stream stops with a typed reason: holding more would grow without bound
-   * for a caller who never reads, and dropping would lose data.
-   */
-  const settle = (): void => {
-    const rest = pendingDrain;
-    pendingDrain = undefined;
-    if (rest === undefined) return;
-    // An unread report is retained with its result (HLD: input buffering alone does not bound
-    // reports). One root's matches share one report object, so it is charged once.
-    let charged: Diagnostics | undefined;
-    for (let next = rest.next(); next.done !== true; next = rest.next()) {
-      const report = "diagnostics" in next.value ? next.value.diagnostics : undefined;
-      const units =
-        itemUnits(next.value) +
-        (report === undefined || report === charged
-          ? 0
-          : report.repairs.length + report.errors.length);
-      charged = report ?? charged;
-      // Compact only after at least half was consumed: delivery stays amortized constant time,
-      // and interleaved feeds cannot grow an array of cleared slots without bound.
-      if (unreadHead > 0 && 2 * unreadHead >= unread.length) {
-        unread.copyWithin(0, unreadHead);
-        unread.length -= unreadHead;
-        unreadHead = 0;
-      }
-      unread.push({ item: next.value, units });
-      unreadUnits += units;
-      if (unreadUnits > opts.maxRetained) {
-        unreadStop = failed({ kind: "limit-reached", resource: "unread", limit: opts.maxRetained });
-        rest.return();
-        halt();
-        return;
-      }
-    }
-  };
-  /**
-   * What one `feed` or `end` hands back: the held items first, then its own drain. A consumer who
-   * leaves early closes the stream, as with any drain (HLD: stop when the consumer stops).
-   */
-  function* deliver(
-    own: Generator<StreamItem<O>, void, undefined> | undefined,
-  ): Generator<StreamItem<O>, void, undefined> {
-    let exhausted = false;
-    try {
-      // The queue is re-read before every pull of `own`: a `snapshot()` or `feed()` between two reads
-      // of this iterator may have settled the rest of `own` into the queue, in order.
-      for (;;) {
-        if (disposed) break;
-        const held = unread[unreadHead];
-        if (held !== undefined) {
-          unread[unreadHead++] = undefined;
-          if (unreadHead === unread.length) {
-            unread.length = 0;
-            unreadHead = 0;
-          }
-          unreadUnits -= held.units;
-          yield held.item;
-          continue;
-        }
-        if (unreadStop !== undefined) {
-          const stop = unreadStop;
-          unreadStop = undefined;
-          yield stop;
-          break;
-        }
-        const next = own?.next();
-        if (next === undefined || next.done === true) {
-          if (pendingDrain === own) pendingDrain = undefined;
-          break;
-        }
-        // A terminal drain has no more input work; retain its summary, not its suspended scan frame.
-        if (closed && pendingDrain === own) settle();
-        yield next.value;
-      }
-      exhausted = true;
-    } finally {
-      if (!exhausted) {
-        own?.return();
-        close();
-      }
-    }
-  }
-  /** Settles the previous drain, then hands back the held items followed by `own`. */
-  const start = (
-    own: () => Generator<StreamItem<O>, void, undefined>,
-  ): IterableIterator<StreamItem<O>> => {
-    pendingDrain = own();
-    return deliver(pendingDrain);
-  };
-  /**
-   * After the stream closed, whatever is still held — values from an unread drain and the stop that
-   * ended it — goes to the next caller; only then does the stream answer `stream-closed`.
-   */
-  const closedAnswer = (): IterableIterator<StreamItem<O>> =>
-    unreadHead < unread.length || unreadStop !== undefined
-      ? deliver(undefined)
-      : one({ kind: "stream-closed" });
+  const settle = drains.settle;
+  const start = drains.start;
+  const closedAnswer = drains.closedAnswer;
   // Built from the view itself, so a stream without one has no `snapshot` to call at all.
-  const snapshotOf = (viewer: Snapshotter) => (): SnapshotResult => {
+  const readSnapshot = (viewer: Snapshotter): AzaJsonSnapshotResult => {
     if (closedSnapshot !== undefined) {
       if (view?.mode === "shared" && memo !== undefined) return memo.result;
       const result = closedSnapshot();
       if (view?.mode === "shared") memo = { revision, result };
       return result;
     }
-    settle();
     if (memo?.revision === revision) return memo.result;
     const result = takeSnapshot(viewer);
     if (view?.mode === "shared") memo = { revision, result };
     return result;
   };
+  const snapshotOf = (viewer: Snapshotter) => (): AzaJsonSnapshotResult => {
+    if (closedSnapshot === undefined) settle();
+    return readSnapshot(viewer);
+  };
   // Closed views reuse their cut record; an owned pull must also own this mutable metadata.
-  const snapshotCut = (viewer: Snapshotter, cut: Cut): Cut => viewer.finished(cut) as Cut;
+  const snapshotCut = (viewer: Snapshotter, cut: AzaJsonCut): AzaJsonCut =>
+    viewer.finished(cut) as AzaJsonCut;
   const takeSnapshot = (
     viewer: Snapshotter,
-    state?: { verdict: Verdict | Limit | undefined; cut: Cut | undefined },
-  ): SnapshotResult => {
+    state?: {
+      verdict: Verdict | Limit | undefined;
+      cut: AzaJsonCut | undefined;
+      limited: readonly AzaJsonLimited[] | undefined;
+    },
+  ): AzaJsonSnapshotResult => {
     const open = viewer.open();
     if (open !== undefined) {
       // A bound that ended the stream, or the verdict already standing against the root in progress
@@ -828,37 +660,42 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       const live = state === undefined ? scanner.cut() : state.cut;
       // No cut: the root is finished, held only until a comma could start a list.
       const cut = live === undefined ? undefined : snapshotCut(viewer, live);
-      if (verdict !== undefined) {
-        return { ok: false, failure: { ...verdict, recovered: recovered(open, cut) } };
-      }
-      return {
-        ok: true,
-        value:
-          cut === undefined
-            ? { value: open, valueIndex: delivered, complete: true }
-            : { value: open, valueIndex: delivered, complete: false, cut },
-      };
+      const recovery = recovered(
+        open,
+        cut,
+        state === undefined ? scanner.openLimited() : state.limited,
+      );
+      if (verdict !== undefined) return { ok: false, failure: { ...verdict, recovered: recovery } };
+      return { ok: true, value: snapshotRecord(recovery, delivered) };
     }
     if (last === undefined) return { ok: true, value: undefined };
     const value = viewer.finished(last.value);
     const cut = last.cut === undefined ? undefined : snapshotCut(viewer, last.cut);
+    const recovery = recovered(value, cut, last.limited);
     if (last.verdict !== undefined)
-      return { ok: false, failure: { ...last.verdict, recovered: recovered(value, cut) } };
-    return {
-      ok: true,
-      value:
-        cut === undefined
-          ? { value, valueIndex: last.index, complete: true }
-          : { value, valueIndex: last.index, complete: false, cut },
-    };
+      return { ok: false, failure: { ...last.verdict, recovered: recovery } };
+    return { ok: true, value: snapshotRecord(recovery, last.index) };
   };
+
+  const snapshot = views === undefined ? undefined : snapshotOf(views);
+  const access = snapshot === undefined ? undefined : exposeView(view, snapshot);
+  // The drain already owns progress; settling it here would reenter the running generator.
+  const preview =
+    views === undefined
+      ? undefined
+      : previewFeature?.create(
+          () => readSnapshot(views),
+          () => delivered,
+          pacing?.publicationMilliseconds,
+          view?.publicationKind,
+        );
 
   const feedSlice = (
     chunk: string | Uint8Array,
     sourceOffset: number,
     finalSlice: boolean,
-    includeSummary = false,
-  ): IterableIterator<StreamItem<O>> => {
+    manualFeed = false,
+  ): IterableIterator<AzaJsonStreamItem<O>> => {
     settle();
     if (closed) return closedAnswer();
     const index = chunkIndex;
@@ -868,26 +705,35 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       // Only a byte chunk can leave a sequence pending or the byte-order mark undecided; flush that
       // before the text. The first text chunk settles the mark, so later ones skip the flush.
       if (!decoder.idle) {
-        const flushed = decoder.decode(new Uint8Array(0), index, true);
-        if ("unsupported" in flushed) return refuseEncoding(flushed);
-        supplyDecoded(flushed);
+        supplyDecoded(decoder.decode(new Uint8Array(0), index, true));
       }
       positions.add(decoder.decoded, index, "utf16", sourceOffset, 1);
       decoder.advance(chunk);
       scanner.supply(chunk);
       revision++;
     } else {
-      const decoded = decoder.decode(chunk, index, false, sourceOffset);
-      if ("unsupported" in decoded) return refuseEncoding(decoded);
-      supplyDecoded(decoded);
+      supplyDecoded(decoder.decode(chunk, index, false, sourceOffset));
     }
     // The transport emits its terminal summary after upstream cleanup; manual drains own theirs.
-    return start(() => drain(false, includeSummary));
+    const values = () => drain(false, manualFeed);
+    if (preview === undefined) return start(values);
+    // The validated feature is present here; its snapshot uses the same selection as the drain.
+    return start(function* withPreview() {
+      yield* values();
+      // Settling clears the pending drain; obsolete previews need no copy.
+      if (closed || !drains.pending) return;
+      // Push callers own the next feed; pull streams can coalesce while their source is ready.
+      const update = preview.update(manualFeed);
+      if (update !== undefined) {
+        yield update;
+        preview.resume();
+      }
+    } as typeof values);
   };
   const parser = {
     // A string chunk flushes an incomplete byte sequence first: those bytes arrived earlier, and a
     // string cannot supply their continuation without reordering two source channels.
-    feed(chunk: string | Uint8Array): IterableIterator<StreamItem<O>> {
+    feed(chunk: string | Uint8Array): IterableIterator<AzaJsonStreamItem<O>> {
       settle();
       if (closed) return closedAnswer();
       if (typeof chunk !== "string" && !isBytes(chunk)) {
@@ -895,12 +741,10 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
       }
       return feedSlice(chunk, 0, true, true);
     },
-    end(): IterableIterator<StreamItem<O>> {
+    end(): IterableIterator<AzaJsonStreamItem<O>> {
       settle();
       if (closed) return closedAnswer();
-      const flushed = decoder.decode(new Uint8Array(0), chunkIndex, true);
-      if ("unsupported" in flushed) return refuseEncoding(flushed);
-      supplyDecoded(flushed);
+      supplyDecoded(decoder.decode(new Uint8Array(0), chunkIndex, true));
       return start(() => drain(true));
     },
     close,
@@ -908,41 +752,19 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
   // The member exists only when a view does: a stream built without one must not carry a method
   // whose every call would fail, and the type already says it is absent.
   const build: StreamBuild<O> = {
-    parser: (views === undefined
-      ? parser
-      : { ...parser, snapshot: snapshotOf(views) }) as StreamParser<O>,
+    parser: (access === undefined ? parser : { ...parser, ...access }) as AzaJsonStreamParser<O>,
+    view: access,
     feedSlice,
+    workMilliseconds: pacing?.workMilliseconds,
+    // Both routes use this stream's validated feature and selected snapshot type.
+    previewWait: preview?.wait as StreamBuild<O>["previewWait"],
     summary,
-    summarise: (complete) => summarise(complete) as StreamItem<O>,
+    summarise: (complete) => summarise(complete) as AzaJsonStreamItem<O>,
     closed: () => closed,
     abandoned: () => abandoned,
     failed,
     recovery: (pending) => {
-      const diagnostics =
-        pending !== undefined && "diagnostics" in pending ? pending.diagnostics : undefined;
-      if (
-        pending !== undefined &&
-        "ok" in pending &&
-        !pending.ok &&
-        "recovered" in pending.failure
-      ) {
-        const held = pending.failure.recovered;
-        return held === undefined ? { diagnostics } : { recovered: held, diagnostics };
-      }
-      if (pending !== undefined && !("kind" in pending) && pending.ok) {
-        if (!scanner.selecting)
-          return { recovered: recovered(pending.value, last?.cut), diagnostics };
-        if (Array.isArray(last?.value)) {
-          // Match identity locates the unread suffix without charging every successful delivery.
-          const matches: readonly unknown[] = last.value;
-          const index = matches.indexOf(pending.value);
-          if (index >= 0)
-            return { recovered: recovered(matches.slice(index), last.cut), diagnostics };
-        }
-      }
-      // Cancellation transfers decoded text without EOF repair, just as a storage-bound stop does.
-      if (!fragments) scanner.stopPending();
-      return stopRecovery(scanner.recovery());
+      return recoverStream(scanner, fragments, last, stopRecovery, pending);
     },
     recoverOpen: () => {
       const open = delivered;
@@ -958,13 +780,17 @@ export function buildStreamParser<O extends StreamParserOptions = Record<never, 
             return result;
           }
         } else if (!scanner.selecting) {
-          result.recovered = recovered(item.value, "cut" in item ? item.cut : undefined);
+          result.recovered = recovered(
+            item.value,
+            "cut" in item ? item.cut : undefined,
+            "limited" in item ? item.limited : undefined,
+          );
           return result;
         }
       }
       // A selected root drains as one item per match; `last` holds them all with the root's cut.
       if (scanner.selecting && last?.index === open)
-        result.recovered = recovered(last.value, last.cut);
+        result.recovered = recovered(last.value, last.cut, last.limited);
       return result;
     },
   };

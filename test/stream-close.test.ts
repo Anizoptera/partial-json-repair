@@ -124,7 +124,7 @@ describe("close()", () => {
 
   it("refuses malformed close settings without stopping delivery", async () => {
     const items = parseStream(['{"a":1} ']);
-    for (const settings of [null, { singal: new AbortController().signal }, { signal: 1 }])
+    for (const settings of [false, { singal: new AbortController().signal }, { signal: 1 }])
       expect(configurationCause(() => items.close(settings as never))).toMatchObject({
         kind: "invalid-options",
       });

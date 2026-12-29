@@ -76,11 +76,11 @@ export const wholeTextMemoryProbe = (
       throw Error("Root emitted no fragment");
     } finally { parser.close(); }
   }
-  function owner(kind, scheduled, selected = true) {
+  function owner(kind, scheduled, selected, paddingBlocks = 32) {
     // Keep binary fixture scratch small: its native storage is unrelated to returned text.
     let bytes = Buffer.allocUnsafe(65536);
     let seed = 1729, padding = "";
-    for (let block = 0; block < 32; block++) {
+    for (let block = 0; block < paddingBlocks; block++) {
       for (let offset = 0; offset < bytes.length; offset += 4) {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
         bytes.writeUInt32LE(seed, offset);
@@ -173,7 +173,13 @@ export const wholeTextMemoryProbe = (
       retainedInputDigest: held.digest}));
     held.input = undefined;
     held.backing = undefined;
-    const after = await heap();
+    // An over-bound sample is collected and read again, up to twice, keeping the lowest: on Node
+    // the sparse subject read 84 KB to 567 KB for identical work and once 1.01 MB (1 of 18 runs),
+    // garbage a collection had not settled; storage the result retains survives every collection,
+    // and this fixture's input is the 4 MB the control detects.
+    let after = await heap();
+    for (let retry = 0; retry < 2 && after - baseline > 1000000; retry++)
+      after = Math.min(after, await heap());
     const control = before - baseline, subject = after - baseline;
     console.log(JSON.stringify({kind, selected: held.selected, cooperative, control, subject}));
     // Diagnose a failed bound while the result is held; clearing it first loses its retaining path.
@@ -181,7 +187,7 @@ export const wholeTextMemoryProbe = (
     if (!(control >= 2000000)) throw Error("Heap control did not detect caller storage: "
       + control + "; check the heap counter field and retained-input fixture");
     if (!(subject <= 1000000)) {
-      throw Error("Returned ${operation} text retained unrelated input: "
+      throw Error("${operation} process heap grew by " + subject + " bytes, above the retained-storage bound. Compare a constant result and inspect retaining paths: "
         + kind + " (" + (held.selected ? "selected" : "whole")
         + ", " + (cooperative ? "cooperative" : "sync") + ")");
     }
@@ -195,15 +201,6 @@ export const wholeTextMemoryProbe = (
     validate(${operation}(source, options), "quoted", true${operation === "findJsonSpan" ? ", undefined, source.length" : ""});
     validate(await ${operation}Async(source, {...options, execution: cooperative}), "quoted", true${operation === "findJsonSpan" ? ", undefined, source.length" : ""});
   }
-  // The many-path selector's one-time setup survives release and lands near the bound when the
-  // first measured sparse case pays it, so warm that route the same way.
-  if (${operation === "findJsonSpan" ? "false" : "true"}) {
-    const options = {select: select(Array.from({length: sparseCount}, (_,index) => ["a" + index]))};
-    const source = '{' + Array.from({length: sparseCount}, (_,index) =>
-      '"a' + index + '":' + JSON.stringify(text + index)).join(',') + '}';
-    validate(${operation}(source, options), "sparse", true);
-    validate(await ${operation}Async(source, {...options, execution: cooperative}), "sparse", true);
-  }
   await heap();
   const cases = [
     ...(${JSON.stringify(operation)} === "parse" ? fragmentKinds.map(kind => ({kind, selected: true})) : []),
@@ -212,6 +209,14 @@ export const wholeTextMemoryProbe = (
   ];
   for (const {kind, selected} of cases) {
     for (const cooperative of [false, true]) {
+      // Selecting every field misses the skip path between sparse matches.
+      // Warm that same route just before its baseline, varying only padding.
+      if (kind === "sparse") {
+        const warm = owner(kind, cooperative, selected, 1);
+        validate(await warm.result, kind, selected);
+        warm.input = warm.result = undefined;
+        await heap();
+      }
       const baseline = await heap();
       // Finish fixture construction in its own host task before observing ownership.
       const held = await new Promise(resolve =>

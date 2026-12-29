@@ -3,7 +3,8 @@
 
 /**
  * The ordinary commit-path gate: it PREPARES what Git is about to commit, then validates the working
- * tree, naming any path where the tree and the commit differ.
+ * tree; when that fails while the tree differs from the commit, it re-judges the commit's own tree
+ * and refuses only if that fails too, so files the commit does not carry never block it.
  * Hooks prevent accidents, not deliberate bypasses. `--no-verify` still works, and that is
  * sufficient: an accident is what this stops, while a bypass is a decision someone made and can be
  * seen making.
@@ -12,13 +13,13 @@
  * remembering failed once: a pipeline's exit status is its LAST stage's, so
  * `bun run check | tail -4 && git commit` reads `tail`'s zero and commits over a red lane.
  *
- * THE HOOK IS NOT THE GATE. It runs the fast checks that judge what this commit carries, and only
+ * THE HOOK IS THE FAST GATE. It runs the fast checks that judge what this commit carries, and only
  * those: `scripts/check.ts --changed` picks each step by the paths it reads and limits it to them,
  * and leaves out the steps marked `hook: "skip"` (packing, the second test runtime, the async
- * replay), whose wait would not earn its value on every commit. `bun run check` and CI run
+ * replay), whose wait would not earn its value on every commit. `bun run check` runs
  * everything. A hook people wait on gets bypassed, and then none of its checks protect anything, so
- * it aims at well under the 10 s warning. Rust is in neither: `bun run rust:check` runs by hand when
- * `rust/` changes.
+ * it aims at well under the 10 s warning. Skipped steps the commit reaches, Rust included, are named in a
+ * follow-up line for the committer to run.
  *
  * PREPARE, DO NOT REJECT. An automatic fix has exactly one right answer, so rejecting a commit that
  * needs one only hands the author a round trip to run a command the hook could have run itself.
@@ -41,22 +42,17 @@
  * nothing, which is the ordinary case for a set difference, and `set -u` aborts on the very
  * variable the HLD branch exists to test for.
  *
- * `.githooks/pre-commit` is a SYMLINK to this file, so the gate exists once. It was two files for a
- * while — Git needs that exact filename, and a one-line shell shim was the obvious way to give it
- * one. The cost only showed up later: a commit replaced this file and left the other one holding a
- * whole rival copy of the gate, which is what Git actually ran, for four commits, silently. The
- * shim's premise was also untrue. It said a symlink would rest on Bun resolving the link to find
- * the TypeScript loader; Bun 1.4 runs TypeScript from an extension-less path either way, measured.
- * `wiring:check` fails the lane if the link is ever broken or replaced, or if `core.hooksPath` stops
- * pointing at `.githooks`, because nothing else reveals which file Git runs — or whether it runs one
- * at all. The shebang is what lets Git exec the link directly.
+ * The shared hook launcher only locates Bun. Keep all gate logic here so direct and
+ * Git invocations cannot drift apart.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { copyFileSync, existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
+import { findLeaks, leakReport, privateTokens } from "./private-tokens";
 import type { ScriptRun } from "./run-script";
 import { HOOK_DEADLINE_MS, HOOK_ERROR_MS, HOOK_WARN_MS, runScript } from "./run-script";
+import { scratchDir } from "./scratch";
 
 const started = performance.now();
 /** Every script this hook ran, kept only so a slow run can name WHICH part was slow. */
@@ -90,7 +86,7 @@ const reportDuration = (): void => {
         ? ""
         : `, slowest \`bun run ${slowest.script}\` at ${seconds(slowest.ms)}`) +
       (detail === undefined || detail === "" ? "" : ` (${detail})`) +
-      `. Your commit is unaffected — this is the hook to fix, not the change.`,
+      `. Your commit is unaffected; the hook is what needs fixing: make that step fit the budget, and only if it cannot, mark it \`hook: "skip"\` with a \`followUp\` in scripts/check.ts (scripts/AGENTS.md "The commit hook is the fast gate").`,
   );
 };
 
@@ -112,8 +108,12 @@ const GIT_ENV = { ...process.env, GIT_LITERAL_PATHSPECS: "1" };
 
 /** `undefined` when git exits non-zero, for the callers that treat that as an answer rather than a
  *  breakage. */
+// No output cap: spawnSync's default maxBuffer (1 MiB) killed `git diff --cached` on a commit
+// that vendors a whole crate, and the hook then reported "git failed" with nothing to fix.
+const NO_CAP = { maxBuffer: Number.POSITIVE_INFINITY } as const;
+
 const tryGit = (...args: readonly string[]): string | undefined => {
-  const result = spawnSync("git", args, { encoding: "utf8", env: GIT_ENV });
+  const result = spawnSync("git", args, { encoding: "utf8", env: GIT_ENV, ...NO_CAP });
   return result.status === 0 ? result.stdout : undefined;
 };
 
@@ -125,7 +125,7 @@ const git = (...args: readonly string[]): string =>
 
 /** Raw bytes, for content that has to survive a round trip through this process unchanged. */
 const gitBytes = (...args: readonly string[]): Buffer => {
-  const result = spawnSync("git", args, { env: GIT_ENV });
+  const result = spawnSync("git", args, { env: GIT_ENV, ...NO_CAP });
   return result.status === 0
     ? result.stdout
     : fail(`pre-commit: \`git ${args.join(" ")}\` failed, so nothing was committed.`);
@@ -157,13 +157,39 @@ if (gitPaths("diff", "--cached", "--name-only", "--", "HLD.md").length > 0) {
   if (process.env["HLD_APPROVED_BLOB"] !== approved) {
     fail(
       "HLD.md is staged and HLD_APPROVED_BLOB does not name its bytes.",
-      `  Approved this exact delta? Re-run with HLD_APPROVED_BLOB=${approved}`,
+      // `export`, not an inline `VAR=… git commit` prefix: agent shells can wrap the command so the
+      // prefix never reaches this hook, and the same refusal repeats with no hint why.
+      `  Approved this exact delta? Run \`export HLD_APPROVED_BLOB=${approved}\`, then commit again.`,
       "  Edited HLD.md after approval? The hash moved — the maintainer must see the new bytes.",
       "  Did not mean to touch HLD.md? `git restore --staged HLD.md`.",
       "",
       "  CONFIRMATION, NOT PERMISSION: nothing here knows whether approval happened, and the first",
       "  line above hands you the value that clears it. Do not stall waiting to be let through.",
     );
+  }
+}
+
+// Private names must never reach this public history (scripts/private-tokens.ts says why). Only
+// ADDED lines of the staged candidate are judged: a removed line leaves nothing behind, and an
+// unstaged edit is not in this commit. `-U0` and no rename detection keep every added line visible
+// once; `--no-ext-diff`/`--no-color` keep the format parseable whatever the committer configured.
+{
+  const tokens = privateTokens();
+  if (tokens.length > 0) {
+    const diff = git("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames");
+    const added: [string, string][] = [];
+    let file = "";
+    let line = 0;
+    for (const text of diff.split("\n")) {
+      if (text.startsWith("+++ ")) file = text.slice(text.startsWith("+++ b/") ? 6 : 4);
+      else if (text.startsWith("@@")) line = Number(/\+(\d+)/u.exec(text)?.[1] ?? 0);
+      else if (text.startsWith("+")) added.push([`${file}:${String(line++)}`, text.slice(1)]);
+    }
+    // The path itself is published too (a new file named after a private project).
+    for (const path of gitPaths("diff", "--cached", "--name-only", "--diff-filter=A"))
+      added.push([path, path]);
+    const leaks = findLeaks(added, tokens);
+    if (leaks.length > 0) fail(...leakReport("pre-commit", leaks));
   }
 }
 
@@ -385,27 +411,81 @@ if (formattedInIndex.length > 0) {
   );
 }
 
+/**
+ * The same checks on the commit's OWN tree: the index written out as a tree, extracted to scratch,
+ * with each ignored dependency home (`node_modules`) linked from the working tree, since the archive
+ * omits them and installing would cost minutes. Checks read Git too (`git rev-parse`, pins at a
+ * revision), so the run sees this repository with the scratch tree as its work tree and a COPY of
+ * the candidate index: a clean tree holding exactly the commit, and nothing can write the real
+ * index. Run only after the working tree failed while it differs from the commit, so a passing
+ * commit never pays for it.
+ */
+const checkCommitTree = async (): Promise<ScriptRun> => {
+  using tree = scratchDir("pjr-commit-tree-");
+  using indexCopy = scratchDir("pjr-commit-index-");
+  const index = join(indexCopy.path, "index");
+  copyFileSync(process.env.GIT_INDEX_FILE ?? git("rev-parse", "--git-path", "index").trim(), index);
+  const untar = spawnSync("tar", ["-x", "-C", tree.path], {
+    input: gitBytes("archive", git("write-tree").trim()),
+    ...NO_CAP,
+  });
+  if (untar.status !== 0)
+    fail(`pre-commit: extracting the commit's tree failed: ${untar.stderr.toString("utf8")}`);
+  const homes = gitPaths("ls-files", "--others", "--ignored", "--exclude-standard", "--directory");
+  // `--directory` names an ignored directory once, with a trailing slash.
+  for (const home of homes.map((p) => (p.endsWith("/") ? p.slice(0, -1) : p))) {
+    if (basename(home) !== "node_modules") continue;
+    mkdirSync(join(tree.path, dirname(home)), { recursive: true });
+    symlinkSync(join(process.cwd(), home), join(tree.path, home));
+  }
+  const result = await runScript("check:commit", deadline, ["--changed", ...changed], tree.path, {
+    GIT_DIR: git("rev-parse", "--absolute-git-dir").trim(),
+    GIT_WORK_TREE: tree.path,
+    GIT_INDEX_FILE: index,
+  });
+  runs.push(result);
+  return result;
+};
+
 // The checks read the working tree, and the commit is the index this hook was handed. Wherever they
 // differ, a failure may come from bytes the commit does not hold: an unstaged edit or an untracked
-// file that typecheck and test discovery read, often another agent's. Validating the commit's own tree
-// would mean materialising it with every `node_modules` on every commit; naming the difference costs
-// two Git calls, and only a failure needs it, so a passing commit stays silent and skips them.
-await runOrFail("check:commit", ["--changed", ...changed], () => {
+// file that typecheck and test discovery read, often another agent's. A refusal there blocked a
+// correct commit (a Markdown-only commit refused by a table check reading another batch's
+// uncommitted record change), so the hook re-judges the commit on its own tree and refuses only if
+// that fails too. The difference costs two Git calls and the rerun a scratch tree, both on the
+// failure path alone: a passing commit stays silent and pays nothing.
+const reproduce = `Fix what is reported above; reproduce it with \`bun scripts/check.ts --commit --changed ${changed.join(" ")}\`.`;
+const gate = await run("check:commit", ["--changed", ...changed]);
+if (gate.kind === "stopped") {
+  fail(
+    gate.output,
+    `pre-commit: \`bun run check:commit\` was still running after ${String(HOOK_DEADLINE_MS / 1000)}s and was killed, so nothing was committed.`,
+  );
+}
+if (gate.kind === "failed") {
   const outsideCommit = [
     ...gitPaths("diff", "--name-only"),
     ...gitPaths("ls-files", "--others", "--exclude-standard"),
   ];
-  return [
-    "pre-commit: the commit checks failed, so nothing was committed.",
-    ...(outsideCommit.length === 0
-      ? []
-      : [
-          `pre-commit: the checks read the working tree, which differs from this commit in: ${outsideCommit.join(" ")}`,
-          "pre-commit: if the failure is in one of those files, it is not this commit's defect.",
-        ]),
-    `Fix what is reported above; reproduce it with \`bun scripts/check.ts --commit --changed ${changed.join(" ")}\`.`,
-  ];
-});
+  if (outsideCommit.length === 0)
+    fail(gate.output, "pre-commit: the commit checks failed, so nothing was committed.", reproduce);
+  const own = await checkCommitTree();
+  if (own.kind !== "passed")
+    fail(
+      own.output,
+      "pre-commit: the commit checks failed on the commit's own tree too, so nothing was committed.",
+      reproduce,
+    );
+  console.error(
+    `pre-commit: the working tree failed only through files this commit does not carry (${outsideCommit.join(" ")}); the commit's own tree passes the same checks, so it is committed. The working-tree failure belongs to whoever commits those files.`,
+  );
+}
+
+// Slow checks the hook skipped but this commit made due: check.ts prints them as one line, and a passing
+// run is otherwise silent, so relay just that line or the committer never learns they are owed.
+for (const line of runs.at(-1)?.output.split("\n") ?? []) {
+  if (line.startsWith("check: not run in the hook")) console.log(`pre-commit: ${line.slice(7)}`);
+}
 
 // Last, so it measures everything the commit waited for. Silent unless the hook is over budget.
 reportDuration();

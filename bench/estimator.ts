@@ -57,7 +57,7 @@ const grow = (k: number, ms: number, minBatchMs: number): number =>
  * run for seconds, and one that suits the fastest reads the timer rather than the code on the
  * slowest.
  */
-const calibrate = (fn: () => void, minBatchMs: number): number => {
+const calibrate = (fn: () => unknown, minBatchMs: number): number => {
   let k = 1;
   for (;;) {
     const t0 = performance.now();
@@ -143,7 +143,7 @@ const WARMUP = 100;
  * Alone it carries no error bar — its own batch spread describes contention during this process, not
  * the reproducibility of the number. Pass several processes' results to {@link combine} for that.
  */
-export const estimate = (fn: () => void, options: EstimateOptions = {}): number => {
+export const estimate = (fn: () => unknown, options: EstimateOptions = {}): number => {
   const { minBatchMs, patience, maxBatches, budgetMs } = { ...DEFAULTS, ...options };
   const k = calibrate(fn, minBatchMs);
   const start = performance.now();
@@ -216,6 +216,60 @@ export const estimateAsync = async (
 };
 
 /**
+ * {@link estimate} for several subjects compared IN ONE PROCESS, in nanoseconds per call each.
+ *
+ * Their batches run round-robin, one batch of each subject per round, so load that rises or falls
+ * during the run lands on every subject alike and their RATIO cancels it; timing A's batches and
+ * then B's would hand all the drift to one side. This is the instrument for "is the change slower"
+ * (`bench/ab.ts`, `bench/whole-routes.ts`) and for cost-class assertions in tests
+ * (`test/cost-ratio.ts`): each keeps the same calibration, warm-up floor and patience as one
+ * {@link estimate}, so none of them re-derives what this file measured (the cold-JIT pessimism a
+ * fixed small call count reads on Bun, a batch below the clock's resolution).
+ *
+ * Patience counts ROUNDS in which no subject's minimum improved; `budgetMs` and `maxBatches` apply
+ * per subject, so adding a subject never shortens the others' timing.
+ */
+export const estimateEach = <Name extends string>(
+  subjects: Readonly<Record<Name, () => unknown>>,
+  options: EstimateOptions = {},
+): Record<Name, number> => {
+  const { minBatchMs, patience, maxBatches, budgetMs } = { ...DEFAULTS, ...options };
+  const names = Object.keys(subjects) as Name[];
+  const batch = new Map(names.map((name) => [name, calibrate(subjects[name], minBatchMs)]));
+  const start = performance.now();
+  // Warm-up gets half of every subject's budget (see `estimate`), round-robin like the timing, so a
+  // slow first subject cannot spend it all and leave the others cold.
+  const warmUntil = start + (budgetMs * names.length) / 2;
+  const warm = new Map(names.map((name) => [name, Math.max(batch.get(name) ?? 1, WARMUP)]));
+  for (let i = 0, most = Math.max(...warm.values()); i < most; i++) {
+    if (performance.now() >= warmUntil) break;
+    for (const name of names) if (i < (warm.get(name) ?? 0)) subjects[name]();
+  }
+  const deadline = start + budgetMs * names.length;
+  const best = new Map(names.map((name) => [name, Infinity]));
+  for (let round = 0, unbeaten = 0; round < maxBatches && unbeaten < patience; round++) {
+    let improved = false;
+    for (const name of names) {
+      const k = batch.get(name) ?? 1;
+      const run = subjects[name];
+      const t0 = performance.now();
+      for (let i = 0; i < k; i++) run();
+      const each = ((performance.now() - t0) * 1e6) / k;
+      if (each < (best.get(name) ?? Infinity)) {
+        best.set(name, each);
+        improved = true;
+      }
+    }
+    unbeaten = improved ? 0 : unbeaten + 1;
+    if (performance.now() > deadline) break;
+  }
+  return Object.fromEntries(names.map((name) => [name, best.get(name) ?? Infinity])) as Record<
+    Name,
+    number
+  >;
+};
+
+/**
  * How many standard deviations the reported bar spans.
  *
  * Two independent reasons land on the same number, which is the only reason to trust it. It is the
@@ -225,6 +279,24 @@ export const estimateAsync = async (
  * from forks systematically under-reports what a re-run will actually differ by.
  */
 const SIGMAS = 3;
+
+/**
+ * The median of `samples`, the two middle values averaged on an even count; `NaN` when empty. Every
+ * cross-process or cross-repeat figure in the benches goes through this one function, so two reports
+ * of the same samples cannot disagree (a copy taking the upper middle on even counts once did).
+ * Sorts a copy: callers keep their samples in run order.
+ */
+export const median = (samples: readonly number[]): number => {
+  // oxlint-disable-next-line unicorn/no-array-sort -- a fresh array; toSorted exceeds rust/bench's compiler library floor, which imports this file.
+  const sorted = [...samples].sort((a, b) => a - b);
+  // The middle one or two elements, whichever the parity gives; averaging them is the median either
+  // way. Taken as a slice rather than by index so no bound has to be asserted.
+  const middle = sorted.slice(
+    Math.floor((sorted.length - 1) / 2),
+    Math.floor(sorted.length / 2) + 1,
+  );
+  return middle.reduce((a, b) => a + b, 0) / middle.length;
+};
 
 /**
  * Samples from independent processes into one figure and its error bar.
@@ -242,14 +314,7 @@ const SIGMAS = 3;
  * in ONE run, where machine state cancels the way {@link Estimate} ratios already cancel it.
  */
 export const combine = (samples: readonly number[]): Estimate => {
-  const sorted = samples.toSorted((a, b) => a - b);
-  // The middle one or two elements, whichever the parity gives; averaging them is the median either
-  // way. Taken as a slice rather than by index so no bound has to be asserted.
-  const middle = sorted.slice(
-    Math.floor((sorted.length - 1) / 2),
-    Math.floor(sorted.length / 2) + 1,
-  );
-  const value = middle.reduce((a, b) => a + b, 0) / middle.length;
+  const value = median(samples);
   const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
   const variance =
     samples.reduce((total, x) => total + (x - mean) ** 2, 0) / Math.max(1, samples.length - 1);

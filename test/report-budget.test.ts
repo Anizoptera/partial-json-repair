@@ -2,9 +2,10 @@
 
 import { describe, expect, it } from "vitest";
 
-import { createStreamParser, parseMany, diagnostics } from "../src/index";
+import { createStreamParser, parse, parseMany, project, diagnostics } from "../src/index";
 
-/** A root whose report overflows the default cap: one `trailing-comma` repair per member. */
+/** A root whose report overflows `CAPPED`: one `trailing-comma` repair per member. */
+const CAPPED = diagnostics({ maxEntries: 1000 });
 const ROOT = `[${"[1,],".repeat(1500)}]`;
 const TEXT = `${ROOT}\n${ROOT}\n${ROOT}`;
 
@@ -14,6 +15,34 @@ const shape = (report: { repairs: readonly unknown[]; entriesComplete: boolean }
 ];
 
 describe("maxEntries bounds each report, never the call", () => {
+  it("keeps mixed repair totals and confidence when detail is omitted", () => {
+    const input = `{${"a:1,a:2,".repeat(40)}b:3}`;
+    const full = parse(input, { diagnostics });
+    const capped = parse(input, { diagnostics: diagnostics({ maxEntries: 1 }) });
+    expect(capped.ok).toBe(true);
+    expect(full.ok).toBe(true);
+    if (!full.ok || !capped.ok) return;
+    expect(capped.value).toEqual(full.value);
+    expect(capped.diagnostics?.counts).toEqual(full.diagnostics?.counts);
+    expect(capped.diagnostics?.confidence).toBe(full.diagnostics?.confidence);
+    expect(capped.diagnostics?.repairs).toHaveLength(1);
+    expect(capped.diagnostics?.entriesComplete).toBe(false);
+  });
+
+  it("includes omitted scanner penalties when schema repairs extend a report", () => {
+    const input = `{${"n:1,n:2,".repeat(12)}Title:'ok'}`;
+    const schema = { type: "object", properties: { title: { type: "string" } } };
+    const full = project(schema, input, { diagnostics });
+    const capped = project(schema, input, { diagnostics: diagnostics({ maxEntries: 1 }) });
+    expect(full.ok && capped.ok).toBe(true);
+    if (!full.ok || !capped.ok) return;
+    expect(capped.value).toEqual(full.value);
+    expect(capped.diagnostics.counts).toEqual(full.diagnostics.counts);
+    expect(capped.diagnostics.fits.length).toBeGreaterThan(0);
+    expect(capped.diagnostics.confidence).toBe(full.diagnostics.confidence);
+    expect(capped.diagnostics.confidence).toBeLessThan(0.5);
+  });
+
   // `maxEntries` "caps the entries one report retains" (docs/API.md). A cap shared by the call
   // left the second and third roots of a stream or `parseMany` with empty reports.
   const expected = [
@@ -23,7 +52,7 @@ describe("maxEntries bounds each report, never the call", () => {
   ];
 
   it("in parseMany", () => {
-    const reports = [...parseMany(TEXT, { diagnostics })].map((r) => shape(r.diagnostics));
+    const reports = [...parseMany(TEXT, { diagnostics: CAPPED })].map((r) => shape(r.diagnostics));
     expect(reports).toEqual(expected);
   });
 
@@ -32,7 +61,7 @@ describe("maxEntries bounds each report, never the call", () => {
   // retained reports). This root's value is a few units and its report forty entries.
   it("counts an unread report's entries toward maxRetained", () => {
     const root = `{"a":[${"/*c*/".repeat(40)}1]}`;
-    const sp = createStreamParser({ diagnostics, maxRetained: 30 });
+    const sp = createStreamParser({ diagnostics, maxRetained: 30, failFast: true });
     // Settled by the space, so the first feed completes it and leaves it unread.
     sp.feed(`${root} `);
     const items = [...sp.feed(" ")];
@@ -44,7 +73,7 @@ describe("maxEntries bounds each report, never the call", () => {
   });
 
   it("in a stream", () => {
-    const sp = createStreamParser({ diagnostics });
+    const sp = createStreamParser({ diagnostics: CAPPED });
     const reports: unknown[] = [];
     for (const item of [...sp.feed(TEXT), ...sp.end()])
       if (!("kind" in item)) reports.push(shape(item.diagnostics));

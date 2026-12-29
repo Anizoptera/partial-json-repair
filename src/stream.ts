@@ -3,19 +3,20 @@
 import type {
   Exact,
   Given,
-  ParserOptions,
+  AzaJsonParserOptions,
   StreamCallOptions,
-  StreamParserOptions,
+  AzaJsonStreamParserOptions,
 } from "./options";
-import type { Parser } from "./parser-configuration";
+import type { AzaJsonParser } from "./parser-configuration";
 import { isParser, ParserConfiguration } from "./parser-configuration";
-import type { ChunkSource, ParsedStream } from "./transport";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonChunkSource, AzaJsonParsedStream } from "./transport";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { driveStream } from "./parser";
-import { buildStreamParser, rejectedStream, splitSignal, streamSettings } from "./parser-stream";
+import { buildStreamParser, rejectedStream } from "./parser-stream";
+import { splitSignal, streamSettings } from "./stream-settings";
 import { drive } from "./transport";
 
-export type StreamOptions = StreamParserOptions & {
+export type AzaJsonStreamOptions = AzaJsonStreamParserOptions & {
   /**
    * Stops the parse. Once it aborts, no further chunk is READ **and** a chunk already in hand is
    * not parsed either. The second half is the one an implementation gets wrong: breaking out of the
@@ -25,7 +26,7 @@ export type StreamOptions = StreamParserOptions & {
    * Cancellation yields an `aborted` failure carrying the signal's reason and available recovery,
    * unless an earlier source or terminal parser failure stays primary. A requested summary follows.
    */
-  signal?: StopSignal;
+  signal?: AzaJsonStopSignal;
 };
 
 /**
@@ -54,45 +55,48 @@ export type StreamOptions = StreamParserOptions & {
  * except after an abort, because then the input did not end. With `summary: true` the summary
  * follows the last item on every path.
  */
-export function parseStream<O extends ParserOptions, S extends StreamCallOptions>(
-  source: ChunkSource,
-  parser: Parser<O>,
+export function parseStream<O extends AzaJsonParserOptions, S extends StreamCallOptions>(
+  source: AzaJsonChunkSource,
+  parser: AzaJsonParser<O>,
   options: Exact<S, StreamCallOptions>,
-): ParsedStream<O & S>;
-export function parseStream<O extends ParserOptions, S extends StreamCallOptions | undefined>(
-  source: ChunkSource,
-  parser: Parser<O>,
+): AzaJsonParsedStream<O & S>;
+export function parseStream<
+  O extends AzaJsonParserOptions,
+  S extends StreamCallOptions | undefined,
+>(
+  source: AzaJsonChunkSource,
+  parser: AzaJsonParser<O>,
   options: Exact<S, StreamCallOptions>,
-): ParsedStream<O & Given<S>>;
-export function parseStream<O extends ParserOptions>(
-  source: ChunkSource,
-  parser: Parser<O>,
-): ParsedStream<O>;
-export function parseStream<O extends ParserOptions, S extends StreamCallOptions = never>(
-  source: ChunkSource,
-  parser: Parser<O>,
+): AzaJsonParsedStream<O & Given<S>>;
+export function parseStream<O extends AzaJsonParserOptions>(
+  source: AzaJsonChunkSource,
+  parser: AzaJsonParser<O>,
+): AzaJsonParsedStream<O>;
+export function parseStream<O extends AzaJsonParserOptions, S extends StreamCallOptions = never>(
+  source: AzaJsonChunkSource,
+  parser: AzaJsonParser<O>,
   options?: Exact<NoInfer<S>, StreamCallOptions>,
-): ParsedStream<O & S>;
-export function parseStream<O extends StreamOptions>(
-  source: ChunkSource,
-  options: Exact<O, StreamOptions>,
-): ParsedStream<O>;
-export function parseStream<O extends StreamOptions | undefined>(
-  source: ChunkSource,
-  options: Exact<O, StreamOptions>,
-): ParsedStream<Given<O>>;
-export function parseStream<O extends StreamOptions = Record<never, never>>(
-  source: ChunkSource,
-): ParsedStream<O>;
-export function parseStream<O extends StreamOptions = never>(
-  source: ChunkSource,
-  options?: Exact<NoInfer<O>, StreamOptions>,
-): ParsedStream<O>;
+): AzaJsonParsedStream<O & S>;
+export function parseStream<O extends AzaJsonStreamOptions>(
+  source: AzaJsonChunkSource,
+  options: Exact<O, AzaJsonStreamOptions>,
+): AzaJsonParsedStream<O>;
+export function parseStream<O extends AzaJsonStreamOptions | undefined>(
+  source: AzaJsonChunkSource,
+  options: Exact<O, AzaJsonStreamOptions>,
+): AzaJsonParsedStream<Given<O>>;
+export function parseStream<O extends AzaJsonStreamOptions = Record<never, never>>(
+  source: AzaJsonChunkSource,
+): AzaJsonParsedStream<O>;
+export function parseStream<O extends AzaJsonStreamOptions = never>(
+  source: AzaJsonChunkSource,
+  options?: Exact<NoInfer<O>, AzaJsonStreamOptions>,
+): AzaJsonParsedStream<O>;
 export function parseStream(
-  source: ChunkSource,
-  options?: StreamOptions | Parser,
+  source: AzaJsonChunkSource,
+  options?: AzaJsonStreamOptions | AzaJsonParser,
   streamOptions?: StreamCallOptions,
-): ParsedStream {
+): AzaJsonParsedStream {
   if (isParser(options)) {
     const state = ParserConfiguration.state(options);
     const [requested, signal] = splitSignal(streamOptions);

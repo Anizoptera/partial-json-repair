@@ -88,7 +88,7 @@ export async function requestHttpJob(
   if (!settled.ok) throw new Error(`Job settlement failed: ${await settled.text()}`);
   const metrics = (await settled.json()) as Record<string, unknown>;
   if (typeof metrics.maxGapMs !== "number" || !Number.isFinite(metrics.maxGapMs))
-    throw new Error("Missing finite server-loop measurement");
+    throw new TypeError("Missing finite server-loop measurement");
   return metrics;
 }
 

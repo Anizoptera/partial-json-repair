@@ -13,10 +13,13 @@
  * are printed beside it.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { scratchDir } from "../../scripts/scratch";
 import { join } from "node:path";
+import { splice } from "./speed-tables";
 
 const here = import.meta.dirname;
+const DOC = join(here, "../../docs/PRIOR-ART.md");
 
 /** The import each row needs; ours is the built artefact a consumer installs. */
 const ENTRIES: readonly { readonly name: string; readonly source: string }[] = [
@@ -50,11 +53,11 @@ const ENTRIES: readonly { readonly name: string; readonly source: string }[] = [
 ];
 
 // Inside this directory, so the entry files resolve the rivals from its node_modules.
-const scratch = mkdtempSync(join(here, ".bundle-"));
-try {
+using scratch = scratchDir(".bundle-", here);
+{
   const rows: string[] = [];
   for (const [i, entry] of ENTRIES.entries()) {
-    const file = join(scratch, `entry-${i}.ts`);
+    const file = join(scratch.path, `entry-${i}.ts`);
     writeFileSync(file, entry.source);
     // Sequential: each build's failure must be attributed to its own row.
     // oxlint-disable-next-line eslint/no-await-in-loop
@@ -68,9 +71,14 @@ try {
     const bytes = new Uint8Array(await artifact.arrayBuffer());
     rows.push(`| ${entry.name} | ${bytes.length} | ${Bun.gzipSync(bytes, { level: 9 }).length} |`);
   }
-  console.log(
-    ["| Import | minified bytes | gzip bytes |", "| --- | --- | --- |", ...rows].join("\n"),
+  const table = ["| Import | minified bytes | gzip bytes |", "| --- | --- | --- |", ...rows].join(
+    "\n",
   );
-} finally {
-  rmSync(scratch, { recursive: true, force: true });
+  console.log(table);
+  // The run writes its own table and provenance into the doc: a hand copy kept Bun 1.4.3 figures
+  // two months and 45% of growth after the source and bundler had moved on.
+  const revision = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"]).stdout.toString().trim();
+  const stamp = `Measured with Bun ${Bun.version} on ${new Date().toISOString().slice(0, 10)}, source \`${revision}\`.`;
+  const doc = readFileSync(DOC, "utf8");
+  writeFileSync(DOC, splice(doc, "bundle-table", "/bundle-table", stamp + "\n\n" + table));
 }

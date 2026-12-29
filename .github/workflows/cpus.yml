@@ -1,0 +1,53 @@
+name: Processors
+
+# Tests and times the Rust crate on the processors GitHub's free runners offer. The branch holds only
+# the snapshots `bun scripts/rust/cpus.ts push` sends, so each run answers a planned question.
+# The logic lives in that script; a runner's processor varies, so every job prints its own.
+on:
+  push:
+    branches: [cpus]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpus-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cpu:
+    name: ${{ matrix.verb }} ${{ matrix.runner }} ${{ matrix.copy }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Several copies draw from a pool that mixes generations: one draw may miss AVX-512.
+        include:
+          - { verb: time, runner: ubuntu-latest, copy: 1 }
+          - { verb: time, runner: ubuntu-latest, copy: 2 }
+          - { verb: time, runner: ubuntu-latest, copy: 3 }
+          - { verb: time, runner: ubuntu-latest, copy: 4 }
+          - { verb: time, runner: windows-latest, copy: 1 }
+          - { verb: time, runner: windows-latest, copy: 2 }
+          - { verb: time, runner: macos-15-intel, copy: 1 }
+          - { verb: answers, runner: ubuntu-latest, copy: 1 }
+          - { verb: answers, runner: ubuntu-latest, copy: 2 }
+          - { verb: answers, runner: windows-latest, copy: 1 }
+          - { verb: answers, runner: macos-15-intel, copy: 1 }
+          - { verb: answers, runner: ubuntu-24.04-arm, copy: 1 }
+          - { verb: answers, runner: windows-11-arm, copy: 1 }
+          - { verb: answers, runner: macos-latest, copy: 1 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .tool-versions
+      - run: rustup toolchain install
+        working-directory: rust
+      - run: bun scripts/rust/cpus.ts "$VERB"
+        shell: bash
+        env:
+          VERB: ${{ matrix.verb }}

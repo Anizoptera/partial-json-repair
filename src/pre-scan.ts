@@ -24,10 +24,11 @@
  */
 
 import type { ResolvedOptions } from "./options";
-import type { Cut, CutKind } from "./types";
+import type { AzaJsonCut, AzaJsonCutKind } from "./types";
 import { DANGEROUS_KEY_NAMES } from "./builder";
 import { closingQuote, isExtraWhitespace, isInfoChar } from "./chars";
 import { keyText } from "./cut";
+import { cutLiteral } from "./literal";
 import { MAX_EXACT_INT_DIGITS, needsExact, UNDERFLOW_FRACTION_DIGITS } from "./number-fidelity";
 
 /**
@@ -56,9 +57,11 @@ type PreScan =
       readonly keep: number;
       /** Whether the kept text ends inside a string value that needs its closing quote. */
       readonly closeString: boolean;
+      /** JSON's own word the end cut short (`tru`), written whole where the cut word stood; else `""`. */
+      readonly completes: string;
       /** The closers for every container still open, innermost first. */
       readonly closers: string;
-      readonly cut: Cut;
+      readonly cut: AzaJsonCut;
     };
 
 /** Every verdict that hands the input to a built-in parser. */
@@ -198,12 +201,13 @@ export const preScan = (text: string, opts: ResolvedOptions): PreScan => {
   let end = -1;
 
   // On EOF inside a token, these record what the token was, for the cut.
-  let cutKind: CutKind | undefined;
+  let cutKind: AzaJsonCutKind | undefined;
   let cutItem = false;
   let cutKeep = -1;
   /** Where the unfinished token the cut reports as `text` begins, when one was cut. */
   let cutToken = -1;
   let closeString = false;
+  let completes = "";
 
   /** A value finished at `e`: the item count moves on, and the parent waits for a comma or closer. */
   const finished = (e: number): void => {
@@ -393,6 +397,12 @@ export const preScan = (text: string, opts: ResolvedOptions): PreScan => {
       if (close === INVALID) return SCANNER;
       if (close < 0) {
         if (quoteRisk) return SCANNER;
+        // A closer the input ends on may close the JSON rather than belong to the string
+        // (`["hello]`); the scanner alone judges that, from the brackets the string opened.
+        let last = -1 - close;
+        while (last > i + 1 && isWs(text.charCodeAt(last - 1))) last--;
+        const tail = text.charCodeAt(last - 1);
+        if (last > i + 1 && (tail === CLOSE_BRACE || tail === CLOSE_BRACKET)) return SCANNER;
         cutKind = "string";
         cutItem = true;
         closeString = true;
@@ -437,9 +447,21 @@ export const preScan = (text: string, opts: ResolvedOptions): PreScan => {
         valid = i > from;
       }
       if (i >= n && !valid) {
-        // An unfinished prefix (`-`, `1.`, `1e`, `1e+`) at the end of input: the scanner drops the
-        // item. At the root it ends the candidate search instead, which only the scanner reports.
+        // At the root only the scanner reports the candidate search.
         if (depth === 0) return SCANNER;
+        // Digits and a trailing dot (`0.`) are a number, as they are mid-input: the cut keeps the
+        // text before the dot, which the built-in parser reads as the scanner reads `0.`.
+        if (intDigits > 0 && !exponent && fracDigits === 0 && text.charCodeAt(n - 1) === DOT) {
+          // Digits the built-in parser would round go to the scanner, as a finished number does.
+          if (intDigits > MAX_EXACT_INT_DIGITS && needsExact(text.slice(s, n - 1))) return SCANNER;
+          cutKind = "number";
+          cutItem = true;
+          cutKeep = n - 1;
+          // The value holds the number, so the cut leaves no token out, as the scanner records it.
+          cutToken = n;
+          break scan;
+        }
+        // An unfinished prefix (`-`, `1e`, `1e+`) spells no number: the scanner drops the item.
         cutKind = "missing";
         cutItem = true;
         cutToken = s;
@@ -475,10 +497,18 @@ export const preScan = (text: string, opts: ResolvedOptions): PreScan => {
     while (k < literal.length && i + k < n && text.charCodeAt(i + k) === literal.charCodeAt(k)) k++;
     if (k < literal.length) {
       if (i + k < n || depth === 0) return SCANNER;
-      // A literal cut by the end of input (`tru`): the scanner drops the item.
-      cutKind = "missing";
+      // A literal cut by the end of input reads by the one cut rule (`literal.ts`): from its floor
+      // (`tru`) it is the value, the `literal` cut keeping its spelling; shorter (`tr`) the scanner
+      // drops the item as `missing`. Answered here, never declined: a streamed buffer re-parsed per
+      // chunk ends inside such a word often, and a decline re-reads the whole buffer each time.
       cutItem = true;
       cutToken = i;
+      // Nested: a cut at the root returned to the scanner just above.
+      if (typeof cutLiteral(text.slice(i), true) === "object") {
+        cutKind = "literal";
+        cutKeep = i;
+        completes = literal;
+      } else cutKind = "missing";
       break scan;
     }
     if (depth === 0 && literal.length > opts.maxScalar) return SCANNER;
@@ -526,9 +556,9 @@ export const preScan = (text: string, opts: ResolvedOptions): PreScan => {
   // `text` is the unfinished token the value leaves out (`src/cut.ts` says why not more): a cut
   // key, literal or number prefix, or the half escape a string kept out; nothing between tokens.
   const from = cutToken >= 0 ? cutToken : cutKeep >= 0 ? cutKeep : n;
-  const cut: Cut =
+  const cut: AzaJsonCut =
     from < n ? { path, kind: cutKind, text: text.slice(from) } : { path, kind: cutKind };
-  return { route: "cut-off", start, keep: kept, closeString, closers, cut };
+  return { route: "cut-off", start, keep: kept, closeString, completes, closers, cut };
 };
 
 /**
@@ -787,7 +817,7 @@ const cutPath = (
  */
 export const routeText = (text: string, verdict: BuiltinRoute, suffix?: string): string => {
   if (verdict.route === "cut-off") {
-    let out = text.slice(verdict.start, verdict.keep);
+    let out = text.slice(verdict.start, verdict.keep) + verdict.completes;
     if (verdict.closeString) {
       if (suffix !== undefined) out += JSON.stringify(suffix).slice(1, -1);
       out += '"';
@@ -813,7 +843,11 @@ export const routeText = (text: string, verdict: BuiltinRoute, suffix?: string):
 };
 
 /** What a built-in parser returns on a non-scanner route, in the shape the wiring needs. */
-export type Routed = { readonly value: unknown; readonly complete: boolean; readonly cut?: Cut };
+export type Routed = {
+  readonly value: unknown;
+  readonly complete: boolean;
+  readonly cut?: AzaJsonCut;
+};
 
 /**
  * Runs the gate and, when it picks a built-in route, `JSON.parse` on that route's text. `undefined`

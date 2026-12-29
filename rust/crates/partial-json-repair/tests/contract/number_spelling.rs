@@ -1,14 +1,14 @@
 //! Every double must be spelled exactly as JavaScript's `String(n)` spells it, or the shared corpus
 //! reports a mismatch that is about the serialiser rather than about the parse.
 //!
-//! The fixture is RECORDED from the engine, not derived from a reading of the specification: the
+//! The fixture is RECORDED from recovery, not derived from a reading of the specification: the
 //! rule has three separate parts — the shortest round-tripping digits, the exponential window, and
 //! the mantissa and exponent spelling — and a plausible reading of any of them still produces a
 //! renderer that disagrees on real values. Regenerate it with the `bun` snippet in the repository
 //! history if the set ever needs widening; the cases are boundary values plus an LCG over bit
 //! patterns, so they are reproducible rather than arbitrary.
 
-use partial_json_repair::{Number, canonical_of};
+use partial_json_repair::{AzaJsonNumber, canonical_of};
 
 #[test]
 fn matches_javascript_string_conversion() {
@@ -25,7 +25,7 @@ fn matches_javascript_string_conversion() {
             continue;
         }
         checked += 1;
-        let actual = canonical_of(&Number::Double(value));
+        let actual = canonical_of(&AzaJsonNumber::Double(value));
         if actual != expected {
             wrong.push(format!("{bits}: expected {expected}, got {actual}"));
         }

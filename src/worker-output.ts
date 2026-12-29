@@ -18,6 +18,8 @@ export const describeWorkerValue = (
   const child = (item: unknown, parent: object, key: string | number): void => {
     if (typeof item === "object" && item !== null) visit(item, parent, key);
   };
+  // recursion bounded: a value reaches here whole only when `planWorkerPieces` found nothing deeper
+  // than `PIECE_DEPTH`; anything deeper is split into pieces first.
   const visit = (current: object, parent?: object, key?: string | number): void => {
     observe?.(current, parent, key);
     if (seen.has(current)) return;
@@ -240,6 +242,8 @@ function* pieces(
           : undefined;
       if (first !== undefined && originals !== undefined) {
         const copies = new WeakMap<object, object>();
+        // recursion bounded: a batch holds members no deeper than `PIECE_DEPTH` and shells for the
+        // rest (deeper subtrees are marked heavy and deferred).
         const trim = (candidate: unknown): unknown => {
           if (typeof candidate !== "object" || candidate === null) return candidate;
           const cached = copies.get(candidate);
@@ -436,6 +440,8 @@ function* pieces(
   return undefined;
 }
 
+// recursion bounded: it weighs only members placed whole, which are never heavy, so never deeper
+// than `PIECE_DEPTH`.
 const weightOf = (item: unknown, registered: ReadonlyMap<object, number> | undefined): number => {
   if (typeof item === "string") return textWeight(item);
   if (typeof item !== "object" || item === null) return 1;

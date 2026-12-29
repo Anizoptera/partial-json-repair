@@ -1,1 +1,1 @@
-../scripts/pre-commit.ts
+../scripts/git-hook.sh

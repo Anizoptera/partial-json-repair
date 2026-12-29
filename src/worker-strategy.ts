@@ -17,15 +17,15 @@ import { encodeWorkerOptions } from "./worker-message";
 import { runInWorker } from "./worker-route";
 
 /** What a caller sees. The members the planner reads stay off the public type, as for every feature. */
-export type WorkerExecution = { readonly feature: "execution"; readonly kind: "worker" };
+export type AzaJsonWorkerExecution = { readonly feature: "execution"; readonly kind: "worker" };
 
 /** Read by the planner once it has recognised the value: options encode at plan time, once per parser. */
-export type WorkerStrategy = WorkerExecution & {
+export type WorkerStrategy = AzaJsonWorkerExecution & {
   readonly encode: typeof encodeWorkerOptions;
   readonly start: typeof runInWorker;
 };
 
-export const worker: WorkerExecution = /* @__PURE__ */ Object.freeze<WorkerStrategy>({
+export const worker: AzaJsonWorkerExecution = /* @__PURE__ */ Object.freeze<WorkerStrategy>({
   feature: "execution",
   kind: "worker",
   encode: encodeWorkerOptions,

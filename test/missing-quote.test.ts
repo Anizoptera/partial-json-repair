@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ParserOptions, StreamItem } from "../src/index";
+import type { AzaJsonParserOptions, AzaJsonStreamItem } from "../src/index";
 import {
   ANY,
   createStreamParser,
@@ -89,15 +89,18 @@ const DEFAULT_CASES: readonly (readonly [text: string, value: unknown])[] = [
   ['{"a": "x, \'b\': 1"}', { a: "x, 'b': 1" }],
 ];
 
-const streamed = (chunks: readonly string[], options: ParserOptions): StreamItem[] => {
+const streamed = (
+  chunks: readonly string[],
+  options: AzaJsonParserOptions,
+): AzaJsonStreamItem[] => {
   const sp = createStreamParser(options);
-  const items: StreamItem[] = [];
+  const items: AzaJsonStreamItem[] = [];
   for (const chunk of chunks) items.push(...sp.feed(chunk));
   items.push(...sp.end());
   return items;
 };
 
-const fragmentTexts = (chunks: readonly string[], options: ParserOptions): string[] => {
+const fragmentTexts = (chunks: readonly string[], options: AzaJsonParserOptions): string[] => {
   const sp = createStreamParser({
     ...options,
     select: select([[ANY]], { fragments: decodedFragments }),
@@ -164,6 +167,19 @@ describe("missing-quote", () => {
         expect(last !== undefined && "ok" in last && last.ok && last.value, label).toEqual(value);
         const texts = fragmentTexts(chunks, options);
         for (const s of strings) expect(texts, label).toContain(s);
+      }
+    }
+  });
+
+  // A line that is a whole object, before another one or the end, is the next record of a log.
+  it("ends a record cut inside a string at the next record, at every split", () => {
+    for (const [text, roots] of [
+      ['{"a": {"b": "cut\n{"b": 1}', [{ a: { b: "cut" } }, { b: 1 }]],
+      ['{"a": "cut\r\n{"b": "}\\"{"}\r\n{"c": 2}\n', [{ a: "cut" }, { b: '}"{' }, { c: 2 }]],
+    ] as const) {
+      for (const chunks of [[text], ...splits(text)]) {
+        const values = streamed(chunks, {}).map((item) => "ok" in item && item.ok && item.value);
+        expect(values, JSON.stringify(chunks)).toEqual(roots);
       }
     }
   });

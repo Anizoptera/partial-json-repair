@@ -1,22 +1,18 @@
 # partial-json-repair
 
-[![npm version](https://img.shields.io/npm/v/partial-json-repair?label=npm)](https://www.npmjs.com/package/partial-json-repair) [![CI](https://github.com/Anizoptera/partial-json-repair/actions/workflows/check.yml/badge.svg?branch=main)](../../actions/workflows/check.yml) [![Runtime deps](https://img.shields.io/badge/runtime_deps-0-2ea44f)](package.json) [![Node >=22](https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json) [![Bun](https://img.shields.io/badge/bun-latest-FBF0DF?logo=bun&logoColor=FBF0DF)](docs/PRIOR-ART.md) [![Deno](https://img.shields.io/badge/deno-latest-70FFAF?logo=deno&logoColor=white)](docs/PRIOR-ART.md) [![Browsers](https://img.shields.io/badge/browsers-WebKit_%C2%B7_Chromium-4285F4)](docs/PRIOR-ART.md) [![Cloudflare Workers](https://img.shields.io/badge/edge-workerd-F38020?logo=cloudflare&logoColor=white)](docs/PRIOR-ART.md) [![TypeScript 6 | 7](https://img.shields.io/badge/TypeScript-6_%7C_7-3178C6?logo=typescript&logoColor=white)](docs/PRIOR-ART.md) [![License](https://img.shields.io/github/license/Anizoptera/partial-json-repair)](LICENSE)
-
-**The fastest and most efficient JSON repairer, and the only one with full streaming support.**
+[![npm version](https://img.shields.io/npm/v/partial-json-repair?label=npm)](https://www.npmjs.com/package/partial-json-repair) [![CI](../../actions/workflows/check.yml/badge.svg?branch=main)](../../actions/workflows/check.yml) [![Runtime deps](https://img.shields.io/badge/runtime_deps-0-2ea44f)](package.json) [![Node >=22](https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json) [![Bun](https://img.shields.io/badge/bun-latest-FBF0DF?logo=bun&logoColor=FBF0DF)](docs/PRIOR-ART.md) [![Deno](https://img.shields.io/badge/deno-latest-70FFAF?logo=deno&logoColor=white)](docs/PRIOR-ART.md) [![Browsers](https://img.shields.io/badge/browsers-WebKit_%C2%B7_Chromium-4285F4)](docs/PRIOR-ART.md) [![Cloudflare Workers](https://img.shields.io/badge/edge-workerd-F38020?logo=cloudflare&logoColor=white)](docs/PRIOR-ART.md) [![TypeScript 6 | 7](https://img.shields.io/badge/TypeScript-6_%7C_7-3178C6?logo=typescript&logoColor=white)](docs/PRIOR-ART.md) [![License](https://img.shields.io/github/license/Anizoptera/partial-json-repair)](LICENSE)
 
 Get usable values out of broken, cut-off or streaming JSON from LLMs, and know exactly what was
 fixed and where the reply was cut.
 
-- **Fastest, lightest repairer.** On clean input it runs at two thirds of `JSON.parse`, 1.6 to 6
-  times faster than the other repair libraries. On JSON with comments and trailing commas it beats
-  every parser measured, the JSONC specialists included. It uses no more memory than `JSON.parse`;
-  on Bun, `jsonrepair` and `repair-json-stream` use half as much again.
+- **Choose by workload.** The [comparison tables](docs/PRIOR-ART.md) separate valid input,
+  individual and combined damage, multi-record input and memory use. A rate for returned
+  values alone does not price a repair report or a stream of snapshots.
 - **A cut reply never passes for a finished one.** Every value says whether it is `complete` and,
-  if not, where it was `cut`. The six repair libraries compared in
-  [docs/PRIOR-ART.md](docs/PRIOR-ART.md) return a half reply exactly as they return a whole one.
+  if not, where it was `cut`.
 - **Reads what models write.** JSON inside prose or a code fence, cut off, with comments, single
   quotes, unquoted keys, trailing commas or `NaN`, while a sentence like `see [1]` is never taken
-  for data. Of the 15 parsers in the capability table, it is the only one that handles every row.
+  for data.
   When the model sends a corrected answer below the first, the result says `more: true`.
 - **Every repair is a switch.** Turn any repair on or off per call with `recover` (dangerous keys
   such as `__proto__` have `onDangerousKey`). The defaults are tuned for broken model output.
@@ -27,18 +23,18 @@ fixed and where the reply was cut.
   score for deciding when to retry the model. A stray trailing comma costs no confidence; a
   missing ending does.
 - **Full streaming support.** Show the value as it arrives, act on each value the moment it
-  closes, or take a huge string in pieces without holding it. No other repair library hands you
-  values from a stream; with them you re-parse the whole buffer on every chunk. At 16-character
-  chunks this is 4 to 10 times faster than that re-parsing, which is what the OpenAI and Anthropic
-  SDKs' partial parsers do.
+  closes, or take a huge string in pieces without holding it. Incremental reads reuse parser
+  state across chunks. Choose snapshots when you need the value before the stream ends.
 - **The same value however it arrives.** Text or bytes, one chunk or any split, synchronous or
   async: you get what parsing the whole text at once gives.
 - **Never throws for bad input.** Every failure is a typed value carrying whatever was recovered.
 - **Async calls keep the thread free and can be cancelled.** `partial-json-repair/async` yields to
   the event loop between slices or runs in a worker; an `AbortSignal` stops it and returns what was
   read so far.
-- **Bounded on untrusted input.** Depth, buffered text and retained values each have a `max*` limit
-  that ends in a typed `limit-reached` failure, never a stack overflow; `maxEntries` caps a report.
+- **Bounded on untrusted input, without failing.** Depth, buffered text and retained values each stop
+  at an internal cap, or your `max*` value: the part past it is skipped and reported, and the rest is
+  still recovered. `-1` (or `Infinity`) removes a cap; `failFast` turns reaching one into a
+  `limit-reached` failure; `maxEntries` caps a report.
   `__proto__` and the other dangerous keys are stored as data, dropped or refused, never assigned.
 
 Zero runtime dependencies. One ESM build runs in browsers, Node, Bun, Deno and edge runtimes: the
@@ -62,8 +58,9 @@ Install whichever name you prefer; the examples below use `partial-json-repair`.
 Coding agents: read the [usage guide for agents](CONSUMER-AGENTS.md), installed with the package
 as `dist/AGENTS.md`.
 
-The repository also holds a Rust port; it is not in this package. The full API contract is in
-`docs/API.md`.
+Rust: the `partial-json-repair` crate gives the same answers, checked against the same recorded
+cases; see [its README](rust/crates/partial-json-repair/README.md). It is not in this npm package.
+The full API contract is in `docs/API.md`.
 
 ## The problem
 
@@ -181,6 +178,29 @@ if (custom.ok) custom.value; // { msg: "hello wor [cut]" }
 `true` appends `…` (U+2026). The same suffix appears in `parse`, in a stream's final value, in a
 snapshot and in `repair()` text, so every route shows the same thing.
 
+### Normalize field names and labels
+
+Use one immutable rule with whole replies, stream readings or earlier normalization results. Source recovery stays unchanged; normalization keeps canonical completion and reports conversions or failures locally.
+
+```ts
+import { normalize, parse } from "partial-json-repair";
+
+const rule = {
+  from: "payload",
+  fields: {
+    title: { from: ["title", "heading"], convert: "trim" },
+    score: { convert: "number" },
+  },
+} as const;
+const recovered = parse('{"payload":{"heading":"  Report  ","score":"12"}}');
+if (recovered.ok) {
+  const normalized = normalize(rule, recovered);
+  if (normalized.present) console.log(normalized.value); // { title: "Report", score: 12 }
+}
+```
+
+Use `first` for alternatives with different conversions and `collect` to combine usable values before an aggregate. Keep completion-dependent conversions before value-only transfer. See [normalization rules](docs/API.md#normalizing-recovered-readings).
+
 ### Repair JSON text
 
 `repair(text)` applies the same repairs to the _text_, for JSON that has to be handed to
@@ -199,7 +219,7 @@ needed no repair comes back byte-identical**: key order, number formatting and w
 **value**, not the document: repairing ` ```json\n{"a":1}\n``` ` produces `{"a":1}`, without the
 fences. On success the output parses under strict `JSON.parse`. `repair` fails exactly when `parse`
 fails. A recovered value JSON cannot spell (`NaN`, an infinity, `undefined`) is written as `null`,
-keeping its key or array position, and reported as `js-literal`; `parse` returns the real value.
+keeping its key or array position, and reported as `non-json-literal`; `parse` returns the real value.
 `repair` results carry `complete` and `cut` like `parse` results.
 
 ### Locate JSON in a reply
@@ -223,14 +243,32 @@ recovered value's `complete` and `cut`.
 
 ### Render a reply while it streams
 
-Rendering a model's JSON as it arrives needs the stream and a **view** of the value still being
-written. Declare the view when the stream is built, then pull a snapshot once per frame you draw:
+Use `STREAMING_PREVIEW` to receive structured model output before it finishes, even within one large input chunk. It delivers previews automatically and adds `…` to unfinished strings; the marker disappears when the string closes, even while its parent stays open:
+
+```ts
+import { parseStream, STREAMING_PREVIEW } from "partial-json-repair";
+
+for await (const item of parseStream(chunks, STREAMING_PREVIEW)) {
+  const result = "kind" in item ? item.outcome : item;
+  if (result.ok) render(result.value);
+  else {
+    if (result.failure.recovered !== undefined) render(result.failure.recovered.value);
+    handleFailure(result.failure);
+  }
+}
+```
+
+Previews update the current root; completed values still arrive exactly once. No polling loop or marker processing is needed. A `preview` item carries the normal result envelope as `outcome`, so the same renderer handles partial and complete values. Consumer exit releases the parser and requests source cleanup automatically.
+
+Use `NETWORK_PREVIEW` for less frequent, unmarked snapshots when sending updates to another consumer. Both presets keep cancellation and completed results independent of preview publication. `streamPacing` configures host-work and publication intervals separately; see [stream pacing](docs/API.md#the-value-while-it-is-still-being-written) for defaults and overrides.
+
+**Manual frame scheduling.** An application that owns its rendering schedule can instead request `sharedView` and pull the current snapshot at its frame boundary:
 
 ```ts
 import { parseStream, sharedView } from "partial-json-repair";
 
 const stop = new AbortController();
-const stream = parseStream(chunks, { view: sharedView, signal: stop.signal });
+const stream = parseStream(chunks, { view: sharedView, cutSuffix: true, signal: stop.signal });
 let frameFailure: { cause: unknown } | undefined;
 
 let frame = requestAnimationFrame(function draw() {
@@ -312,9 +350,15 @@ anything inside its chunk comes from that `feed()`, and one that ends the chunk 
 `feed()` or from `end()`. End each document with a line break (as JSONL does) to have it delivered
 at once by its own `feed()`. `end()` delivers only what the end of input finished, such as the
 cut-off root above. If you skip reading one `feed()`, the next iteration you read delivers the
-skipped values first. Held values count toward `maxRetained`; past it the stream ends with
-`limit-reached` naming `unread`, so a caller that reads only the view gets an error, not a memory
-leak.
+skipped values first. Held values count toward `maxRetained`; past it the oldest unread values are
+dropped and reported, so a caller that reads only the view never leaks memory (`failFast` ends the
+stream with `limit-reached` naming `unread` instead).
+
+### Send changed readings to a frontend
+
+Use `encodeUpdateBytes(readings, onFailure)` on the backend and `decodeUpdates(body)` on the frontend. Transfer sends only changed content, including text corrections and moved subtrees; source failures and parser metadata stay on the backend. Use received values directly for rendering: held readings remain protected and unchanged, so a copy per update is unnecessary.
+
+The byte iterator composes with native Fetch streams and Node pipelines, including Bun, Elysia, Hono and Fastify. See [server and client recipes](docs/API.md#transferring-repaired-values) for body bridging, cancellation and cleanup.
 
 ### Stream an agent's tool call
 
@@ -346,9 +390,9 @@ Paths hold array indexes as numbers, so `["items", 0]` matches and `["items", "0
 never does:
 
 ```ts
-import type { Cut, SourcePath } from "partial-json-repair";
+import type { AzaJsonCut, AzaJsonSourcePath } from "partial-json-repair";
 
-const isOpen = (path: SourcePath, cut: Cut | undefined): boolean =>
+const isOpen = (path: AzaJsonSourcePath, cut: AzaJsonCut | undefined): boolean =>
   cut !== undefined && path.length <= cut.path.length && path.every((k, i) => k === cut.path[i]);
 ```
 
@@ -393,8 +437,8 @@ the value off. Where the pieces split is internal batching, not part of the cont
 join to the decoded content, number and literal pieces to their spelling; a surrogate pair is never
 split between pieces. With `cutSuffix`, the last `data` piece of a string the input cut off carries
 the suffix. Fragments cannot be combined with a view, since a view would be the whole value you
-asked not to keep. Selecting a container in this mode fails that root with `non-scalar-selection`:
-select its scalar children instead.
+asked not to keep. A selected container yields `non-scalar-selection` and nothing of its own;
+scalars selected inside it are still delivered.
 
 ### Read JSONL and multi-document output
 
@@ -631,7 +675,7 @@ parse(text, { select: select([["items", ANY]], { occurrences: true }) });
 parse(text, { skip: skip([["debug"]]) }); // works without select
 ```
 
-Settings travel with their feature: `maxEntries` (default 1000) caps the entries one report retains,
+Settings travel with their feature: `maxEntries` (default 1 000 000) caps the entries one report retains,
 and `scope: "all"` audits skipped and unselected content too. Passing `true` where a feature belongs
 (`{ diagnostics: true }`) is a compile error, and at run time a `TypeError` whose message names the
 import to use. Everything is exported from `partial-json-repair`, plus the async verbs from
@@ -640,22 +684,24 @@ import to use. Everything is exported from `partial-json-repair`, plus the async
 ### What each import costs
 
 The package declares no side effects, so a bundler keeps only the modules your calls reach. A stream
-app ships no whole-input code; a `parse` app ships no stream code. Minified app size, gzip level 9,
-esbuild 0.28.2, source `0680807` (`bun run size:check` also builds them with Vite, webpack, Rspack,
-Rolldown and Bun):
+app ships no whole-input code; a `parse` app ships no stream code. `bun run size:check` builds each with Vite, webpack, Rspack, esbuild, Rolldown and Bun; this table shows the esbuild column:
+
+<!-- import-costs -->
+Gzip level 9 of the minified app, esbuild 0.28.2; KB = 1024 bytes.
 
 | The app imports and calls | gzip |
 | --- | --- |
 | `import "partial-json-repair"` and `/async`, nothing called | 47 B |
 | `tryParsers` | 1.6 KB |
-| `stringify` | 2.2 KB |
-| `findJsonSpan` or `parseMany` | 30.6 KB |
-| `parse` | 33.3 KB |
-| `parse` with `locations` / `skip` / `diagnostics` / `select` | +0.01 / +1.2 / +1.6 / +3.9 KB |
-| `createStreamParser` with `sharedView` | 32.6 KB |
-| `parseStream` | 34.5 KB |
-| `parseAsync` with `cooperative` | 35.9 KB |
-| `parseAsync` and `parseManyAsync` with `worker` | 57.9 KB |
+| `stringify` | 2.4 KB |
+| `findJsonSpan` or `parseMany` | 39.4 KB |
+| `parse` | 42.3 KB |
+| `parse` with `locations` / `skip` / `diagnostics` / `select` | +0.00 / +1.6 / +1.9 / +4.4 KB |
+| `createStreamParser` with `sharedView` | 44.4 KB |
+| `parseStream` | 47.1 KB |
+| `parseAsync` with `cooperative` | 45.0 KB |
+| `parseAsync` and `parseManyAsync` with `worker` | 68.4 KB |
+<!-- /import-costs -->
 
 ## What you get back
 
@@ -664,34 +710,34 @@ success holding that object, and a failure never has a `value` to mistake for on
 
 <!-- not-compiled -->
 ```ts
-type Result<T, F> = { ok: true; value: T } | { ok: false; failure: F };
+type AzaJsonResult<T, F> = { ok: true; value: T } | { ok: false; failure: F };
 
 // Recovered values and repaired text also carry:
-type Completion = {
+type AzaJsonCompletion = {
   complete: boolean; // false when the source ended before the value did
-  cut?: Cut; // present exactly when complete is false
+  cut?: AzaJsonCut; // present exactly when complete is false
 };
-type Cut = {
+type AzaJsonCut = {
   path: readonly (string | number)[];
   kind: "string" | "number" | "missing" | "between";
   text?: string; // the unfinished token the value leaves out
 };
 
 // With the `diagnostics` feature, on BOTH branches; a failure still reports what it read.
-type Diagnostics = {
-  repairs: readonly Repair[]; // what was altered, and where
-  errors: readonly ParseError[]; // what was refused, and where
+type AzaJsonDiagnostics = {
+  repairs: readonly AzaJsonRepair[]; // what was altered, and where
+  errors: readonly AzaJsonParseError[]; // what was refused, and where
   counts: { repairs: number; errors: number }; // totals, even past `maxEntries`
   entriesComplete: boolean; // false when the cap left some entries out
   scanComplete: boolean; // false when a limit stopped the scanner early
   scope: "all" | "selected"; // under `select`, what the entries cover
   confidence: number; // 0..1, from every repair, stored or not
-  laterValues: readonly { start: Position; end: Position }[]; // values after the one returned
+  laterValues: readonly { start: AzaJsonPosition; end: AzaJsonPosition }[]; // values after the one returned
 };
 
 // Text input counts UTF-16 code units; byte input counts bytes. In a stream, `chunk` is the index
 // of the chunk fed and `offset` counts from its start, in that chunk's unit.
-type Position = { offset: number; unit: "utf16" | "byte"; chunk?: number };
+type AzaJsonPosition = { offset: number; unit: "utf16" | "byte"; chunk?: number };
 ```
 
 When a refusal, resource limit, source failure or cancellation retains partial data,
@@ -708,7 +754,7 @@ primary failure and its recovery first.
 **Branch on typed tags, never error messages.** Failures and report entries carry literal `kind`
 tags. An exhaustive switch can detect an unhandled case at compile time.
 
-The exported `RepairKind` and `ErrorKind` types describe report entries; each verb's result type
+The exported `AzaJsonRepairKind` and `AzaJsonErrorKind` types describe report entries; each verb's result type
 defines its failures and their fields. Read the [canonical type definitions](src/types.ts), rather
 than copying a tag list into your application. For runtime repair names, use the keys of the
 exported `REPAIR_PENALTY` table. Narrow a result on `ok`, then its failure on `kind`.
@@ -901,7 +947,7 @@ and counts from that chunk's start in its own unit.
 Every one-shot verb also takes a `Uint8Array`. Bytes are decoded once, inside the parser, and every
 position then counts in bytes; a malformed sequence becomes U+FFFD and is reported as `invalid-utf8`
 at its bytes. A UTF-8 byte-order mark is removed, with a `bom-removed` repair that costs no
-confidence, and a UTF-16 or UTF-32 mark fails with `unsupported-encoding` naming the encoding.
+confidence. A UTF-16 or UTF-32 mark is removed the same way and its bytes are decoded in that encoding; positions still count bytes of the original input.
 
 ## Reusing one configuration
 
@@ -956,7 +1002,7 @@ referenced by every call, so every app would carry its engine; that is why `exec
 | Strategy | Runs | Use it when |
 | --- | --- | --- |
 | `auto` | On the calling thread. Small input finishes inline; larger input runs in bounded slices that yield to the host task queue | The usual choice: responsive, cancellable, works on every host |
-| `cooperative` | On the calling thread, yielding between slices at every size | Even small calls must let timers and cancellation callbacks run |
+| `cooperative` | On the calling thread, with bounded checkpoints at every size and host yields when its work budget is spent | Use cooperative processing regardless of input size |
 | `worker` | In a lazily started background worker, reused on Node, Bun and Deno, ended when idle in browsers | The scan must leave the main thread entirely |
 
 An app that imports only `worker` ships no same-thread engine, and one that never imports `worker`
@@ -1060,7 +1106,7 @@ option to move the scan off the main thread.
 ## Exact numbers
 
 **A number a double cannot hold stays exact.** `12345678901234567890`, `1e400` and `1e-400` come back
-as an `ExactNumber` holding the source token, not as a rounded `number`, `Infinity` or `0`, and
+as an `AzaJsonExactNumber` holding the source token, not as a rounded `number`, `Infinity` or `0`, and
 nothing is reported, because nothing was changed. Identity is `isExactNumber(v)`, never a field
 shape. Every conversion is checked:
 
@@ -1080,9 +1126,10 @@ if (isExactNumber(id)) {
 if (r.ok) stringify(r.value); // { ok: true, value: '{"id":12345678901234567890,"tiny":1e-400}' }
 ```
 
-`exactNumbers: true` makes EVERY number one, `0.1` included. `stringify(value, { maxOutput? })`
-writes them back unquoted and refuses what JSON cannot spell (`undefined`, `NaN`, a cycle, a getter)
-with a typed failure naming the path; it never calls `toJSON`.
+`exactNumbers: true` makes EVERY number one, `0.1` included. `stringify(value, { maxOutput?, failFast? })`
+writes them back unquoted. What JSON cannot spell (`undefined`, `NaN`, a cycle, a getter) is written
+as `null` and listed in `replaced` with its path, so the rest of the value still comes out;
+`failFast: true` refuses instead. It never calls `toJSON` or a getter.
 
 ## More helpers
 
@@ -1126,7 +1173,7 @@ detached snapshot and resets the interval in one call.
 
 ## Options and presets
 
-Four presets, exported as constants rather than looked up by name, so the compiler checks them and a
+Presets are exported as constants rather than looked up by name, so the compiler checks them and a
 bundler can drop the ones you do not use.
 
 | Preset | What it is for |
@@ -1135,6 +1182,8 @@ bundler can drop the ones you do not use.
 | `LLM_FULL` | Maximum recovery: dangerous keys dropped as well |
 | `STRICT` | Every leniency off; the first refusal fails the value and stops the scan |
 | `COMPAT` | Legacy readings for migrating callers: `0123` as 123, a lone bare word as a string (see `docs/MIGRATION.md`) |
+| `STREAMING_PREVIEW` | UI streaming: shared snapshots with `…` on growing strings; completion metadata stays available |
+| `NETWORK_PREVIEW` | Coalesced unmarked snapshots for network publication; first progress and completed results stay prompt |
 
 ```ts
 import { parse, STRICT } from "partial-json-repair";
@@ -1159,7 +1208,7 @@ parse(`{"a": {'b': 1}}`, { recover: { "single-quote": false } });
 // { ok: false, failure: { kind: "policy-refused", issue: { path: ["a"], ... },
 //                         recovered: { value: { a: { b: 1 } }, complete: true } } }
 
-parse('{"a": NaN}', { recover: { "js-literal": true } });
+parse('{"a": NaN}', { recover: { "non-json-literal": true } });
 // { ok: true, value: { a: NaN }, complete: true }: the value the source spelled, which `repair()` writes as `null` and reports
 
 // By default, a string missing its closing quote ends at a line break when a quoted key follows,
@@ -1185,11 +1234,12 @@ The individual options, all optional:
 | `recover` | from the flags | Override one repair kind, on or off, past the flag that decides it |
 | `cutSuffix` | absent | `true` appends `…` to a cut string; a string appends that text |
 | `diagnostics`, `locations`, `select`, `skip` | absent | Imported features; see above |
-| `exactNumbers` | `false` | Every number as an `ExactNumber`, fractions included; numbers a double cannot hold are exact even when off |
+| `exactNumbers` | `false` | Every number as an `AzaJsonExactNumber`, fractions included; numbers a double cannot hold are exact even when off |
 | `builtinParsers` | `true` | `false` never hands input to `JSON.parse`, clean or rewritten from a cut-off reply — see Performance |
-| `maxErrors` | `1000` | Refusals a value may accumulate before the scan stops |
-| `maxBuffer`, `maxDepth`, `maxScalar` | `10 MB`, `512`, `1 KB` | Retained stream source, nesting and bare-root-scalar bounds |
-| `maxRetained` | `maxBuffer` | What a stream holds while waiting: pending matches, banked string parts, unread values |
+| `maxErrors` | none | Refusals a value may accumulate before the scan stops |
+| `maxBuffer`, `maxDepth`, `maxScalar` | none (internal cap) | Retained stream source, nesting and bare-root-scalar bounds |
+| `maxRetained` | none (internal cap) | What a stream holds while waiting: pending matches, banked string parts, unread values |
+| `failFast` | `false` | Reaching any limit fails the call with `limit-reached` instead of cutting and reporting |
 | `objectOnly`, `requiredKeys` | `false`, `[]` | Accept only object roots, with these own keys |
 | `onDangerousKey` | `"keep"` | `keep`, `drop` or `reject` for `__proto__` and friends |
 | `nullPrototype`, `customDangerousKeys` | `false`, `[]` | `Object.create(null)` objects: no pollution possible, but no `hasOwnProperty` or `toString` either; more keys to treat as dangerous |
@@ -1198,8 +1248,10 @@ Stream-only: `view` (imported `sharedView` or `ownedView`), `summary`, and `sign
 
 `maxBuffer` and `maxRetained` bound the **stream** parser only. You already hold the whole string
 when you call `parse(text)`, and refusing to read the second half of it would be truncation dressed
-as a resource bound. Exceeding any bound returns a `limit-reached` failure naming the resource, with
-whatever was read as `recovered`; a stream that hit one answers `stream-closed` from then on.
+as a resource bound. Every limit is unset by default and runs at an internal cap far above real input;
+reaching it, or your value, skips the part past it, reports it, and recovery goes on. With `failFast`,
+reaching a limit returns `limit-reached` naming the resource, with whatever was read as `recovered`,
+and a stream that hit one answers `stream-closed` from then on.
 
 ## Prototype pollution
 
@@ -1229,8 +1281,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model and how to report a pro
 
 Clean input uses `JSON.parse` when that route can preserve the requested outcome. So does a reply
 cut off mid-stream, or one holding comments or trailing commas: one pass appends the missing closers
-or deletes the comments and commas, and `JSON.parse` reads the result, several times faster than
-the recovery scanner and with the same value, `complete` and `cut`. A report, a selection, exact
+or deletes the comments and commas, and `JSON.parse` reads the result with
+the same value, `complete` and `cut`. A report, a selection, exact
 numbers, null-prototype objects and a refused `duplicate-key` repair select the scanner, because
 `JSON.parse` would erase information those calls require; `drop` or `reject` for dangerous keys
 costs one substring scan before the fast route.
@@ -1261,8 +1313,9 @@ Deno, WebKit, Chromium and workerd. `bun run bench:baseline` reproduces the thro
   42, data: {"a":1}` does not, and you get the object. A lone unquoted word, or a lone token that is
   no number (`1..5`), is refused with the text in `recovered`, and so is text opened by an
   apostrophe that never closes (`'tis the season`); `COMPAT` reads either as a string.
-- **Nesting is bounded at 512 levels** by default. Past it the value fails with `limit-reached` for
-  the `depth` resource and carries what was read as `recovered`, never a stack overflow.
+- **Nesting past the depth cap is cut, not fatal.** The too-deep part is dropped and reported as
+  `depth-cut`, the rest is recovered, and nothing overflows the stack. Set `maxDepth` to protect your
+  own recursive code, or `failFast` to fail instead.
 - **`parse()` is synchronous and does not yield.** For large input on a thread that must stay
   responsive, use `parseAsync` from `partial-json-repair/async`.
 - **Under Terser 5.51.2 (webpack's default minifier), never drain `feed()` with a discarded

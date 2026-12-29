@@ -58,6 +58,7 @@ async function writeAlias(): Promise<void> {
   await mkdir(ALIAS_DIRECTORY, { recursive: true });
   // Every public entry of the main package, so either name is a complete install.
   const entries = { index: main.name, async: `${main.name}/async` };
+  const readme = await Bun.file("README.md").text();
   await Promise.all([
     Bun.write(path.join(ALIAS_DIRECTORY, "package.json"), `${JSON.stringify(alias, null, 2)}\n`),
     ...Object.entries(entries).flatMap(([file, entry]) => [
@@ -71,7 +72,7 @@ async function writeAlias(): Promise<void> {
     // name. Repository URLs and the worker recipe's node_modules paths name real locations and stay.
     Bun.write(
       path.join(ALIAS_DIRECTORY, "README.md"),
-      (await Bun.file("README.md").text()).replaceAll(
+      readme.replaceAll(
         /(?<!(?:Anizoptera|node_modules)\/)(?:partial-json-repair|@anizoptera\/recover-json)/gu,
         (found) => (found === main.name ? alias.name : main.name),
       ),

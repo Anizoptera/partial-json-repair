@@ -13,6 +13,9 @@ never throws for bad input. Full docs: `README.md` in this package.
 | Repaired JSON text for another system | `repair(text)` |
 | Where the JSON sits in the text | `findJsonSpan(text)` |
 | A stream (`ReadableStream`, async iterable, Node `Readable`) | `parseStream(source)` |
+| Show growing structured output without polling | `parseStream(source, STREAMING_PREVIEW)` |
+| Send changed readings to a frontend | `encodeUpdateBytes(readings, onFailure)` on the server; `decodeUpdates(body)` on the client |
+| Rename fields, merge alternatives or convert recovered data | `normalize(rule, reading)` |
 | You push chunks yourself (WebSocket, SDK callback) | `createStreamParser()`, then `feed(chunk)` and `end()` |
 | Big input, UI thread must stay responsive | `parseAsync(text, { execution: auto })` etc. from `partial-json-repair/async`; `worker` instead of `auto` moves the scan off the thread |
 
@@ -20,9 +23,7 @@ All imports come from `partial-json-repair`, except the async verbs from `partia
 
 ## Read the result
 
-Every result is `{ ok: true, value, complete, cut? }` or `{ ok: false, failure }`. Branch on `ok`,
-then on `failure.kind`. Never parse message text: only `execution-unavailable` carries a `message`,
-for logs, and its `reason` is what to branch on.
+`parse` returns `{ ok: true, value, complete, cut? }` or `{ ok: false, failure }`. Branch on `ok`, then on `failure.kind`. Use messages only for logs; distinguish `execution-unavailable` cases through `failure.reason`, never message text.
 
 ```ts
 import { parse } from "partial-json-repair";
@@ -39,23 +40,31 @@ if (!r.ok) {
 }
 ```
 
-- `value` is `unknown`. Validate it with your schema before use; recovery does not check your types.
-- `complete: false` means the source ended before the value did. Do not act on cut tool arguments.
+- `value` is `unknown`. Narrow or validate it before actions that require a particular type; recovery does not check application types. Render partial content without waiting for a finished, schema-valid document.
+- `complete: false` means the value is unfinished: more input may arrive during streaming; at EOF it is truncated. Do not act on incomplete tool arguments.
 - `more: true` on success means another value follows the returned one, for example a corrected
   answer below the first. Use `parseMany` to read them all.
 
 ## Streaming
 
 - Read a value per completed root: `for await (const r of parseStream(source)) { ... }`.
-- For a live preview, pass `{ view: sharedView }` and call `stream.snapshot()` once per animation
-  frame, never per chunk: each snapshot copies the open containers.
+- For automatic UI previews, use `STREAMING_PREVIEW`. It delivers `{ kind: "preview", outcome }` within ordinary iteration, including during a large source chunk; growing strings already have `…`, removed when they close. Render `outcome.value` on success and `outcome.failure.recovered?.value` before handling failure. A preview updates the current root; never accumulate it as another completed root.
+- For manual frame scheduling, pass `{ view: sharedView }` and call `stream.snapshot()` once per animation frame, never per chunk: each snapshot copies the open containers.
 - A `sharedView` snapshot is read-only. Use `ownedView` if you need to modify it.
-- With `createStreamParser`, always read what `feed()` returns. Unread values pile up and the
-  stream ends with `limit-reached` once `maxRetained` is exceeded.
+- With `createStreamParser`, always read what `feed()` returns. Unread values pile up, and past
+  `maxRetained` (or its internal cap) the oldest are dropped and reported.
 - End each streamed document with a line break, or a value that ends a chunk arrives only with the
   next `feed()` or `end()`.
 - On a model's token-limit cut, do not call `end()`: feed the continuation to the same parser.
 - In `try`/`finally`, call `close()` on parsers you created so unfinished buffers are released.
+
+## Transfer and normalization
+
+Use `parseStream(source, NETWORK_PREVIEW)` for unmarked backend previews, then `encodeUpdateBytes(readings, onFailure)` for the response body. The required handler receives failures locally; available recovered values still transfer. Send only the returned bytes, never accumulated JSON snapshots or parser metadata. Native Bun, Node, Elysia, Hono and Fastify integrations are in [the transfer recipes](https://github.com/Anizoptera/partial-json-repair/blob/main/docs/API.md#transferring-repaired-values); no framework-specific codec is needed.
+
+On the client, `decodeUpdates(body)` yields `{ ok: true, value }` or a typed failure, without parser completion metadata. Use successful values directly for rendering: they are protected and held readings remain unchanged. Ordinary values support native cloning when a writable copy is needed. Failures preserve the last fully applied reading in `failure.lastUpdate?.value`. Handle failed outcomes and call the receiver's `close()` in `finally`.
+
+`normalize(rule, reading)` returns `present`, `value` and canonical `pending` records, not an `ok` envelope. Check `present` before using its root. Pass the whole normalized result when composing rules so later stages retain completion; passing only `.value` discards it. See [normalization rules](https://github.com/Anizoptera/partial-json-repair/blob/main/docs/API.md#normalizing-recovered-readings).
 
 ## Options you are most likely to need
 
@@ -75,7 +84,7 @@ if (!r.ok) {
 
 - Do not `JSON.stringify` a recovered value to inspect it: `NaN` becomes `null` and `undefined`
   members vanish.
-- Do not assume a number: a number a double cannot hold comes back as an `ExactNumber`
+- Do not assume a number: a number a double cannot hold comes back as an `AzaJsonExactNumber`
   (`isExactNumber(v)`; convert with `toBigInt` or `toNumber`). Use `stringify` from this package
   to write such values back.
 - Do not expect `parse<T>()`: there is no type parameter by design.

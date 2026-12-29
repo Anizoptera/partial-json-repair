@@ -2,7 +2,7 @@
 
 import type { ResolvedOptions } from "./options";
 import type { Scanner } from "./scan-contract";
-import type { ParseFailure, Recovery } from "./types";
+import type { AzaJsonParseFailure, AzaJsonRecovery } from "./types";
 
 const filtersRoots = (options: ResolvedOptions): boolean =>
   options.objectOnly || options.requiredKeys.length > 0;
@@ -24,7 +24,10 @@ export const acceptsRoot = (
   return info?.object === true && info.missingRequired === 0;
 };
 
-export const noMatch = (options: ResolvedOptions, recovered?: Recovery): ParseFailure => ({
+export const noMatch = (
+  options: ResolvedOptions,
+  recovered?: AzaJsonRecovery,
+): AzaJsonParseFailure => ({
   kind: "no-match",
   expected: "object",
   requiredKeys: options.requiredKeys,

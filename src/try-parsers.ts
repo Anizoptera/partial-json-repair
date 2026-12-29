@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Result } from "./types";
+import type { AzaJsonResult } from "./types";
 import type { Exact } from "./options";
 import { checkHelperOptions, configurationError } from "./configuration-error";
 
 /** A synchronous caller-supplied parser tried by {@link tryParsers}. */
-export type CustomParser = (text: string) => unknown;
+export type AzaJsonCustomParser = (text: string) => unknown;
 
-export type TryParsersOptions<T = unknown> = {
+export type AzaJsonTryParsersOptions<T = unknown> = {
   /** Accepts the first parsed value worth returning. Objects and arrays are accepted by default. */
   isResult?: (value: T) => boolean;
 };
 
-export type TryParsersFailure =
+export type AzaJsonTryParsersFailure =
   | { readonly kind: "async-parser"; readonly parserIndex: number }
   | {
       readonly kind: "result-inspection-failed";
@@ -28,29 +28,28 @@ const ignore = (): void => undefined;
 /** Tries synchronous caller parsers in order and returns the first accepted value unchanged. */
 // Parser results supply callback context; exact options reject typos in forwarded variables too.
 export function tryParsers<
-  const P extends readonly CustomParser[],
-  Options extends TryParsersOptions<ReturnType<P[number]>> | undefined = TryParsersOptions<
-    ReturnType<P[number]>
-  >,
+  const P extends readonly AzaJsonCustomParser[],
+  Options extends AzaJsonTryParsersOptions<ReturnType<P[number]>> | undefined =
+    AzaJsonTryParsersOptions<ReturnType<P[number]>>,
 >(
   text: string,
   parsers: P,
-  options: Exact<Options, TryParsersOptions<ReturnType<P[number]>>>,
-): Result<Exclude<ReturnType<P[number]>, PromiseLike<unknown>>, TryParsersFailure>;
+  options: Exact<Options, AzaJsonTryParsersOptions<ReturnType<P[number]>>>,
+): AzaJsonResult<Exclude<ReturnType<P[number]>, PromiseLike<unknown>>, AzaJsonTryParsersFailure>;
 export function tryParsers<
-  const P extends readonly CustomParser[],
+  const P extends readonly AzaJsonCustomParser[],
   // eslint-disable-next-line typescript/no-unnecessary-type-parameters -- Explicit generic forwarding needs this non-inferred overload; optional inference hides union typos.
-  Options extends TryParsersOptions<ReturnType<P[number]>> = never,
+  Options extends AzaJsonTryParsersOptions<ReturnType<P[number]>> = never,
 >(
   text: string,
   parsers: P,
-  options?: Exact<NoInfer<Options>, TryParsersOptions<ReturnType<P[number]>>>,
-): Result<Exclude<ReturnType<P[number]>, PromiseLike<unknown>>, TryParsersFailure>;
+  options?: Exact<NoInfer<Options>, AzaJsonTryParsersOptions<ReturnType<P[number]>>>,
+): AzaJsonResult<Exclude<ReturnType<P[number]>, PromiseLike<unknown>>, AzaJsonTryParsersFailure>;
 export function tryParsers(
   text: string,
-  parsers: readonly CustomParser[],
-  options?: TryParsersOptions,
-): Result<unknown, TryParsersFailure> {
+  parsers: readonly AzaJsonCustomParser[],
+  options?: AzaJsonTryParsersOptions,
+): AzaJsonResult<unknown, AzaJsonTryParsersFailure> {
   const isResult =
     options === undefined ? undefined : checkHelperOptions(options, ["isResult"]).isResult;
   if (isResult !== undefined && typeof isResult !== "function")

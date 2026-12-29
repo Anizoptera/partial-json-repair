@@ -1,0 +1,30 @@
+# A workspace of its own, so it builds in seconds and its features never reach the other benches.
+[workspace]
+
+[package]
+name = "rust-shapes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+partial-json-repair = { path = "../../crates/partial-json-repair", features = [
+  "conformance",
+  "edit",
+  "merge",
+  "record-shape",
+  "report",
+  "schema",
+  "select",
+  "serde",
+  "shape",
+] }
+serde = "1.0.230"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"

@@ -1,12 +1,19 @@
 //! One whole-input operation shared by host transports.
 
-use super::{Input, Reader, ReaderStep, stopped_report};
-use crate::options::{Parser, SelectedParser};
-use crate::outcome::{Failed, Match, Outcome, ParseFailure, RepairFailure, Report, Success};
-use crate::report::Span;
-use crate::value::{JsonString, Value};
+#[cfg(feature = "select")]
+use super::matched::{EveryMatch, FirstMatches};
+use super::whole::{EveryValue, FirstCall, Verb};
+use super::{AzaJsonInput, AzaJsonMatches};
+use crate::AzaJsonDocument;
+use crate::options::AzaJsonParser;
+#[cfg(feature = "select")]
+use crate::options::AzaJsonSelectedParser;
+use crate::outcome::{AzaJsonFailed, AzaJsonMatch, AzaJsonOutcome, AzaJsonParseFailure, Report};
+use crate::report::AzaJsonSpan;
+use crate::value::AzaJsonString;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::task::Poll;
 
 /// The projection one request asks the shared reader to produce.
 #[derive(Clone, Copy)]
@@ -26,29 +33,43 @@ pub enum BoundaryKind {
 #[doc(hidden)]
 pub enum BoundaryOutcome<'a> {
     /// One unselected parse result.
-    Parse(Outcome<'a, Value<'a>, ParseFailure<'a>>),
+    Parse(AzaJsonOutcome<'a, AzaJsonDocument<'a>, AzaJsonParseFailure<'a>>),
     /// One selected parse result.
-    Selected(Outcome<'a, Vec<Match<Value<'a>>>, ParseFailure<'a>>),
+    Selected(AzaJsonOutcome<'a, AzaJsonMatches<'a>, AzaJsonParseFailure<'a, AzaJsonMatches<'a>>>),
     /// One unselected parse-many item.
-    Many(Outcome<'a, Value<'a>, ParseFailure<'a>>),
+    Many(AzaJsonOutcome<'a, AzaJsonDocument<'a>, AzaJsonParseFailure<'a>>),
     /// One selected parse-many item.
-    SelectedMany(Outcome<'a, Match<Value<'a>>, ParseFailure<'a>>),
+    SelectedMany(
+        AzaJsonOutcome<
+            'a,
+            AzaJsonMatch<'a, AzaJsonDocument<'a>>,
+            AzaJsonParseFailure<'a, AzaJsonMatches<'a>>,
+        >,
+    ),
     /// One unselected repair result.
-    Repair(Outcome<'a, JsonString<'a>, RepairFailure<'a>>),
+    Repair(AzaJsonOutcome<'a, AzaJsonString<'a>, AzaJsonParseFailure<'a>>),
     /// One selected repair result.
-    SelectedRepair(Outcome<'a, Vec<Match<JsonString<'a>>>, RepairFailure<'a>>),
+    SelectedRepair(
+        AzaJsonOutcome<
+            'a,
+            Vec<AzaJsonMatch<'a, AzaJsonString<'a>>>,
+            AzaJsonParseFailure<'a, AzaJsonMatches<'a>>,
+        >,
+    ),
     /// One unselected span result.
-    Span(Outcome<'a, Span, ParseFailure<'a>>),
+    Span(AzaJsonOutcome<'a, AzaJsonSpan, AzaJsonParseFailure<'a>>),
     /// One selected span result.
-    SelectedSpan(Outcome<'a, Vec<Match<Span>>, ParseFailure<'a>>),
+    SelectedSpan(
+        AzaJsonOutcome<
+            'a,
+            Vec<AzaJsonMatch<'a, AzaJsonSpan>>,
+            AzaJsonParseFailure<'a, AzaJsonMatches<'a>>,
+        >,
+    ),
 }
 
 /// One bounded advance of a whole-input operation.
 #[doc(hidden)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "boxing would allocate every parse-many item at this transport boundary"
-)]
 pub enum BoundaryStep<'a> {
     /// More source remains after this safe point.
     Checkpoint,
@@ -62,202 +83,236 @@ pub enum BoundaryStep<'a> {
 #[doc(hidden)]
 pub struct Stopped<'a> {
     /// Partial value built before cancellation.
-    pub recovered: Option<Value<'a>>,
+    pub recovered: Option<AzaJsonDocument<'a>>,
+    /// Source completion retained with the root or matches, even without a report.
+    pub completion: Option<crate::AzaJsonCompletion>,
+    /// Selected nodes retained instead of an unbuilt root placeholder.
+    pub matches: Option<Vec<AzaJsonMatch<'a, AzaJsonDocument<'a>>>>,
     /// Diagnostics collected before cancellation, when requested.
     pub diagnostics: Report<'a>,
 }
 
-/// The reader and projection state for one host-owned request.
+/// One host-owned request.
 #[doc(hidden)]
-pub struct BoundaryOperation<'a> {
-    reader: Reader<'a>,
-    kind: BoundaryKind,
-    selected: bool,
-    pending: alloc::vec::IntoIter<Outcome<'a, Match<Value<'a>>, ParseFailure<'a>>>,
-    saw_root: bool,
-    done: bool,
+pub struct BoundaryOperation<'a, 'p>(Request<'a, 'p>);
+
+enum Request<'a, 'p> {
+    Parse(Box<FirstCall<'a, 'p, AzaJsonDocument<'a>, AzaJsonParseFailure<'a>>>),
+    Repair(Box<FirstCall<'a, 'p, AzaJsonString<'a>, AzaJsonParseFailure<'a>>>),
+    Span(Box<FirstCall<'a, 'p, AzaJsonSpan, AzaJsonParseFailure<'a>>>),
+    Many(Box<EveryValue<'a, 'p>>),
+    #[cfg(feature = "select")]
+    Matches(Box<Answered<'a, 'p, AzaJsonMatches<'a>>>),
+    #[cfg(feature = "select")]
+    MatchTexts(Box<Answered<'a, 'p, Vec<AzaJsonMatch<'a, AzaJsonString<'a>>>>>),
+    #[cfg(feature = "select")]
+    MatchSpans(Box<Answered<'a, 'p, Vec<AzaJsonMatch<'a, AzaJsonSpan>>>>),
+    #[cfg(feature = "select")]
+    EveryMatch(Box<EveryMatch<'a, 'p>>),
+    Done,
 }
 
-impl Parser {
-    /// Starts a transport operation over the same reader used by direct Rust calls.
-    #[doc(hidden)]
-    pub fn boundary_operation<'a>(
-        &'a self,
-        input: impl Into<Input<'a>>,
-        kind: BoundaryKind,
-    ) -> Result<BoundaryOperation<'a>, Box<BoundaryOutcome<'a>>> {
-        Reader::new(input.into(), self, matches!(kind, BoundaryKind::Repair))
-            .map(|reader| BoundaryOperation::new(reader, kind, false))
-            .map_err(|failure| Box::new(initial_outcome(failure, kind, false)))
-    }
-}
+#[cfg(feature = "select")]
+type Answered<'a, 'p, T> = FirstMatches<'a, 'p, T, AzaJsonParseFailure<'a, AzaJsonMatches<'a>>>;
 
-impl SelectedParser {
-    /// Starts a selected transport operation over the same reader used by direct Rust calls.
-    #[doc(hidden)]
-    pub fn boundary_operation<'a>(
-        &'a self,
-        input: impl Into<Input<'a>>,
-        kind: BoundaryKind,
-    ) -> Result<BoundaryOperation<'a>, Box<BoundaryOutcome<'a>>> {
-        self.reader(input.into(), matches!(kind, BoundaryKind::Repair))
-            .map(|reader| BoundaryOperation::new(reader, kind, true))
-            .map_err(|failure| Box::new(initial_outcome(failure, kind, true)))
-    }
-}
-
-fn initial_outcome<'a>(
-    failure: Box<Failed<'a, ParseFailure<'a>>>,
-    kind: BoundaryKind,
-    selected: bool,
-) -> BoundaryOutcome<'a> {
-    if matches!(kind, BoundaryKind::ParseMany) {
-        return if selected {
-            BoundaryOutcome::SelectedMany(Err(failure))
-        } else {
-            BoundaryOutcome::Many(Err(failure))
-        };
-    }
-    match (selected, kind) {
-        (false, BoundaryKind::Parse) => BoundaryOutcome::Parse(Err(failure)),
-        (true, BoundaryKind::Parse) => BoundaryOutcome::Selected(Err(failure)),
-        (false, BoundaryKind::Repair) => BoundaryOutcome::Repair(Err(Box::new(Failed {
-            failure: RepairFailure::Parse(failure.failure),
-            diagnostics: failure.diagnostics,
-        }))),
-        (true, BoundaryKind::Repair) => BoundaryOutcome::SelectedRepair(Err(Box::new(Failed {
-            failure: RepairFailure::Parse(failure.failure),
-            diagnostics: failure.diagnostics,
-        }))),
-        (false, BoundaryKind::Span) => BoundaryOutcome::Span(Err(failure)),
-        (true, BoundaryKind::Span) => BoundaryOutcome::SelectedSpan(Err(failure)),
-        (_, BoundaryKind::ParseMany) => unreachable!("parse-many returned above"),
-    }
-}
-
-impl<'a> BoundaryOperation<'a> {
-    fn new(reader: Reader<'a>, kind: BoundaryKind, selected: bool) -> Self {
-        Self {
-            reader,
-            kind,
-            selected,
-            pending: Vec::new().into_iter(),
-            saw_root: false,
-            done: false,
+impl<'a, 'p> Request<'a, 'p> {
+    fn new(options: &'p AzaJsonParser, input: AzaJsonInput<'a>, kind: BoundaryKind) -> Self {
+        match kind {
+            BoundaryKind::Parse => {
+                Self::Parse(Box::new(FirstCall::new(options, input, Verb::PARSE)))
+            }
+            BoundaryKind::Repair => {
+                Self::Repair(Box::new(FirstCall::new(options, input, Verb::REPAIR)))
+            }
+            BoundaryKind::Span => Self::Span(Box::new(FirstCall::new(options, input, Verb::SPAN))),
+            BoundaryKind::ParseMany => Self::Many(Box::new(EveryValue::new(options, input))),
         }
     }
 
+    #[cfg(feature = "select")]
+    fn selected(
+        parser: &'p AzaJsonSelectedParser,
+        input: AzaJsonInput<'a>,
+        kind: BoundaryKind,
+    ) -> Self {
+        use super::matched::Answer;
+        match kind {
+            BoundaryKind::Parse => {
+                Self::Matches(Box::new(FirstMatches::new(parser, input, Answer::VALUES)))
+            }
+            BoundaryKind::Repair => {
+                Self::MatchTexts(Box::new(FirstMatches::new(parser, input, Answer::TEXTS)))
+            }
+            BoundaryKind::Span => {
+                Self::MatchSpans(Box::new(FirstMatches::new(parser, input, Answer::SPANS)))
+            }
+            BoundaryKind::ParseMany => Self::EveryMatch(Box::new(EveryMatch::new(parser, input))),
+        }
+    }
+
+    fn advance(&mut self) -> BoundaryStep<'a> {
+        const SLICE: usize = super::WHOLE_INPUT_SLICE;
+        let read = match self {
+            #[cfg(feature = "select")]
+            Self::Matches(call) => call.step(SLICE).map(BoundaryOutcome::Selected),
+            #[cfg(feature = "select")]
+            Self::MatchTexts(call) => call.step(SLICE).map(BoundaryOutcome::SelectedRepair),
+            #[cfg(feature = "select")]
+            Self::MatchSpans(call) => call.step(SLICE).map(BoundaryOutcome::SelectedSpan),
+            #[cfg(feature = "select")]
+            Self::EveryMatch(matches) => {
+                return match matches.step(SLICE) {
+                    Poll::Pending => BoundaryStep::Checkpoint,
+                    Poll::Ready(Some(item)) => {
+                        BoundaryStep::Item(BoundaryOutcome::SelectedMany(item))
+                    }
+                    Poll::Ready(None) => BoundaryStep::Complete,
+                };
+            }
+            Self::Parse(call) => call.step(SLICE).map(BoundaryOutcome::Parse),
+            Self::Repair(call) => call.step(SLICE).map(BoundaryOutcome::Repair),
+            Self::Span(call) => call.step(SLICE).map(BoundaryOutcome::Span),
+            Self::Many(values) => {
+                return match values.step(SLICE) {
+                    Poll::Pending => BoundaryStep::Checkpoint,
+                    Poll::Ready(Some(item)) => BoundaryStep::Item(BoundaryOutcome::Many(item)),
+                    Poll::Ready(None) => BoundaryStep::Complete,
+                };
+            }
+            Self::Done => return BoundaryStep::Complete,
+        };
+        let Poll::Ready(outcome) = read else {
+            return BoundaryStep::Checkpoint;
+        };
+        *self = Self::Done;
+        BoundaryStep::Item(outcome)
+    }
+
+    fn stop(&mut self) -> super::AzaJsonCancelled<'a> {
+        match core::mem::replace(self, Self::Done) {
+            Self::Parse(mut call) => call.cancel(),
+            Self::Repair(mut call) => call.cancel(),
+            Self::Span(mut call) => call.cancel(),
+            Self::Many(mut values) => values.cancel(),
+            #[cfg(feature = "select")]
+            Self::Matches(call) => call.cancel(),
+            #[cfg(feature = "select")]
+            Self::MatchTexts(call) => call.cancel(),
+            #[cfg(feature = "select")]
+            Self::MatchSpans(call) => call.cancel(),
+            #[cfg(feature = "select")]
+            Self::EveryMatch(matches) => matches.cancel(),
+            Self::Done => super::AzaJsonCancelled::nothing(None),
+        }
+    }
+}
+
+impl<'a> From<super::AzaJsonCancelled<'a>> for Stopped<'a> {
+    fn from(cancelled: super::AzaJsonCancelled<'a>) -> Self {
+        Self {
+            recovered: cancelled.recovered,
+            completion: cancelled.completion,
+            matches: cancelled.matches,
+            diagnostics: cancelled.diagnostics,
+        }
+    }
+}
+
+impl<'a> BoundaryOperation<'a, '_> {
     /// Whether this operation emits a collection of results.
     #[must_use]
     pub fn is_many(&self) -> bool {
-        matches!(self.kind, BoundaryKind::ParseMany)
+        match &self.0 {
+            #[cfg(feature = "select")]
+            Request::EveryMatch(_) => true,
+            call => matches!(call, Request::Many(_)),
+        }
     }
 
     /// Advances to the next cancellation checkpoint or result.
     pub fn advance(&mut self) -> BoundaryStep<'a> {
-        loop {
-            if self.done {
-                return BoundaryStep::Complete;
-            }
-            if let Some(item) = self.pending.next() {
-                return BoundaryStep::Item(BoundaryOutcome::SelectedMany(item));
-            }
-            match self.reader.advance() {
-                ReaderStep::Checkpoint => return BoundaryStep::Checkpoint,
-                ReaderStep::Item(read) if matches!(self.kind, BoundaryKind::ParseMany) => {
-                    self.saw_root = true;
-                    if !self.selected {
-                        return BoundaryStep::Item(BoundaryOutcome::Many(read));
-                    }
-                    match read {
-                        Ok(success) => {
-                            self.pending = self
-                                .reader
-                                .take_matches()
-                                .map(|matched| {
-                                    Ok(Success {
-                                        value: matched,
-                                        span: None,
-                                        diagnostics: success.diagnostics.clone(),
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                                .into_iter();
-                        }
-                        Err(failure) => {
-                            return BoundaryStep::Item(BoundaryOutcome::SelectedMany(Err(failure)));
-                        }
-                    }
-                }
-                ReaderStep::Item(read) => {
-                    self.done = true;
-                    return BoundaryStep::Item(self.project(read));
-                }
-                ReaderStep::Complete if matches!(self.kind, BoundaryKind::ParseMany) => {
-                    self.done = true;
-                    if self.saw_root {
-                        return BoundaryStep::Complete;
-                    }
-                    let read = self.reader.first();
-                    return BoundaryStep::Item(if self.selected {
-                        BoundaryOutcome::SelectedMany(read.map(|_| unreachable!()))
-                    } else {
-                        BoundaryOutcome::Many(read)
-                    });
-                }
-                ReaderStep::Complete => {
-                    self.done = true;
-                    let read = self.reader.first();
-                    return BoundaryStep::Item(self.project(read));
-                }
-            }
-        }
+        self.0.advance()
     }
 
     /// Stops without end-of-input repair and returns only state already built.
     pub fn stop(&mut self) -> Stopped<'a> {
-        self.done = true;
-        Stopped {
-            recovered: self.reader.scanner.salvage(),
-            diagnostics: self.reader.options.diagnostics.reporting().then(|| {
-                Box::new(stopped_report(
-                    &self.reader.scanner,
-                    &self.reader.source,
-                    self.reader.logged,
-                    self.reader.index,
-                ))
-            }),
-        }
+        self.0.stop().into()
     }
+}
 
-    fn project(&mut self, read: Outcome<'a, Value<'a>, ParseFailure<'a>>) -> BoundaryOutcome<'a> {
-        match (self.selected, self.kind) {
-            (false, BoundaryKind::Parse) => BoundaryOutcome::Parse(read),
-            (false, BoundaryKind::Repair) => BoundaryOutcome::Repair(self.reader.repair(read)),
-            (false, BoundaryKind::Span) => BoundaryOutcome::Span(self.reader.span(read)),
-            (true, BoundaryKind::Parse) => BoundaryOutcome::Selected(self.reader.selected(read)),
-            (true, BoundaryKind::Repair) => {
-                BoundaryOutcome::SelectedRepair(self.reader.selected_repair(read))
-            }
-            (true, BoundaryKind::Span) => {
-                BoundaryOutcome::SelectedSpan(self.reader.selected_span(read))
-            }
-            (_, BoundaryKind::ParseMany) => unreachable!("parse-many projects while advancing"),
+impl AzaJsonParser {
+    /// Starts a transport operation over the same reader used by direct Rust calls.
+    #[doc(hidden)]
+    pub fn boundary_operation<'a>(
+        &self,
+        input: impl Into<AzaJsonInput<'a>>,
+        kind: BoundaryKind,
+    ) -> Result<BoundaryOperation<'a, '_>, Box<BoundaryOutcome<'a>>> {
+        if let Some(failure) = self.invalid() {
+            let failure = super::bare(failure, self.diagnostics);
+            return Err(Box::new(initial_outcome(failure, kind)));
         }
+        Ok(BoundaryOperation(Request::new(self, input.into(), kind)))
+    }
+}
+
+#[cfg(feature = "select")]
+impl AzaJsonSelectedParser {
+    /// Starts a selected transport operation over the same reader used by direct Rust calls.
+    #[doc(hidden)]
+    pub fn boundary_operation<'a>(
+        &self,
+        input: impl Into<AzaJsonInput<'a>>,
+        kind: BoundaryKind,
+    ) -> Result<BoundaryOperation<'a, '_>, Box<BoundaryOutcome<'a>>> {
+        let call = Request::selected(self, input.into(), kind);
+        Ok(BoundaryOperation(call))
+    }
+}
+
+/// Only invalid options fail before reading, and a selected parser validated its options when it
+/// was built, so only the plain parser reaches this.
+fn initial_outcome<'a>(
+    failure: Box<AzaJsonFailed<'a, AzaJsonParseFailure<'a>>>,
+    kind: BoundaryKind,
+) -> BoundaryOutcome<'a> {
+    match kind {
+        BoundaryKind::Parse => BoundaryOutcome::Parse(Err(failure)),
+        BoundaryKind::Repair => BoundaryOutcome::Repair(Err(failure)),
+        BoundaryKind::Span => BoundaryOutcome::Span(Err(failure)),
+        BoundaryKind::ParseMany => BoundaryOutcome::Many(Err(failure)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{BoundaryKind, BoundaryStep, Parser};
-    use crate::options::DiagnosticsMode;
+    use super::{AzaJsonParser, BoundaryKind, BoundaryStep};
+    use crate::options::AzaJsonDiagnosticsMode;
     use alloc::vec;
 
     #[test]
+    fn a_later_value_sets_more_as_the_direct_verb_does() {
+        let parser = AzaJsonParser::default();
+        let input = b"{\"a\":1} {\"b\":2}".as_slice();
+        let Ok(mut operation) = parser.boundary_operation(input, BoundaryKind::Parse) else {
+            panic!("valid parser configuration must start an operation");
+        };
+        let outcome = loop {
+            match operation.advance() {
+                BoundaryStep::Item(super::BoundaryOutcome::Parse(outcome)) => break outcome,
+                BoundaryStep::Checkpoint => {}
+                _ => panic!("parse yields one parse outcome"),
+            }
+        };
+        assert!(outcome.is_ok_and(|success| success.more));
+        assert!(parser.parse(input).is_ok_and(|success| success.more));
+    }
+
+    #[test]
     fn stopping_marks_requested_diagnostics_incomplete() {
-        let parser = Parser {
-            diagnostics: DiagnosticsMode::On,
-            ..Parser::default()
+        let parser = AzaJsonParser {
+            diagnostics: AzaJsonDiagnosticsMode::On,
+            ..AzaJsonParser::default()
         };
         let source = [b"{\"open\":\"".as_slice(), &vec![b'x'; 10_000]].concat();
         let Ok(mut operation) = parser.boundary_operation(source.as_slice(), BoundaryKind::Parse)
@@ -267,5 +322,77 @@ mod tests {
         assert!(matches!(operation.advance(), BoundaryStep::Checkpoint));
 
         assert!(!operation.stop().diagnostics.unwrap().scan_complete);
+    }
+
+    #[test]
+    fn finishing_keeps_the_requested_root_on_transport_cancellation() {
+        for diagnostics in [AzaJsonDiagnosticsMode::Off, AzaJsonDiagnosticsMode::On] {
+            let parser = AzaJsonParser {
+                diagnostics,
+                ..Default::default()
+            };
+            let source = alloc::format!("{{\"first\":1}} {{\"later\":\"{}\"}}", "x".repeat(20_000));
+            let selected = parser
+                .clone()
+                .select(vec![vec![crate::AzaJsonPathSegment::Key("first".into())]])
+                .expect("field selector");
+            for selecting in [false, true] {
+                for kind in [
+                    BoundaryKind::Parse,
+                    BoundaryKind::Repair,
+                    BoundaryKind::Span,
+                ] {
+                    let mut operation = if selecting {
+                        selected.boundary_operation(source.as_str(), kind)
+                    } else {
+                        parser.boundary_operation(source.as_str(), kind)
+                    }
+                    .ok()
+                    .expect("operation");
+                    loop {
+                        assert!(
+                            matches!(operation.advance(), BoundaryStep::Checkpoint),
+                            "finishing must pause"
+                        );
+                        let finishing = match &operation.0 {
+                            super::Request::Parse(call) => call.has_value(),
+                            super::Request::Repair(call) => call.has_value(),
+                            super::Request::Span(call) => call.has_value(),
+                            super::Request::Matches(call) => call.has_value(),
+                            super::Request::MatchTexts(call) => call.has_value(),
+                            super::Request::MatchSpans(call) => call.has_value(),
+                            _ => true,
+                        };
+                        if finishing {
+                            break;
+                        }
+                    }
+                    let stopped = operation.stop();
+                    if selecting {
+                        assert!(stopped.recovered.is_none());
+                        assert_eq!(
+                            stopped.matches,
+                            Some(
+                                selected
+                                    .parse("{\"first\":1}")
+                                    .expect("selected first root")
+                                    .value
+                            )
+                        );
+                    } else {
+                        assert_eq!(
+                            stopped.recovered,
+                            Some(crate::parse("{\"first\":1}").expect("first root").value)
+                        );
+                        assert!(stopped.matches.is_none());
+                    }
+                    match stopped.diagnostics {
+                        Some(report) => assert!(!report.scan_complete),
+                        None => assert!(!diagnostics.reporting()),
+                    }
+                    assert!(matches!(operation.advance(), BoundaryStep::Complete));
+                }
+            }
+        }
     }
 }

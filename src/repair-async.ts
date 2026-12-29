@@ -1,33 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Exact } from "./options";
-import type { Input, ParserClosedFailure } from "./types";
+import type { AzaJsonInput, AzaJsonParserClosedFailure } from "./types";
 import type { Overridden } from "./parser";
-import type { AsyncParser } from "./async-configuration";
-import type { AsyncOptions, AsyncOverrides, AsyncRepairOutcome } from "./async-operation";
+import type { AzaJsonAsyncParser } from "./async-configuration";
+import type {
+  AzaJsonAsyncOptions,
+  AzaJsonAsyncOverrides,
+  AsyncRepairOutcome,
+} from "./async-operation";
 import { runOne } from "./async-operation";
 import { repairOperation } from "./repair-operation";
-export function repairAsync<O extends AsyncOverrides, C extends AsyncOverrides | undefined>(
-  input: Input,
-  parser: AsyncParser<O>,
-  options: Exact<C, AsyncOverrides>,
-): Promise<AsyncRepairOutcome<Overridden<O, C>, ParserClosedFailure>>;
 export function repairAsync<
-  O extends AsyncOverrides,
-  C extends AsyncOverrides | undefined = undefined,
+  O extends AzaJsonAsyncOverrides,
+  C extends AzaJsonAsyncOverrides | undefined,
 >(
-  input: Input,
-  parser: AsyncParser<O>,
-  options?: Exact<NoInfer<C>, AsyncOverrides>,
-): Promise<AsyncRepairOutcome<Overridden<O, C>, ParserClosedFailure>>;
-export function repairAsync<O extends AsyncOptions>(
-  input: Input,
-  options: Exact<O, AsyncOptions>,
+  input: AzaJsonInput,
+  parser: AzaJsonAsyncParser<O>,
+  options: Exact<C, AzaJsonAsyncOverrides>,
+): Promise<AsyncRepairOutcome<Overridden<O, C>, AzaJsonParserClosedFailure>>;
+export function repairAsync<
+  O extends AzaJsonAsyncOverrides,
+  C extends AzaJsonAsyncOverrides | undefined = undefined,
+>(
+  input: AzaJsonInput,
+  parser: AzaJsonAsyncParser<O>,
+  options?: Exact<NoInfer<C>, AzaJsonAsyncOverrides>,
+): Promise<AsyncRepairOutcome<Overridden<O, C>, AzaJsonParserClosedFailure>>;
+export function repairAsync<O extends AzaJsonAsyncOptions>(
+  input: AzaJsonInput,
+  options: Exact<O, AzaJsonAsyncOptions>,
 ): Promise<AsyncRepairOutcome<O>>;
 export async function repairAsync(
-  input: Input,
-  options: AsyncOptions | AsyncParser,
-  overrides?: AsyncOverrides,
+  input: AzaJsonInput,
+  options: AzaJsonAsyncOptions | AzaJsonAsyncParser,
+  overrides?: AzaJsonAsyncOverrides,
 ): Promise<unknown> {
   const outcome = await runOne(repairOperation, input, options, overrides);
   return outcome;

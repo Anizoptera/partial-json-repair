@@ -3,6 +3,7 @@
 
 import { expect, it } from "vitest";
 import { diagnostics, parse } from "../src/index";
+import { Builder } from "../src/builder";
 import { LexicalWindow } from "../src/lexical-window";
 
 it("does not build unrequested UTF-8 error contexts or bypass their budget", () => {
@@ -45,5 +46,37 @@ it("does not build unrequested UTF-8 error contexts or bypass their budget", () 
     expect(stopped).toEqual(reportedStop);
   } finally {
     LexicalWindow.prototype.locate = locate;
+  }
+});
+
+it("builds issue paths only for the refusal and retained report entries", () => {
+  // Observe the real path walk: extra refusals must not allocate paths merely to count them.
+  // eslint-disable-next-line typescript/unbound-method -- Restore the actual method after counting its calls.
+  const path = Builder.prototype.path;
+  let paths = 0;
+  Builder.prototype.path = function (...args) {
+    paths++;
+    return path.call(this, ...args);
+  };
+  try {
+    const input = "{\"a\":['x','y','z']}";
+    const recover = { "single-quote": false };
+    const plain = parse(input, { recover });
+    expect(plain).toMatchObject({
+      ok: false,
+      failure: { kind: "policy-refused", issue: { path: ["a", 0] } },
+    });
+    expect(paths).toBe(1);
+    for (const maxEntries of [1, 2, 3]) {
+      paths = 0;
+      const reported = parse(input, { recover, diagnostics: diagnostics({ maxEntries }) });
+      const { diagnostics: report, ...reading } = reported;
+      expect(reading).toEqual(plain);
+      expect(report.counts.errors).toBe(3);
+      expect(report.errors).toHaveLength(maxEntries);
+      expect(paths).toBe(maxEntries);
+    }
+  } finally {
+    Builder.prototype.path = path;
   }
 });

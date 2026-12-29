@@ -2,12 +2,13 @@
 
 import { Picks } from "./picks";
 import type { Delivery } from "./picks";
-import type { Fragment } from "./types";
+import type { AzaJsonFragment } from "./types";
 import type { LexicalWindow, WordDrain, WordState } from "./lexical-window";
 import { ownText } from "./lexical-window";
-import { canBeLiteral } from "./chars";
+import { mayBecomeLiteral } from "./literal";
 import type { ScanCursor } from "./scan-cursor";
-import type { ScalarRead, ScalarReader } from "./scalar-reader";
+import type { ScalarRead } from "./quoted-reader";
+import type { ScalarReader } from "./scalar-reader";
 
 // The scanner sees delivery capabilities without importing their implementation into plain matches.
 export interface FragmentDelivery {
@@ -15,7 +16,7 @@ export interface FragmentDelivery {
   readonly wordPieces: WordDrain | undefined;
   readonly fragmentPieces: (
     delivery: Delivery,
-  ) => Generator<Extract<Fragment, { kind: "data" }>> | undefined;
+  ) => Generator<Extract<AzaJsonFragment, { kind: "data" }>> | undefined;
   beginStreamedString(): boolean;
   bankFragment(text: string, before: number, at: number): string;
   finishFragmentWord(
@@ -37,10 +38,13 @@ export interface FragmentDelivery {
 
 export interface DecodedPicks extends Picks, FragmentDelivery {
   nextFragment: number;
-  fragment: { id: number } | undefined;
+  fragment: { id: number; unsafe?: boolean } | undefined;
 }
 
-function* dataPieces(id: number, text: string): Generator<Extract<Fragment, { kind: "data" }>> {
+function* dataPieces(
+  id: number,
+  text: string,
+): Generator<Extract<AzaJsonFragment, { kind: "data" }>> {
   // The piece's text is decided; split delivery without changing text or completed surrogate pairs.
   for (let offset = 0; offset < text.length;) {
     let end = Math.min(text.length, offset + 4096);
@@ -75,8 +79,11 @@ const fragmentPicksClass = (): abstract new (
   abstract class FragmentSelection extends Picks {
     readonly fragmentDelivery = this;
     nextFragment = 0;
-    /** The string being streamed as fragments, while one is. */
-    fragment: { id: number } | undefined;
+    /**
+     * The string being streamed as fragments, while one is; `unsafe` once `safeText` changed a piece
+     * of it, so its end reports `unsafe-text` once.
+     */
+    fragment: { id: number; unsafe?: boolean } | undefined;
     private readonly drainWord: WordDrain = (window, state, from) =>
       this.fragmentWord(window, state, from);
 
@@ -110,7 +117,10 @@ const fragmentPicksClass = (): abstract new (
       const text = (state.parts ?? "") + part;
       // Whitespace can still be trailing layout; a high surrogate may acquire its second unit.
       const stable = text.trimEnd();
-      if (!this.streaming && (stable === "" || canBeLiteral(stable) || !this.beginStreamedString()))
+      if (
+        !this.streaming &&
+        (stable === "" || mayBecomeLiteral(stable) || !this.beginStreamedString())
+      )
         return state.next - state.start - (state.parts?.length ?? 0);
       let end = stable.length;
       const last = text.charCodeAt(end - 1);
@@ -149,6 +159,8 @@ const fragmentPicksClass = (): abstract new (
     ): ScalarRead {
       const window = cursor.window;
       const raw = window.wordRaw;
+      // A storage-cut word is completed by the reader without entering fragment delivery.
+      if (raw === null) return { status: "done", value: undefined, quoted: false };
       // Earlier pieces left already; raw and word contain only the withheld tail.
       this.b.repair("unquoted-string", window.wordStart);
       return {
@@ -180,8 +192,13 @@ const fragmentPicksClass = (): abstract new (
 
     /** A decided piece of the string being streamed. Empty pieces are not delivered. */
     fragmentData(text: string): void {
-      if (this.fragment === undefined || text.length === 0) return;
-      this.out.push({ kind: "data", id: this.fragment.id, text });
+      if (this.fragment === undefined) return;
+      // A delivered piece cannot be taken back, so it is cleaned before it leaves.
+      const feature = this.b.safeText;
+      const piece = feature === false ? text : feature.clean(text);
+      if (piece !== text) this.fragment.unsafe = true;
+      if (piece.length === 0) return;
+      this.out.push({ kind: "data", id: this.fragment.id, text: piece });
       this.onDelivery();
     }
   }

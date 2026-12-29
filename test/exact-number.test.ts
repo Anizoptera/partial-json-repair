@@ -9,8 +9,15 @@ import { runInNewContext } from "node:vm";
 
 import { describe, expect, it } from "vitest";
 
-import type { ExactNumber } from "../src/index";
-import { createStreamParser, isExactNumber, parse, repair, stringify } from "../src/index";
+import type { AzaJsonExactNumber } from "../src/index";
+import {
+  createStreamParser,
+  isExactNumber,
+  parse,
+  repair,
+  sortedKeys,
+  stringify,
+} from "../src/index";
 import { configurationCause } from "./configuration-error";
 import { costRatio } from "./cost-ratio";
 import { decompose, needsExact } from "../src/number-fidelity";
@@ -62,7 +69,7 @@ describe("which numbers are exact", () => {
       });
       accepted = isExactNumber(candidate);
       retained = isExactNumber(valid.value);
-      encoded = stringify(member);
+      encoded = stringify(member, { failFast: true });
     } finally {
       // Restore before assertions: the runner also constructs property descriptors.
       Reflect.deleteProperty(Object.prototype, "value");
@@ -84,7 +91,7 @@ describe("which numbers are exact", () => {
         return "1";
       },
     };
-    expect(stringify(branded)).toMatchObject({
+    expect(stringify(branded, { failFast: true })).toMatchObject({
       ok: false,
       failure: { kind: "accessor", path: ["text"] },
     });
@@ -159,7 +166,7 @@ describe("which numbers are exact", () => {
 });
 
 /** The exact number a bare token parses to. */
-const of = (text: string): ExactNumber => {
+const of = (text: string): AzaJsonExactNumber => {
   const r = parse(text, { exactNumbers: true });
   if (!r.ok || !isExactNumber(r.value)) throw new Error(text);
   return r.value;
@@ -221,13 +228,17 @@ describe("conversions", () => {
   });
 
   it("checks long fractions at the cost of linear decomposition", () => {
-    // Compare the fidelity decision with its linear prerequisite: parser route and string-scanner
-    // costs differ by runtime and can conceal an unnecessary conversion of every digit to BigInt.
-    const digits = "1".repeat(2_000_000);
-    const fraction = `1.${digits}`;
+    // A small fraction exits before decomposition and times Number(text) instead.
+    // Above 2^53 the fractional part decides whether integer fidelity is owed.
+    const integer = "9007199254740993";
+    const fraction = `${integer}.${"1".repeat(2_000_000)}`;
+    const rounded = Number(fraction);
+    expect(needsExact(integer + ".0")).toBe(true);
+    expect(needsExact(fraction, rounded)).toBe(false);
     const ratio = costRatio(
-      () => needsExact(fraction),
+      () => needsExact(fraction, rounded),
       () => decompose(fraction),
+      { below: 5 },
     );
     expect(ratio).toBeLessThan(5);
   });
@@ -240,7 +251,7 @@ describe("conversions", () => {
       () => of("1").toBigInt(undefined as never),
       () => stringify({}, { maxOuput: 1 } as never),
       () => stringify({}, null as never),
-      () => stringify({}, { maxOutput: null } as never),
+      () => stringify({}, { maxOutput: 0 }),
     ].map((call) => configurationCause(call));
     expect(refusals).toMatchObject([
       { field: "allowRouding", reason: "unknown" },
@@ -248,7 +259,7 @@ describe("conversions", () => {
       { field: "options", reason: "object" },
       { field: "maxOuput", reason: "unknown" },
       { field: "options", reason: "object" },
-      { field: "maxOutput", reason: "positive-integer" },
+      { field: "maxOutput", reason: "limit" },
     ]);
   });
 
@@ -309,11 +320,42 @@ describe("stringify", () => {
     });
   });
 
+  it("writes members in the order asked for, by code point under sortedKeys", () => {
+    // A plain object puts integer keys first and in numeric order, so only the writer can sort them.
+    const value = { b: [{ z: 1, a: 2 }], "10": 0, "9": 0, "\u{1F600}": 0, "\uFFFD": 0, a: 0 };
+    const text = '{"10":0,"9":0,"a":0,"b":[{"a":2,"z":1}],"\uFFFD":0,"\u{1F600}":0}';
+    expect(stringify(value, { keyOrder: sortedKeys })).toEqual({ ok: true, value: text });
+    expect(stringify({ b: 1, a: 2 }, { keyOrder: null })).toEqual({
+      ok: true,
+      value: '{"b":1,"a":2}',
+    });
+    expect(stringify({ a: 1, b: 2 }, { keyOrder: (l, r) => (l < r ? 1 : -1) })).toEqual({
+      ok: true,
+      value: '{"b":2,"a":1}',
+    });
+    expect(() => stringify({}, { keyOrder: true as never })).toThrow();
+    // The order of the UTF-8 bytes, whichever half of a pair differs and however one ends.
+    const keys = [
+      "",
+      "a",
+      "a\u{1F600}",
+      "a\u{1F601}",
+      "a\uE000",
+      "ab",
+      "\u{10FFFF}",
+      "\u{1F600}b",
+      "\u{1F600}",
+    ];
+    const bytes = keys.toSorted((l, r) => Buffer.compare(Buffer.from(l), Buffer.from(r)));
+    expect(keys.toSorted(sortedKeys)).toEqual(bytes);
+    expect(keys.toReversed().toSorted(sortedKeys)).toEqual(bytes);
+  });
+
   it("refuses a branded impostor instead of writing its text, and encodes another realm's objects", () => {
     // The brand is a registry symbol anyone can set; its text once went into the output verbatim.
     const brand = Symbol.for("partial-json-repair.exact-number");
     const impostor = { [brand]: true, text: '1,"injected":true' };
-    expect(stringify({ n: impostor })).toEqual({
+    expect(stringify({ n: impostor }, { failFast: true })).toEqual({
       ok: false,
       failure: { kind: "non-json-value", valueKind: "non-plain-object", path: ["n"] },
     });
@@ -321,23 +363,49 @@ describe("stringify", () => {
     expect(stringify(realm)).toEqual({ ok: true, value: JSON.stringify(realm) });
   });
 
-  it("refuses what JSON cannot spell, at the path, instead of dropping or nulling it", () => {
-    expect(stringify({ a: [1, undefined] })).toEqual({
+  it("writes null where JSON cannot spell a part, keeps its key or index, and lists it", () => {
+    const loop: { self?: unknown[]; after?: number } = {};
+    loop.self = [loop, 2];
+    loop.after = 3;
+    // Every kind at once, beside parts that must survive: one bad field never costs the document.
+    expect(
+      stringify({ a: [1, undefined, 2], n: Number.NaN, b: 10n, when: new Date(0), loop, ok: true }),
+    ).toEqual({
+      ok: true,
+      value:
+        '{"a":[1,null,2],"n":null,"b":null,"when":null,"loop":{"self":[null,2],"after":3},"ok":true}',
+      replaced: [
+        { kind: "non-json-value", valueKind: "undefined", path: ["a", 1] },
+        { kind: "non-json-value", valueKind: "nan", path: ["n"] },
+        { kind: "non-json-value", valueKind: "bigint", path: ["b"] },
+        { kind: "non-json-value", valueKind: "non-plain-object", path: ["when"] },
+        { kind: "cycle", path: ["loop", "self", 0] },
+      ],
+    });
+    // A root JSON cannot spell is the whole text `null`; failFast refuses at the first part instead.
+    expect(stringify(10n)).toEqual({
+      ok: true,
+      value: "null",
+      replaced: [{ kind: "non-json-value", valueKind: "bigint", path: [] }],
+    });
+    expect(stringify({ a: [1, undefined] }, { failFast: true })).toEqual({
       ok: false,
       failure: { kind: "non-json-value", valueKind: "undefined", path: ["a", 1] },
     });
-    expect(stringify({ n: Number.NaN }).ok).toBe(false);
-    expect(stringify(10n)).toEqual({
-      ok: false,
-      failure: { kind: "non-json-value", valueKind: "bigint", path: [] },
+    // An accessor is replaced without being run.
+    let ran = false;
+    const spy = {
+      get g(): number {
+        ran = true;
+        return 1;
+      },
+    };
+    expect(stringify({ spy, k: 1 })).toEqual({
+      ok: true,
+      value: '{"spy":{"g":null},"k":1}',
+      replaced: [{ kind: "accessor", path: ["spy", "g"] }],
     });
-    expect(stringify({ when: new Date(0) })).toEqual({
-      ok: false,
-      failure: { kind: "non-json-value", valueKind: "non-plain-object", path: ["when"] },
-    });
-    const loop: { self?: unknown } = {};
-    loop.self = [loop];
-    expect(stringify(loop)).toEqual({ ok: false, failure: { kind: "cycle", path: ["self", 0] } });
+    expect(ran).toBe(false);
   });
 
   it("runs no caller code: getters are refused, toJSON is ignored, a throwing trap is a value", () => {
@@ -348,13 +416,13 @@ describe("stringify", () => {
         return 1;
       },
     };
-    expect(stringify({ spy })).toEqual({
+    expect(stringify({ spy }, { failFast: true })).toEqual({
       ok: false,
       failure: { kind: "accessor", path: ["spy", "g"] },
     });
     expect(ran).toBe(false);
     // A `toJSON` member is a function, which JSON cannot spell; it is reported, never called.
-    expect(stringify({ toJSON: () => "x", v: 1 })).toEqual({
+    expect(stringify({ toJSON: () => "x", v: 1 }, { failFast: true })).toEqual({
       ok: false,
       failure: { kind: "non-json-value", valueKind: "function", path: ["toJSON"] },
     });
@@ -367,7 +435,7 @@ describe("stringify", () => {
         },
       },
     );
-    expect(stringify({ trap })).toEqual({
+    expect(stringify({ trap }, { failFast: true })).toEqual({
       ok: false,
       failure: { kind: "invalid-value", path: ["trap"], cause: expect.any(RangeError) as unknown },
     });

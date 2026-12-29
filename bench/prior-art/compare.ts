@@ -31,7 +31,7 @@ import { inspect } from "node:util";
 
 import simdjson from "simdjson";
 
-import { MEMORY_CALLS, MEMORY_SAMPLE_INTERVAL } from "./memory-method.ts";
+import { memoryBatches, MEMORY_CALLS } from "./memory-method.ts";
 import { ABSENT, differences, firstDifference, sameValue } from "./same-value.ts";
 // Extension required: node's type stripping does not resolve extensionless TS specifiers, which is
 // why every local import across `bench/` carries one.
@@ -140,6 +140,62 @@ const PROBES: {
   { feature: "JSON in prose", text: 'here: {"a":1} thanks', want: { a: 1 } },
   { feature: "fenced block", text: '```json\n{"a":1}\n```', want: { a: 1 } },
   { feature: "prose is not JSON", text: "see [1] for the citation", want: undefined },
+  // Rules other libraries recover (rival source read, each cell measured below): JS jsonrepair,
+  // Python json_repair, BAML jsonish, safe-json-repair, vexy-json. The want is the value the input spells.
+  { feature: "Python literals", text: '{"a":True,"b":None}', want: { a: true, b: null } },
+  { feature: "missing comma", text: '{"a":1 "b":2}', want: { a: 1, b: 2 } },
+  { feature: "missing open quote", text: '{a":1}', want: { a: 1 } },
+  { feature: "typographic quotes", text: "{\u201Ca\u201D:\u201Cb\u201D}", want: { a: "b" } },
+  { feature: "apostrophe in single-quoted text", text: "{'a':'it's'}", want: { a: "it's" } },
+  { feature: "escaped document", text: '{\\"a\\":\\"b\\"}', want: { a: "b" } },
+  { feature: "HTML-entity quotes", text: "{&quot;a&quot;:1}", want: { a: 1 } },
+  {
+    feature: "doubled quote as escape",
+    text: '{"a":"he said ""hi"""}',
+    want: { a: 'he said "hi"' },
+  },
+  { feature: "triple-quoted string", text: '{"a":"""x"""}', want: { a: "x" } },
+  { feature: "fenced code as a value", text: '{"code": ```py\nx=1\n```}', want: { code: "x=1" } },
+  { feature: "string concatenation", text: '{"a":"x" + "y"}', want: { a: "xy" } },
+  { feature: "line continuation", text: '{"a":"x\\\ny"}', want: { a: "xy" } },
+  { feature: "JSON5 escapes", text: '{"a":"\\x41\\v"}', want: { a: "A\v" } },
+  { feature: "zero-width space", text: '{"a":\u200B2}', want: { a: 2 } },
+  { feature: "# comment", text: '{"a":1 # note\n}', want: { a: 1 } },
+  { feature: "HTML comment", text: '{"a":1 <!-- x -->}', want: { a: 1 } },
+  { feature: "ellipsis", text: "[1,2,...]", want: [1, 2] },
+  { feature: "wrapper call", text: '{"id":ObjectId("5f1")}', want: { id: "5f1" } },
+  { feature: "Python tuple", text: '{"a":(1,2)}', want: { a: [1, 2] } },
+  // A key the input gives no value names no member, as `{"a":}` does: a null would be a value the
+  // input never spelled.
+  { feature: "empty value", text: '{"a": , "b": 2}', want: { b: 2 } },
+  { feature: "key without value", text: '{"a" "b": 2}', want: { b: 2 } },
+  { feature: "members without braces", text: '"a": 1, "b": 2', want: { a: 1, b: 2 } },
+  { feature: "premature root close", text: '{"a":1}, "b":2}', want: { a: 1, b: 2 } },
+  { feature: "array closed by a member", text: '{"a": [1, 2, "b": 3}', want: { a: [1, 2], b: 3 } },
+  { feature: "members inside an array", text: '["a": 1, "b": 2]', want: [{ a: 1, b: 2 }] },
+  {
+    feature: "row after a closed array",
+    text: '{"rows":[[1,2]], [3,4]]}',
+    want: {
+      rows: [
+        [1, 2],
+        [3, 4],
+      ],
+    },
+  },
+  {
+    feature: "answer after a thinking block",
+    text: '<think>draft {"a":0}</think>\n{"a":1}',
+    want: { a: 1 },
+  },
+  // The string never opened the `]`, so the closer ends it and the JSON (streamed-output rule).
+  { feature: "string cut before a closer", text: '["hello]', want: ["hello"] },
+  { feature: "bare members without braces", text: "a: 1\nb: 2", want: { a: 1, b: 2 } },
+  {
+    feature: "premature close in an array",
+    text: '[{"a":1}], {"b":2}]',
+    want: [{ a: 1 }, { b: 2 }],
+  },
   {
     feature: "`__proto__` survives as data",
     text: '{"__proto__":{"x":1},"a":2}',
@@ -352,12 +408,16 @@ if (only !== undefined && only !== "") {
     // the same high-water mark with the ambiguity removed. The shared sampling interval keeps its
     // cost far below the parse it is measuring.
     let peak = 0;
-    for (let i = 0; i < MEMORY_CALLS - 1; i++) {
-      lib.parse(records);
-      if (i % MEMORY_SAMPLE_INTERVAL === 0) peak = Math.max(peak, process.memoryUsage().rss);
+    let value: unknown;
+    let remaining = MEMORY_CALLS;
+    for (const count of memoryBatches()) {
+      // Retaining intermediate trees changes the peak being sampled.
+      for (let i = 0; i < count; i++) {
+        const parsed = lib.parse(records);
+        if (--remaining === 0) value = parsed;
+      }
+      peak = Math.max(peak, process.memoryUsage().rss);
     }
-    const value = lib.parse(records);
-    peak = Math.max(peak, process.memoryUsage().rss);
     // Validate after sampling: the oracle traversal must not warm or inflate the measured process.
     if (!same(value, DOCS.clean.want))
       throw new Error(
@@ -385,6 +445,16 @@ const runtime = denoRuntime
  */
 if (process.env["EMIT"] === "json") {
   console.log(JSON.stringify({ runtime, rates: Object.fromEntries(speed(LIBS)) }));
+  process.exit(0);
+}
+
+/*
+ * The libraries this runtime loads, for `baseline.ts --memory`, which measures each in its own
+ * `ONLY=<lib>` process through the same runner command as the speed matrix. Listed here because
+ * the set differs per runtime (Bun's built-ins), and this file is its one owner.
+ */
+if (process.env["EMIT"] === "libs") {
+  console.log(JSON.stringify({ runtime, libs: LIBS.map((lib) => lib.name) }));
   process.exit(0);
 }
 

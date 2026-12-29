@@ -1,9 +1,11 @@
 # src/ — design invariants
 
 These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md` owns guarantees and
-`docs/API.md` owns the public contract. A later Rust catch-up must meet the recorded corpus.
+`docs/API.md` owns the public contract. Use the corpus to compare caller outcomes under matching explicit settings. Rust and TypeScript choose defaults independently.
 
 ## Reading input
+
+- Apply root Core before adopting grammar or host restrictions; reference-parser agreement is evidence, not a caller job.
 
 - Read byte brands, dimensions and windows through native storage access, never caller-overridable methods or getters; direct, streaming and worker routes must consume the same visible bytes.
 - Reject detached or out-of-bounds byte views through the existing typed input failure. Their brand survives and their native length can be zero; that must not make unreadable storage an empty chunk. Validate without caller hooks or writes, including when a shared view grows.
@@ -39,6 +41,9 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
 
 ## Building values
 
+- When cleaning text, preserve gaps between the ranges in `docs/API.md` (`safeText`). Test keys differing only inside a gap. Dropping one extra unit can merge two fields before duplicate-key policy runs.
+
+- **Writing code that derives an answer from what the builder places (a filter, a fold, a count, a summary)? Commit only where the builder commits, never at placement.** **First, measure the simple route: run `parse_many` and fold each delivered value (a failure's recovered value included). It is exact by construction and keeps every fast path on; a placement-event fold was 2.5-3.4x slower than it and wrong on one input in ten (`shape`). Build on placement only when that measurement shows a cost a caller job cannot pay, and name the job.** Placement is not the value: a root candidate can still be rejected as prose, key policy drops or refuses members after their contents were read, root filters refuse finished roots, and a stopped root unwinds its open frames without closing them. Fold into per-root scratch committed when the root is delivered; take a member's key verdict from the builder before folding it (never restate the policy); handle every route a frame closes by. **List the take-back routes before writing the fold, never from memory: every builder call into `picks?.delivery` (`truncate` inside `retract`, `refused`, `close`) and `discardOpenRoot`; `reject` empties a refused object in place WITHOUT a retraction, so an undo log alone misses it.** **Prove the answer against what `parse_many` delivers, never against the other package:** derive the same answer by walking every delivered value over every corpus input, a failure's recovered value included, and require equality. A corpus surface only compares TypeScript with Rust, and both carry the same mechanism's defect, so it stays green on a summary listing members the caller never received.
 - **One insertion point for keys.** Apply dangerous-key policy there and use
   `Object.defineProperty`; assignment invokes the `__proto__` setter. Drop or reject only the
   dangerous member unless the public policy says otherwise.
@@ -48,16 +53,15 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
 - **Identify data descriptors by their own `value` field.** Descriptor objects inherit from
   `Object.prototype`; `"value" in descriptor` can accept an accessor or invoke a polluted getter.
 - Give attribute-only native descriptors a null prototype; inherited `value` fields can replace the data whose attributes are being changed.
-- **Snapshots may expose string prefixes only.** A number prefix is another number; a bare-word or
-  key prefix is no value. Rewind other tokens. Graft visible prefixes onto the snapshot copy, never
-  the live tree.
+- **Snapshots expose string prefixes only.** Number prefixes change value; key prefixes name none, and neither does a word prefix below a literal's cut floor (`tr`): rewind them. From the floor (`tru`) the cut word is the literal it spells, shown with a `literal` cut (`src/literal.ts`). Graft strings onto the copy, never the live tree. Clear finished-token waits; gaps stay `between`.
 - Refund retained content only against its matching ownership charge. Decoder tails remain parser-owned after fragment delivery; completing them must not create credit that bypasses a later storage limit.
 - Apply retained-storage limits during stream scalar decoding, before banking a caller-sized chunk. In whole-input and stream calls, selection must not retain full decoded unrelated values; edits, root candidacy and cut metadata still keep the spelling they need.
+- Bound root storage; preserve candidacy, report cuts, continue: `docs/DESIGN-REVIEW.md` numeric recovery.
 - Selection's cut metadata is output too. Preserve withheld token text under the retained-storage bound; removing that text requires an HLD ruling, even when the token's value is unselected. Delivered fragments already belong to the caller and are not withheld text; repeating them would defeat bounded delivery.
 - Bound retained text's backing storage independently of output limits. Own small input windows at entry and detach pieces and contexts from larger sources, even when output capacity is unlimited; a caller's short slice can hide arbitrarily large storage. Whole-input batching must preserve the smaller stream backing-store bound. Measure sparse selected results too: fewer copies can retain more neighboring source. Never copy the accumulated token prefix on every feed. Test numeric-to-word continuations, sliced input and closed views.
   A primitive `structuredClone` may return its input string unchanged. Prove backing-store release through retained-string controls on the host; clone availability alone proves no copy.
 - Keep stopped string prefixes in failed recovery even without a view; eager occurrence delivery must not publish those prefixes as successful values. Cut metadata describes consumed unfinished content, never the caller-sized unread suffix.
-- Fragment delivery cannot be retracted. Keep an ambiguous quote suffix charged against `maxRetained` and unpublished until its interpretation settles; EOF must not replay already delivered content.
+- Fragment delivery cannot be retracted. Keep an ambiguous quote suffix unpublished until its interpretation settles; EOF must not replay already delivered content. That suffix is unread input carry (`maxBuffer` bounds it), never recovered content: charging it against `maxRetained` failed the whole stream on a long doubtful tail, which root Core forbids. Only a string whose pieces already left cannot be cut; a key or an unselected value past `maxRetained` in a fragment stream is cut as `retained-cut` like any stream member, and the stream reads on.
 - An unquoted value may deliver existing recovered-string fragments once no literal interpretation remains. Keep trailing whitespace and a possible high surrogate pending, preserve policy/report order and source offsets, and bound both active-chunk work and withheld storage. Keys and undecided root candidates keep their existing retention; this does not choose a source-fragment API.
 - Keep fragment-only word draining in Picks. LexicalWindow owns word grammar and delegates delivery accounting. Check selection before constructing a drain prefix; repeatedly testing an unselected growing word copies its accumulated text.
 - Keep decoded-fragment banking, word-tail finalization, state and delivery in its own selection implementation; StreamScalarReader delegates only for a streaming selection. Ordinary selected matches and streams without selection must not retain fragment emission or decoder-tail accounting. Share candidacy and match ordering through Picks rather than duplicating selection.
@@ -73,6 +77,17 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
   container, emits one edit, and reports one repair. Changed source meaning is never silent.
 
 ## Outcomes, policy and cost
+
+- **No function recurses over input or schema depth.** Each level costs a host stack frame, so deep
+  enough input throws `RangeError` instead of answering, which `SECURITY.md` calls a defect. Walk
+  with an explicit stack of frames, as the scanner does. `invariants:check` rejects every call cycle
+  between named functions in one file. A cycle whose depth cannot grow with input (re-reading one
+  byte, a retry after `await`, a walk over pieces already capped at `PIECE_DEPTH`) gets a leading
+  `// recursion bounded: <the bound and why>` comment; a cycle that follows input depth gets a stack.
+- **Every walk is linear in what it visits.** No per-level copy (a path, a JSON Pointer string, a
+  sliced cut path): at depth d each costs O(d), so the walk costs O(d²). Link parent steps and build
+  the full path only for an entry that is reported. Look names up in a `Map`, never by scanning a list
+  per member. Cache a verdict a walk would otherwise recompute at every level (union branch fits).
 
 - **Branch on typed tags, not prose.** Outcomes use `ok`; failures use literal `kind` fields. No
   `any`, exceptions for control flow, bare `Error`, or message parsing. Format English at the edge.
@@ -90,7 +105,7 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
   changing compatibility presets.
 - Settle a numeric token's follower before converting its value or applying numeric policy. A prefix that continues as a word is governed by word recovery; abandoned numeric errors must not consume its error budget or stop the scan.
 - Decide decimal syntax in the numeric token loop, including across chunks; value conversion must consume that verdict rather than serve as a second syntax recognizer. Source-only fragments need the same decision after delivered digits have been released.
-- A numeric separator at EOF promises another digit in every radix: keep the token missing and preserve its source in the cut. Hexadecimal `e` and `b` are completed digits, but that exception must not accept a trailing underscore or spend numeric-policy errors on an unfinished value.
+- A number token the end of input cut reads as the same token reads mid-input, marked cut where more may follow: a trailing dot (`0.`) is a number mid-input, so at the end it is its value with the `number` cut (complete at the root), never dropped. A trailing separator, sign or exponent marker (`1_`, `-`, `1e+`) spells no number mid-input, so at the end keep the token missing and preserve its source in the cut: a string would change its type, a number would be a reading mid-input never makes. Hexadecimal `e` and `b` are completed digits, but that exception must not accept a trailing underscore or spend numeric-policy errors on an unfinished value.
 - **Report and selector state live only in imported feature owners.** `Report` owns diagnostics,
   `Picks` owns selected delivery, and `SkipFilter` owns skip-only path matching. Each
   is built only when asked for and reached through one optional field (`report?.`, `picks?.`). A
@@ -114,116 +129,55 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
   verdicts, budgets and position code stay on the default path.
 - Close each whole-input reader in `finally` after projection, releasing its source, fallback, scanner and source-owned callback state. Returned values and positions must remain readable without that state; native frames can retain finished readers.
 - Resolve stable host capabilities once into a concrete function; hot loops call it directly. Keep unused selection removable, so importing another feature does no setup work.
-- **Freeze what is shared, never a per-snapshot copy.** Finished branches are shared between
-  snapshots, so they are frozen once, when they close. The open-path copy and match list are private
-  to one snapshot and stay unfrozen on every runtime: JavaScriptCore freezes at ~0.13 µs per element
-  (17 ms per snapshot of a 100 000-wide open array), and HLD requires only that caller writes cannot
-  reach parser state, which a private copy meets unfrozen. A per-runtime probe was rejected because browsers coarsen timers to ~1 ms. Fixed-shape
-  records may stay frozen. `test/parser.test.ts` asserts the open path is unfrozen.
+- **Freeze completed shared branches once at close; `unfrozenSharedView` delegates read-only use to callers.** Snapshots always copy open containers. Live inspection must reject writes and identify changing values. Keep private copies and match lists unfrozen; see `snapshot.ts` for costs.
 - **Copy containers with built-ins, never key by key.** `slice`, spread, and `Object.assign` onto a
   null-prototype target define own properties, so a `__proto__` member stays data; a loop through
   `defineOwn` makes a wide snapshot 50-100x slower.
 - Append unbounded result batches with a loop, never call-argument spreading such as `push(...matches)`: host argument limits must not become hidden selection limits. Spreading into an array literal does not use call arguments.
-- **Run `bun bench/ab.ts HEAD` before committing any edit to the scanner or its readers, however
-  small.** JIT size limits make cost non-linear in code size, so a few behaviour-preserving lines can
-  slow every scan with all gates green. Record material slowdowns beyond clean-control variation
-  as later optimization work. `jit:check` diagnoses JavaScriptCore's inlining limit; speed alone
-  never gates development, review or release.
+- **Run `bun bench/ab.ts HEAD` before committing any scanner or reader edit, however small.** Read `bench/AGENTS.md` for JIT effects, controls and interpretation; record material slowdowns as later work. Speed alone never gates development, review or release.
 - **A built-in parser may take input only after the pre-scan proves it gives the scanner's answer.**
   The differential test over the corpus and its prefixes is the proof; a route it does not cover
   stays on the scanner.
 
 ## Repairing text
 
-- Returned repair strings must own their backing storage, including selected ranges and no-edit returns. A short projection must not keep unrelated source or splice text alive.
-- **A synchronous facade drains resumable projection until `done`.** A work quantum can end before a
-  phase does.
-- **Repairs and edits are parallel records.** Repairs use human-facing locations; edits use byte
-  spans. `repair(text)` applies edits in source order without reserialization and returns only the
-  recovered value's span. Every source-changing scanner decision emits an edit. Test the whole
-  returned text with `JSON.parse` and compare its value with recovery.
+**Before changing `repair`, its edits or its projection, read `docs/repair-text.md` whole.**
 
 ## Streaming
 
-- Use shared-memory cancellation when available; otherwise service per-call cancellation messages through the existing cooperative executor. Missing shared memory alone does not make an available worker unusable, and a local stop must preserve siblings.
-- **A transport adapter drives no scanner.** `transport.ts` alone owns source iteration, final tail,
-  early closure, and abort. `parser.ts` owns build or refusal. Other stream shapes delegate to these
-  paths. Keep imports from transport to parser type-only to avoid a cycle.
-- **Check current platform bridges before adding an adapter.** Prefer standard composition when it
-  preserves cancellation and backpressure. If it measures worse, first test whether this library
-  breaks the bridge.
-- **Every rewind retracts builder state to the same mark.** Pair the mark with the rewind target so
-  replay cannot duplicate repairs or penalties.
-- **Cancellation, host yielding, and backpressure are separate controls.** All executors check one
-  operation-owned stop state. Same-thread work also yields for callbacks; pull acknowledgements bound
-  demand. Apply the delivery budget to buffered EOF results too; consumer microtasks do not service
-  host callbacks. Test cancellation from a queued host task, preserving unread recovery; synchronous
-  abort inside the consumer does not prove callback liveness. Measure scheduler changes through
-  `bench/async.ts` on public routes.
-  Prefer an available explicit host-task wait over MessageChannel fallback; channel delivery alone
-  does not prove queued timer service. Keep the packed browser/edge queued-cancellation case.
-  Resumed callers must still share the host-task budget; resolving one wait must not grant every caller another scanner quantum. Bound admission without waking the whole backlog again on each turn.
-  After creating a channel, a host yield MUST attempt both port closes before settling; preserve setup and cleanup failures.
-  A failed host yield must stop chunk and buffered-EOF delivery with typed unread recovery, never a source-error label or rejected iteration.
-- Capture an existing abort before listener setup; task wins an already-aborted tie. Unneeded host setup must not replace cancellation with a failure.
-- Cancellation subscription or signal-read failures return typed `signal-failed` outcomes, including joined task/call signals. Setup failures consume no input; later failures preserve available recovery. Release partially acquired listeners and keep their cleanup causes; valid options must not turn host failures into thrown public calls.
-- **Each async engine projects all whole-input verbs from one resumable operation.** A worker around
-  a synchronous call cannot provide bounded cancellation; reparsing after progress can disagree with
-  the stopped state.
-  Charge validation stack unwinding and skipped inherited keys too; counting value visits alone
-  leaves unbounded work after the last leaf or between own members.
-- Nested mutable selected values must stay independent in failed recovery as in normal delivery.
-  Use the resumable copier when stopped; an open container is not frozen merely because the mode
-  freezes completed branches. Test parent writes against the separately selected child.
-- Use cloned parent references and registered slots for worker metadata; repeating root paths grows with depth and key length. Freeze reference slots only after their identity links land. A settled scalar prefix may become readonly earlier, while its array is still packet-sized; the first readonly index can otherwise trigger width-sized native work. Counted property calls do not prove bounded native cost. Verify storage and receipt costs through installed routes.
-  Worker byte requests must own only the caller's visible window and transfer that copy; never clone unrelated backing storage or detach caller-owned bytes.
-  Exact numbers are leaf objects, not primitive scalars: restore each shared clone once and keep
-  aliases across batches, including a selected parent and its separately selected numeric child.
-  Once a shared container has a registered destination, later batches send a shell and identity
-  link rather than cloning its payload again; light containers need this rule too.
-  Batch identity links under the piece budget; one message per alias adds needless host turns.
-- Before changing transfer planning for a synthetic graph, reproduce its alias identity and delivery
-  order through a public caller; same-thread recovery is the oracle, not the fixture's assumptions.
-- **Test worker failure through packed public calls on every host.** Observe errors and terminal
-  events, including per-port `messageerror`; discard that call's worker state without stopping siblings.
-  Restore caller-owned cancellation reasons at reception, including nested causes; structured clone
-  cannot preserve functions, symbols or local object identity.
-  Retain early failures until subscribers attach, close both channel ends, and settle every
-  active call with a typed failure.
-  Port listener registration and startup can fail before a request is sent; guard both through
-  the same cleanup, release without waiting for acknowledgement, and prove the next call is usable.
-  Retain startup release handles until the host release succeeds, so failure cleanup can retry.
-  Allocate the shared stop cell before owning a channel so allocation failure cannot strand ports.
-  If allocation, listener setup or request posting fails, return the typed failure with any cleanup cause; termination must not escape as a rejected public call.
-  Cache only successful worker startup; failed attempts must preserve their typed reason and permit a later retry. Clear a failed cache entry only if it is still that attempt, so older waiters cannot erase a newer load.
-  Own a worker until termination completes or its exit is observed; an error alone proves neither. After failed termination, unref an idle server worker so a settled failure cannot keep the process alive, and retain a live worker for cleanup retry before replacement.
-  When the host reports port closure, stop that call without waiting for an impossible discard
-  acknowledgement; the packed regression must settle without its fallback and preserve siblings.
-- **Bound async scans with source slices, not a masked cursor length.** Lookahead reads retained text
-  directly. Keep complete source only for diagnostics and compare every observable with one-shot
-  parsing.
-- **A stream holds what it has not delivered, never what it has seen.** Per-root facts live in one
-  `FinishedRoot` record in a `RootLog`, released by the reader once delivered; a new array indexed
-  by `valueIndex` grows forever on an endless stream. `test/stream-memory.test.ts` guards it.
-  Clear delivered payload references immediately; deferred array compaction must not retain them.
-- Fragment delivery must release obsolete source-position history too. Keep positions needed by open values, diagnostics and replay without retaining an entry for every delivered chunk; a single large scalar must not make mapping storage grow with everything already emitted. Preserve chunk-local byte/UTF-16 offsets at completion and on failure. Keep optional history traversal in stream code; methods on the shared lexical class can survive in ordinary parse bundles.
-- A closed stream with a requested view keeps detached recovery readable through `snapshot()`.
-  Detach that view when a limit stops processing, before clearing scanner state; preserving recovery must not retain the abandoned decoder or replay source until an explicit `close()`.
-  Owned snapshots must copy mutable match records, spans and cut metadata from stored state, not only value trees.
-  Retention checks must distinguish that view from abandoned scanner state; callers release the
-  stream handle when they no longer need it. Preserve snapshots already held by the caller.
-- **Every completed value is delivered exactly once.** `feed()` yields what its chunk completed,
-  preceded by anything an earlier unread `feed()` completed; `end()` yields only what is still
-  undelivered. Replaying delivered values duplicates consumer work; dropping unread ones loses data
-  silently. Unread values count toward `maxRetained`. Test multiple roots across both drains.
-- **A manual async-iterator wrapper calls `return()` in `finally`.** A `next()` loop does not inherit
-  `for await` cleanup. Worker abandonment discards, waits for acknowledgement, then releases or
-  terminates; signal cancellation still returns available recovery.
-  Preserve a consumer's thrown cause even when disposal fails: aggregate the consumer cause first and cleanup second, with cleanup as `cause`; thrown `undefined` is still a cause.
-- Caller listener removal must not prevent parser closure or producer cleanup. Attempt independent releases even when one throws, preserve each cause, and verify terminal iteration plus the shared `close()` result. Iteration reports removal failure before its final summary, secondary to any source failure or abort; later `close()` retains that cause.
+**Before changing any stream, transport, pacing, cancellation, worker, snapshot or fragment-delivery code, read `docs/streaming-invariants.md` whole:** it holds this tree's streaming rules (every case at its own best outcome, exactly-once delivery, separate cancellation/yield/backpressure, worker failure handling, bounded history).
 
 ## API shape
 
+Before adding a public call, run existing calls on the caller's input and demonstrate the missing capability; a roadmap or another implementation's API proves no need. Ordinary parse and stream calls MUST preserve incomplete content, including growing strings, and report completion separately so a UI can mark unfinished nodes without changing or dropping content.
+
+- **Async execution is chosen before input is consumed and never changes afterwards.** `execution`
+  is required and takes an imported strategy (`auto`, `cooperative`, `worker`), never a string, so an
+  app ships only the strategies it names. Never add an omitted default: every verb would reference it
+  and every app would ship its executor. Each strategy value carries its own executor; verbs import
+  none. Inline is `auto`'s automatic optimisation, not a forceable value. A later native engine or automatic worker placement
+  arrives the same way, as another imported value, so adding it breaks no caller and costs no other app a byte.
+- **Every public part names the caller job that fails without it, written beside it.** An export,
+  parameter, option, accepted input form, failure kind or outcome field. A specification defining
+  it, the Rust twin or another library having it, a plan item, or "for completeness" is not a job;
+  a part that cannot name one is deleted, never documented. Two rules follow from it:
+  - **Callers never prepare what the call can derive.** No compile, init or handle step for data the
+    call already receives: take the caller's own value (a schema object, a path list) and cache any
+    derived form inside, keyed by identity, created lazily.
+  - **No option or failure may make the library judge the input** (root AGENTS.md "A schema is a
+    map"). A count of how wrong the input is (`departures`) is information the caller reads, never a
+    stop. A part the library cannot handle is listed as an issue and recovery continues; a cap added
+    to stop a stack overflow or runaway is FORBIDDEN: fix the mechanism (root AGENTS.md "Serve
+    callers").
+
+- **`null` means absent wherever an input may be absent, on every public surface.** Every optional
+  parameter and every optional field of a public input type (options, settings, feature settings,
+  snapshots and cuts passed back in) accepts `null` and treats it exactly as omitted or `undefined`.
+  Write it in the type (`options?: X | null`, `maxDepth?: number | null`) and read it with
+  `?? default` or `== null`, never `=== undefined`. Callers and agents get `null` from JSON,
+  databases and other libraries; refusing it adds a branch to every caller and buys no safety. The
+  one exception: where `null` is data (a recovered JSON value, an `enum` or `const` member, a value
+  given to `stringify`), it is a value, never absence. Outputs keep their documented shape.
 - Derive public settings from public types, then extend them with internal state. Omitting internal keys from an internal type still ships that type's reachable declaration graph.
 
 - Capture every own named option once, including nonenumerable settings; wrappers must not use spread to discard a limit or policy before validation. Reuse the resolver for inherited settings and `copyOwnOptions` when separating execution or stream settings.
@@ -239,7 +193,7 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
   execution closures separate from caller options and the original plan; clearing one signal
   binding can leave another reference alive. Measure retention with the closed parser still reachable.
 - **Finished streams and whole-input iterators release caller input, signals and stored reasons.** Keep
-  reasons until terminal delivery and cleanup; whole-input handles then drop their private generator.
+  reasons until terminal delivery and cleanup; handles then drop their private generator.
   An unstarted generator skips `finally`, so its `return` and `throw` paths must release it too.
 - Keep the same operation name for ordinary and configured calls (HLD D3); `test/envelope.types.ts`
   verifies configured result shapes and override inference through those imported verbs.
@@ -249,10 +203,15 @@ These rules protect the core design. Root `AGENTS.md` wins on conflict; `HLD.md`
   its resolved operation, including calls with reusable configuration. `treeshake:check` gates unused repair and streaming code.
   Keep reader projections as free functions too: a retained state class keeps unrelated prototype
   methods in consumers that never call them.
+  This covers every handle a feature returns, not only parser configuration: the handle is data,
+  and each operation over it is a free function in the module of the capability it serves. A schema
+  is passed as is to `project` or `projectPartial`, each its own module; as methods on one object,
+  the stream-partial walk would ship to every caller who only projects. Rust can attach methods because
+  its features remove them at compile time; a transliterated method API breaks this rule in TypeScript.
 - **A module does no work at import; only the worker entry may.** A bundler keeps every statement
   that runs on load, so a module with one ships in apps that never call it (HLD D5). Build a value in
   a function called once as `/* @__PURE__ */ f(...)` with literal arguments; `invariants:check`
   enforces this on the AST.
-  Keep optional subclass setup inside the imported feature's pure factory so Rspack can remove its superclass dependencies; check packed unused-import and no-metadata consumers when adding one.
+  Keep composed setup, including optional subclasses and imported factory calls, inside one pure factory so Rspack can remove its dependencies; check packed unused-import and no-metadata consumers for new features.
 - Declare URL-loaded modules as explicit producer entries; source-runtime resolution does not prove that the packed package emits them.
 - Check worker host prerequisites before loading deployment assets; a missing asset must not turn an unsupported host into a loading failure. Verify both causes through packed platform calls.

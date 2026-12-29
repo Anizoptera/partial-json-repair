@@ -8,9 +8,9 @@ export const checkEditor = (consumer: string): void => {
   const file = join(consumer, "editor.ts");
   const text = [
     'import { parse, initParser, createStreamParser, stringify, tryParsers, diagnostics, select } from "partial-json-repair";',
-    'import type { Parser, ParserOptions } from "partial-json-repair";',
+    'import type { AzaJsonParser, AzaJsonParserOptions } from "partial-json-repair";',
     'import { auto, parseAsync, initAsyncParser } from "partial-json-repair/async";',
-    'import type { AsyncParser, AsyncOptions } from "partial-json-repair/async";',
+    'import type { AzaJsonAsyncParser, AzaJsonAsyncOptions } from "partial-json-repair/async";',
     'parse("{}", {});',
     'parseAsync("{}", { execution: auto });',
     "createStreamParser({});",
@@ -22,8 +22,8 @@ export const checkEditor = (consumer: string): void => {
     "diagnostics({}); select([], {});",
     'const configured = initParser({ diagnostics, select: select([["a"]]) }); parse("{}", configured, {});',
     'const configuredAsync = initAsyncParser({ execution: auto, diagnostics }); parseAsync("{}", configuredAsync, {});',
-    "declare const configurationShape: Parser; declare const optionShape: ParserOptions;",
-    "declare const asyncConfigurationShape: AsyncParser; declare const asyncOptionShape: AsyncOptions;",
+    "declare const configurationShape: AzaJsonParser; declare const optionShape: AzaJsonParserOptions;",
+    "declare const asyncConfigurationShape: AzaJsonAsyncParser; declare const asyncOptionShape: AzaJsonAsyncOptions;",
   ].join("\n");
   writeFileSync(file, text);
   const options: ts.CompilerOptions = {

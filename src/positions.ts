@@ -6,10 +6,10 @@
  *
  * The scanner reads one decoded text and never learns where a chunk ended or whether it arrived as
  * bytes, and it should not: a second coordinate system inside the hot loop is a second mechanism.
- * So every place an offset becomes a `Position` asks a `PositionAt`, and the caller that fed the
+ * So every place an offset becomes an `AzaJsonPosition` asks a `PositionAt`, and the caller that fed the
  * source supplies one that knows the chunks.
  */
-import type { LocationsFeature, Position } from "./types";
+import type { AzaJsonLocationsFeature, AzaJsonPosition } from "./types";
 
 /**
  * The `locations` feature: pass it as `{ locations }` to add each value's source `span`. A value with
@@ -17,11 +17,11 @@ import type { LocationsFeature, Position } from "./types";
  * an import anyway so every optional feature has one spelling, and so `true` can be refused with a
  * message naming the import rather than accepted under one key and refused under the next.
  */
-export const locations: LocationsFeature = /* @__PURE__ */ Object.freeze({
+export const locations: AzaJsonLocationsFeature = /* @__PURE__ */ Object.freeze({
   feature: "locations",
 });
 
-export type PositionAt = (absolute: number) => Position;
+export type PositionAt = (absolute: number) => AzaJsonPosition;
 
 /** The one-shot string case: the caller's own offsets, in the caller's own units. */
 export const utf16At: PositionAt = (offset) => ({ offset, unit: "utf16" });
@@ -71,7 +71,7 @@ export class PositionMap {
     this.runs.push({ start, chunk, unit, source, width });
   }
 
-  at(absolute: number): Position {
+  at(absolute: number): AzaJsonPosition {
     let low = 0;
     let high = this.runs.length - 1;
     while (low < high) {
@@ -95,14 +95,14 @@ export class PositionMap {
 // A fragment can outlive its opening chunk while all its intervening source has been delivered.
 // Keep only live anchors plus mappings for retained/replay source; never expose cached records.
 export const fragmentPositions = (map: PositionMap) => {
-  let pins = new Map<number, Position>();
+  let pins = new Map<number, AzaJsonPosition>();
   return {
-    positionAt: (absolute: number): Position => {
+    positionAt: (absolute: number): AzaJsonPosition => {
       const pinned = pins.get(absolute);
       return pinned === undefined ? map.at(absolute) : { ...pinned };
     },
     retain(before: number, anchors: Iterable<number | undefined>): void {
-      const next = new Map<number, Position>();
+      const next = new Map<number, AzaJsonPosition>();
       for (const at of anchors) {
         if (at !== undefined && at < before && !next.has(at))
           next.set(at, pins.get(at) ?? map.at(at));

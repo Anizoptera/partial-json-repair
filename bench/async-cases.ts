@@ -12,16 +12,19 @@ import {
   diagnostics,
   select,
 } from "partial-json-repair";
-import type { Input, ParserOptions } from "partial-json-repair";
+import type { AzaJsonInput, AzaJsonParserOptions } from "partial-json-repair";
 import { canonical } from "../scripts/corpus/canonical";
+import { cancellationReason } from "./async-schedule";
 
 export type AsyncOperation = "parse" | "parseMany" | "repair" | "findJsonSpan";
 
+export const asyncWorkloadSize = 64 * 1024;
+
 export type AsyncWorkload = {
   readonly id: string;
-  readonly input: Input;
+  readonly input: AzaJsonInput;
   readonly operation: AsyncOperation;
-  readonly options?: ParserOptions;
+  readonly options?: AzaJsonParserOptions;
 };
 
 const repeatToSize = (body: string, size: number): string =>
@@ -60,7 +63,7 @@ const selectedDeepPath = (
   };
 };
 
-const workloadFactories: Record<string, (size: number) => Omit<AsyncWorkload, "id">> = {
+const workloadFactories = {
   "clean-array": (size) => ({ input: `[${arrayItems(size)}0]`, operation: "parse" }),
   // Match the text case byte for byte so decoding cost is measured without changing the job.
   "clean-bytes": (size) => ({
@@ -218,18 +221,24 @@ const workloadFactories: Record<string, (size: number) => Omit<AsyncWorkload, "i
     operation: "parse",
     options: { maxScalar: Math.max(1, Math.floor(size / 8)) },
   }),
-};
+} satisfies Record<string, (size: number) => Omit<AsyncWorkload, "id">>;
 
-export const asyncWorkloadIds = (): readonly string[] => Object.keys(workloadFactories);
+export type WorkloadId = keyof typeof workloadFactories;
+export const asyncWorkloadIds = Object.keys(workloadFactories) as readonly WorkloadId[];
 
-// Filter factories before allocating input; a narrow large-input probe must pay only for its job.
-export const asyncWorkloads = (
-  size: number,
-  accepts: (id: string) => boolean = () => true,
-): readonly AsyncWorkload[] =>
-  Object.entries(workloadFactories)
-    .filter(([id]) => accepts(id))
-    .map(([id, build]) => Object.assign({ id }, build(size)));
+export const asyncWorkload = (id: WorkloadId, size: number) =>
+  Object.assign({ id }, workloadFactories[id](size));
+
+// CLI arguments and platform messages can name a missing workload. Resolve
+// against the same keys the launcher schedules before allocating the input.
+export function workloadId(name: string | undefined) {
+  const id = asyncWorkloadIds.find((candidate) => candidate === name);
+  if (id === undefined)
+    throw new Error(
+      `Unknown async workload: ${String(name)}. Choose ${asyncWorkloadIds.join(", ")}`,
+    );
+  return id;
+}
 
 export const expectedAsyncOutcome = (
   { input, operation, options }: AsyncWorkload,
@@ -250,7 +259,7 @@ export const expectedAsyncOutcome = (
             throw new Error("cancellation workload must deliver a successful first value");
           return [
             first.value,
-            { ok: false, failure: { kind: "aborted", reason: "benchmark stop" } },
+            { ok: false, failure: { kind: "aborted", reason: cancellationReason } },
           ];
         } finally {
           values.return?.(undefined);

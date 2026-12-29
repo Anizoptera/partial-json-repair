@@ -120,7 +120,6 @@ const decodeAll = (decoder: Utf8Decoder, bytes: Uint8Array, cuts: readonly numbe
   for (const [index, to] of [...cuts, bytes.length].entries()) {
     const result = decoder.decode(bytes.subarray(from, to), index, to === bytes.length, from);
     out.push(result);
-    if ("unsupported" in result) break;
     from = to;
   }
   return out;
@@ -192,7 +191,8 @@ describe("derived byte positions equal the full run map", () => {
       const slice = bytes.subarray(from, to);
       const a = fullDecoder.decode(slice, undefined, to === bytes.length, from);
       const b = derivedDecoder.decode(slice, undefined, to === bytes.length, from);
-      if ("unsupported" in a || "unsupported" in b) return undefined;
+      // As `readBytes` does: a UTF-16/32 mark makes every unit's width come from the decoder.
+      derived.width = derivedDecoder.unitWidth;
       for (const run of a.runs)
         full.add(a.start + run.start, run.chunk, "byte", run.byte, run.width);
       for (const run of b.runs) derived.anchor(b.start + run.start, run.byte, run.width);
@@ -210,38 +210,39 @@ describe("derived byte positions equal the full run map", () => {
     filled += piece.length;
   }
 
-  it.each([
+  const cases = [
     ["corpus inputs", corpusBytes()],
     ["seeded hostile bytes", hostile(random, 2000)],
     ["one long hostile input", [long]],
-  ] as const)("%s", (_name, inputs) => {
-    const cutRandom = mulberry32(SEED);
+  ] as const;
+  it.each(
+    cases.flatMap(([name, inputs]) => inputs.map((bytes, index) => ({ name, bytes, index }))),
+  )("$name input $index", ({ bytes, index }) => {
+    // Each input has its own split seed, so filtering a failure never depends on earlier cases.
+    const cutRandom = mulberry32(SEED + index);
     const divergences: string[] = [];
     let compared = 0;
-    for (const bytes of inputs) {
-      for (const cuts of splits(bytes.length, cutRandom)) {
-        for (const native of [true, false]) {
-          const built = maps(bytes, cuts, native);
-          if (built === undefined) continue;
-          const offsets = Array.from({ length: built.length + 1 }, (_, i) => i);
-          // Random order: a backward query must read a filled checkpoint, not refill from the anchor.
-          for (let i = offsets.length - 1; i > 0; i--) {
-            const j = Math.floor(cutRandom() * (i + 1));
-            [offsets[i], offsets[j]] = [offsets[j] as number, offsets[i] as number];
-          }
-          for (const at of offsets) {
-            compared++;
-            const want = built.full.at(at);
-            const got = built.derived.at(at);
-            if (got.offset !== want.offset || got.unit !== want.unit)
-              divergences.push(
-                `UTF8_SEED=${SEED} bytes ${toHex(bytes).slice(0, 200)} cuts ${JSON.stringify(cuts)} native ${native} at ${at}: ${inspect(got)} vs ${inspect(want)}`,
-              );
-          }
+    for (const cuts of splits(bytes.length, cutRandom)) {
+      for (const native of [true, false]) {
+        const built = maps(bytes, cuts, native);
+        const offsets = Array.from({ length: built.length + 1 }, (_, i) => i);
+        // Random order: a backward query must read a filled checkpoint, not refill from the anchor.
+        for (let i = offsets.length - 1; i > 0; i--) {
+          const j = Math.floor(cutRandom() * (i + 1));
+          [offsets[i], offsets[j]] = [offsets[j] as number, offsets[i] as number];
+        }
+        for (const at of offsets) {
+          compared++;
+          const want = built.full.at(at);
+          const got = built.derived.at(at);
+          if (got.offset !== want.offset || got.unit !== want.unit)
+            divergences.push(
+              `UTF8_SEED=${SEED} bytes ${toHex(bytes).slice(0, 200)} cuts ${JSON.stringify(cuts)} native ${native} at ${at}: ${inspect(got)} vs ${inspect(want)}`,
+            );
         }
       }
     }
-    expect(compared).toBeGreaterThan(inputs.length);
+    expect(compared).toBeGreaterThan(0);
     expect(divergences.slice(0, 5)).toEqual([]);
   });
 });

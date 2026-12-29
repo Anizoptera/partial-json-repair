@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { SnapshotState } from "./scan-contract";
-import type { ViewFeature } from "./types";
+import type { AzaJsonViewFeature } from "./types";
 import { cloneJson } from "./tree";
 import { createView, graftPending } from "./snapshot";
 
@@ -28,7 +28,7 @@ const copyOpen = ({ spine, labels, pending }: SnapshotState): unknown => {
 };
 
 // Full-tree copying belongs only to callers who request independent mutable snapshots.
-export const ownedView: ViewFeature<"owned"> = /* @__PURE__ */ createView(
+export const ownedView: AzaJsonViewFeature<"owned"> = /* @__PURE__ */ createView(
   "owned",
   copyOpen,
   cloneJson,

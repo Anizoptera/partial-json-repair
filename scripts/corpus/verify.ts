@@ -17,9 +17,9 @@
  * shared code path moves hundreds of rows at once and a full dump buries the first one.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, symlinkSync } from "node:fs";
 import path from "node:path";
+import { scratchDir } from "../scratch";
 
 import { contract, CONTRACT_HASH, contractHash } from "./record";
 
@@ -48,9 +48,11 @@ const root = path.resolve(import.meta.dir, "../..");
 const git = (...args: string[]): string =>
   execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 const commit = git("log", "-1", "--format=%h", "--", "corpus/contract.sha256");
-const work = mkdtempSync(path.join(tmpdir(), "pjr-accepted-contract-"));
 let reference: Map<string, Record<string, string>>;
-try {
+{
+  // Removed at the end of this block, before the comparison below runs.
+  using scratch = scratchDir("pjr-accepted-contract-");
+  const work = scratch.path;
   execFileSync("sh", ["-c", 'git archive "$1" | tar -x -C "$2"', "sh", commit, work], {
     cwd: root,
   });
@@ -64,8 +66,6 @@ try {
       `${commit} does not reproduce its own corpus/contract.sha256; the hash was accepted without its code. Re-accept with bun run corpus:record.`,
     );
   reference = rowsOf(text);
-} finally {
-  rmSync(work, { recursive: true, force: true });
 }
 
 const verbose = process.argv.includes("--verbose");

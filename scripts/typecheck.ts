@@ -14,30 +14,10 @@
  * `allowImportingTsExtensions` (TypeScript permits that only when nothing is emitted) which `bench/`
  * needs, and `bench/prior-art/` has its own dependency tree.
  */
-import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-
-/**
- * The latest compiler (`typescript`, 7.x), addressed through its PACKAGE MANIFEST rather than by a path.
- *
- * Two installed packages declare the same `tsc` bin name: `typescript` and `typescript-6` are both
- * npm aliases of `typescript`. Which one `node_modules/.bin/tsc` links to is therefore decided by
- * install order and can flip with no file in this repository changing. The 6.x line is kept
- * deliberately — 7.x ships no classic compiler API, which the AST-based checks parse source with, and
- * 6.x is a supported consumer version — so a flip would silently swap the checker.
- *
- * A hardcoded `./node_modules/typescript/bin/tsc` avoided the flip but assumed one layout:
- * it breaks under a different hoisting arrangement, in a workspace, or from any other directory.
- * Resolving the manifest and reading its own `bin` entry is correct under all of them, and it is why
- * this file knows where the compiler is instead of the caller having to.
- */
-const tsc = (): string => {
-  const manifest = createRequire(import.meta.url).resolve("typescript/package.json");
-  const { bin } = JSON.parse(readFileSync(manifest, "utf8")) as { bin: { tsc: string } };
-  return join(dirname(manifest), bin.tsc);
-};
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { filesUnder, tsc } from "./typescript-program";
 
 const PROJECTS: readonly (readonly string[])[] = [
   // The root config is also the build config; this one adds `noEmit` and resolves the package's
@@ -105,9 +85,51 @@ const unknown = named.filter((name) => !PROJECTS.some(([path]) => path === name)
 if (unknown.length > 0) throw new Error(`typecheck: unknown project ${unknown.join(", ")}`);
 const selected =
   named.length === 0 ? PROJECTS : PROJECTS.filter(([path = ""]) => named.includes(path));
-const results = await Promise.all(
-  checkers.flatMap((checker) => selected.map((project) => run(checker, project))),
-);
+// The bench projects import the shipped `dist/`, which `clean-generated.sh` deletes. Without it
+// they report dozens of TS2307 "cannot find module" errors that read as source defects, so a
+// standalone run builds first. The gate never reaches this: its `build` edge runs before it.
+if (
+  selected.some(([path = ""]) => path.startsWith("bench/") || path === "tsconfig.bench.json") &&
+  !existsSync(join(import.meta.dirname, "..", "dist", "index.d.ts"))
+) {
+  console.log("typecheck: dist/ is absent (cleanup removes it); building it first");
+  const built = spawnSync(process.execPath, ["run", "build"], { stdio: "inherit" });
+  if (built.status !== 0) throw new Error("typecheck: bun run build failed; fix the build first");
+}
+/**
+ * The root project promises no dependency on `dist/` (its config's comment), and the commit hook
+ * relies on it: it builds only for `bench/` paths. A type checker cannot keep that promise alone,
+ * because a stray import of the build (even type-only, through a `bench/` module a test imports)
+ * resolves whenever an earlier run left `dist/` in place, so the hook passed while a build lay
+ * around and failed only on a freshly cleaned tree. With `dist/` absent the checkers report such
+ * an import as an unresolved module; with it present, this fails on any file under `dist/` in the
+ * root program (`filesUnder`), naming the files so the import can be found.
+ */
+const distFree = async (): Promise<{ project: string; ok: boolean; out: string }> => {
+  const { ok, files, out } = await filesUnder(
+    "tsconfig.typecheck.json",
+    join(import.meta.dirname, "..", "dist"),
+  );
+  return {
+    project: "tsconfig.typecheck.json (no dist/ in its program)",
+    ok: ok && files.length === 0,
+    out: ok
+      ? files.slice(0, 3).join("\n") +
+        `\n(${String(files.length)} files under dist/ in the root program)` +
+        "\nThe root project reached the build. `tsc -p tsconfig.typecheck.json --explainFiles`" +
+        " names the file importing dist/index.d.ts; follow that chain to the `bench/` module" +
+        " that imports `dist/` (type-only imports count) and move the shape the root project" +
+        " needs into a module that does not, as `Emitted` lives in `inspection-scope.ts`."
+      : out,
+  };
+};
+const results = await Promise.all([
+  ...checkers.flatMap((checker) => selected.map((project) => run(checker, project))),
+  ...(selected.some(([path]) => path === "tsconfig.typecheck.json") &&
+  existsSync(join(import.meta.dirname, "..", "dist"))
+    ? [distFree()]
+    : []),
+]);
 const failed = results.filter((r) => !r.ok);
 
 for (const r of failed) console.log(`--- ${r.project}\n${r.out.trimEnd()}`);

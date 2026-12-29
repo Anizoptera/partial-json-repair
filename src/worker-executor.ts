@@ -4,21 +4,21 @@
 
 // Keep reception self-contained: a lazy URL asset cannot resolve un-emitted sibling imports.
 
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop } from "./stop-signal";
 import { restoreWorkerStop, restoreWorkerValue } from "./worker-receive";
-import type { ExactNumber } from "./exact-number";
+import type { AzaJsonExactNumber } from "./exact-number";
 import type { Outcome } from "./parser-outcome";
-import type { ExecutionUnavailableFailure } from "./async-operation";
+import type { AzaJsonExecutionUnavailableFailure } from "./async-operation";
 import { unavailable } from "./worker-unavailable";
 import type {
-  AbortedFailure,
-  CleanupFailure,
-  Input,
-  ParseFailure,
-  RepairFailure,
-  Recovery,
-  SignalFailure,
+  AzaJsonAbortedFailure,
+  AzaJsonCleanupFailure,
+  AzaJsonInput,
+  AzaJsonParseFailure,
+  AzaJsonRepairFailure,
+  AzaJsonRecovery,
+  AzaJsonSignalFailure,
 } from "./types";
 import type {
   Slot,
@@ -86,7 +86,7 @@ export const rethrowWorkerCleanup = (
   throw cleanup;
 };
 
-const cleanupFailure = (failures: readonly unknown[]): CleanupFailure => ({
+const cleanupFailure = (failures: readonly unknown[]): AzaJsonCleanupFailure => ({
   kind: "cleanup-failed",
   cause:
     failures.length === 1 ? failures[0] : new AggregateError(failures, "Worker cleanup failed"),
@@ -108,11 +108,11 @@ const closeChannel = (
   }
   return failures;
 };
-const cleanupFailed = (failure: CleanupFailure): never => {
+const cleanupFailed = (failure: AzaJsonCleanupFailure): never => {
   throw new WorkerCleanupError("Worker cleanup failed", { cause: failure.cause });
 };
 
-const terminateOwned = (thread: OwnedWorker): Promise<CleanupFailure | undefined> => {
+const terminateOwned = (thread: OwnedWorker): Promise<AzaJsonCleanupFailure | undefined> => {
   if (thread.state === "ended") return Promise.resolve(undefined);
   // Publish before calling the host: concurrent retries share release, while a rejected
   // termination retains a live thread until successful retry or an observed exit.
@@ -121,7 +121,7 @@ const terminateOwned = (thread: OwnedWorker): Promise<CleanupFailure | undefined
     thread,
     pending: true,
     result: Promise.resolve().then(async () => {
-      let failure: CleanupFailure | undefined;
+      let failure: AzaJsonCleanupFailure | undefined;
       try {
         await thread.worker.terminate();
       } catch (cause) {
@@ -150,7 +150,7 @@ const terminateOwned = (thread: OwnedWorker): Promise<CleanupFailure | undefined
   return release.result;
 };
 
-const releaseIdle = (current: Host): Promise<CleanupFailure | undefined> | undefined => {
+const releaseIdle = (current: Host): Promise<AzaJsonCleanupFailure | undefined> | undefined => {
   // Server workers remain reusable; failed hosts and browser workers must actually terminate.
   if (current.active !== 0 || pool !== current) return undefined;
   if (
@@ -184,7 +184,7 @@ const FROZEN_MEMBER = /* @__PURE__ */ frozenMemberDescriptor();
  * Rebuilds a result from its pieces on the main thread, one piece per call, so each call costs
  * about one piece's receipt.
  */
-export const assembleWorkerPieces = (numberType: typeof ExactNumber) => {
+export const assembleWorkerPieces = (numberType: typeof AzaJsonExactNumber) => {
   // Slot zero owns the root; cloned parents let every later piece reach its slot directly.
   const root: { value: unknown } = { value: undefined };
   const slots: Slot[] = [[root, "value"]];
@@ -193,7 +193,7 @@ export const assembleWorkerPieces = (numberType: typeof ExactNumber) => {
   let frozenPrefixes: WeakMap<object, number> | undefined;
   let freezeCredit = 0;
   let freezeAt = 0;
-  let recovery: Recovery | undefined;
+  let recovery: AzaJsonRecovery | undefined;
   let recoveryAt: number | undefined;
   const read = (at: number): unknown => {
     const [parent, key] = slots[at] as Slot;
@@ -250,7 +250,7 @@ export const assembleWorkerPieces = (numberType: typeof ExactNumber) => {
           register(target, piece.envelope.value, piece.addresses, piece.aliases);
           if (piece.at === recoveryAt) {
             // Before this value packet, the wrapper has metadata but no received source value.
-            recovery = read(piece.at) as Recovery;
+            recovery = read(piece.at) as AzaJsonRecovery;
             recoveryAt = undefined;
           }
           return;
@@ -294,7 +294,7 @@ export const assembleWorkerPieces = (numberType: typeof ExactNumber) => {
       }
     },
     value: (): unknown => root.value,
-    recovery: (): Recovery | undefined => recovery,
+    recovery: (): AzaJsonRecovery | undefined => recovery,
   };
 };
 
@@ -500,13 +500,17 @@ const startWorker = (base: string, browserWorker: () => WorkerLike): Startup => 
   return pending;
 };
 
-type WorkerStop = (AbortedFailure | SignalFailure) & { cleanupFailure?: CleanupFailure };
+type WorkerStop = (AzaJsonAbortedFailure | AzaJsonSignalFailure) & {
+  cleanupFailure?: AzaJsonCleanupFailure;
+};
 
+// recursion bounded: the retry follows an `await`, so it runs on a fresh stack; each retry also
+// needs another caller's termination to have finished.
 const load = async (
   base: string,
   browserWorker: () => WorkerLike,
-  signal?: StopSignal,
-): Promise<Host | WorkerFailure | CleanupFailure | WorkerStop> => {
+  signal?: AzaJsonStopSignal,
+): Promise<Host | WorkerFailure | AzaJsonCleanupFailure | WorkerStop> => {
   // Claim before the async handoff: another caller's failed setup must not end our ready host.
   const current = pool;
   if (current?.kind === "terminating") {
@@ -545,7 +549,7 @@ const load = async (
     release();
     waiter.resolve(undefined);
   };
-  let result: Host | WorkerFailure | CleanupFailure | WorkerStop;
+  let result: Host | WorkerFailure | AzaJsonCleanupFailure | WorkerStop;
   try {
     signal?.addEventListener?.("abort", cancel, { once: true });
     aborted ??= readStop(signal);
@@ -582,7 +586,7 @@ const load = async (
   try {
     signal?.removeEventListener?.("abort", cancel);
   } catch (cause) {
-    const failure: CleanupFailure = { kind: "cleanup-failed", cause };
+    const failure: AzaJsonCleanupFailure = { kind: "cleanup-failed", cause };
     if (
       typeof result !== "string" &&
       (result.kind === "aborted" || result.kind === "signal-failed")
@@ -613,26 +617,28 @@ const load = async (
 type TerminalOutcome = Extract<
   Outcome<
     never,
-    (ParseFailure | AbortedFailure | SignalFailure) & { readonly cleanupFailure?: CleanupFailure }
+    (AzaJsonParseFailure | AzaJsonAbortedFailure | AzaJsonSignalFailure) & {
+      readonly cleanupFailure?: AzaJsonCleanupFailure;
+    }
   >,
   { readonly ok: false }
 >;
 
 export const executeInWorker = async function* (
   operation: WorkerOperation,
-  input: Input,
+  input: AzaJsonInput,
   options: WorkerParserOptions,
-  numberType: typeof ExactNumber,
+  numberType: typeof AzaJsonExactNumber,
   base: string,
   browserWorker: () => WorkerLike,
-  signal?: StopSignal,
+  signal?: AzaJsonStopSignal,
 ): AsyncGenerator<
   unknown,
   | WorkerFailure
-  | CleanupFailure
+  | AzaJsonCleanupFailure
   | WorkerStop
   | TerminalOutcome
-  | Outcome<never, ExecutionUnavailableFailure & { cleanupFailure?: CleanupFailure }>
+  | Outcome<never, AzaJsonExecutionUnavailableFailure & { cleanupFailure?: AzaJsonCleanupFailure }>
   | undefined,
   undefined
 > {
@@ -662,7 +668,7 @@ export const executeInWorker = async function* (
   let startupAbort: WorkerStop | undefined;
   let requestFailed = false;
   let readRef: (() => boolean) | undefined;
-  let requestCleanup: CleanupFailure | undefined;
+  let requestCleanup: AzaJsonCleanupFailure | undefined;
   let terminalOutcome: TerminalOutcome | undefined;
   let assembly: ReturnType<typeof assembleWorkerPieces> | undefined;
   // Reuse one slot, cleared before yielding so a paused caller does not retain the previous result.
@@ -962,13 +968,16 @@ export const executeInWorker = async function* (
   const partial = assembly?.recovery();
   if (partial !== undefined) {
     // Release before delivery. Translating here keeps receiver-only failures out of every caller.
-    const received = assembly?.value() as Outcome<unknown, RepairFailure | AbortedFailure>;
-    const recovered: Recovery = partial.complete
+    const received = assembly?.value() as Outcome<
+      unknown,
+      AzaJsonRepairFailure | AzaJsonAbortedFailure
+    >;
+    const recovered: AzaJsonRecovery = partial.complete
       ? { value: partial.value, complete: true }
       : { value: partial.value, complete: false, cut: partial.cut };
     const outcome: Outcome<
       never,
-      ExecutionUnavailableFailure & { cleanupFailure?: CleanupFailure }
+      AzaJsonExecutionUnavailableFailure & { cleanupFailure?: AzaJsonCleanupFailure }
     > = {
       ok: false,
       failure: {

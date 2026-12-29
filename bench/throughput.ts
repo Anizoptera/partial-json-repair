@@ -23,7 +23,6 @@
 import { spawnSync } from "node:child_process";
 import { cpus, loadavg } from "node:os";
 
-import { parse, parseMany, repair } from "../dist/index.js";
 // Extension required: node's type stripping does not resolve extensionless TS specifiers.
 import { estimate } from "./estimator.ts";
 
@@ -47,7 +46,7 @@ import { estimate } from "./estimator.ts";
 const time = (
   label: string,
   bytes: number,
-  run: () => void,
+  run: () => unknown,
 ): { label: string; ms: number; mbs: number } => {
   const ms = estimate(run) / 1e6;
   return { label, ms, mbs: bytes / 1024 / 1024 / (ms / 1000) };
@@ -110,30 +109,38 @@ const jsonl = Array.from({ length: 400 }, (_, i) => JSON.stringify({ id: i, v: `
  * harness. It also made two builds incomparable: an option one of them rejects turns that row into
  * a no-op and leaves the rest of its run less polluted.
  */
-const cases: Record<string, { bytes: number; run: () => void }> = {
-  "JSON.parse (baseline)": { bytes: records.length, run: () => void JSON.parse(records) },
-  "parse, clean": { bytes: records.length, run: () => void parse(records) },
+const only = process.argv[2] ?? "";
+const cases: Record<
+  string,
+  { input: string } & (
+    | { operation?: "parse"; options?: { builtinParsers: false } }
+    | { operation: "baseline" | "repair" | "many"; options?: never }
+  )
+> = {
+  "JSON.parse (baseline)": {
+    input: records,
+    operation: "baseline",
+  },
+  "parse, clean": { input: records },
   // The fast path off is the SCANNER's own number: the ratio between these two is what the native
   // attempt actually buys, and it is the only honest way to state it.
   "parse, clean, scanner only": {
-    bytes: records.length,
-    run: () => void parse(records, { builtinParsers: false }),
+    input: records,
+    options: { builtinParsers: false },
   },
   // Full-precision floats: 16-digit runs everywhere, none of which loses anything. Should sit beside
   // "parse, clean" — if it sits beside "scanner only" instead, the precision screen has gone back to
   // convicting on the digit count.
-  "parse, 16-digit floats": { bytes: fullPrecision.length, run: () => void parse(fullPrecision) },
+  "parse, 16-digit floats": { input: fullPrecision },
   // The decline path, exercised on purpose: an integer past 2^53 genuinely cannot round-trip, so the
   // fast path must refuse it and the scanner must return an `ExactNumber`. Its cost is the price of
   // not losing digits silently, and it belongs in the table rather than in a footnote.
-  "parse, losing integers": { bytes: losing.length, run: () => void parse(losing) },
-  "parse, malformed": { bytes: messy.length, run: () => void parse(messy) },
-  "repair, malformed": { bytes: messy.length, run: () => void repair(messy) },
+  "parse, losing integers": { input: losing },
+  "parse, malformed": { input: messy },
+  "repair, malformed": { input: messy, operation: "repair" },
   "parseMany, 400 JSONL rows": {
-    bytes: jsonl.length,
-    run: () => {
-      for (const v of parseMany(jsonl)) void v;
-    },
+    input: jsonl,
+    operation: "many",
   },
 };
 
@@ -143,8 +150,78 @@ const runtime =
     : `bun ${(globalThis as { Bun?: { version: string } }).Bun?.version ?? "?"}`;
 
 /** A child asked for one row prints just that row's numbers, and the parent collects them. */
-const only = process.argv[2] ?? "";
-if (only === "") {
+if (only === "--jobs") {
+  console.log(JSON.stringify(Object.keys(cases)));
+  process.exit(0);
+}
+// Listing declarations works before packaging. Timed calls always use the consumer build.
+const { parse, parseMany, repair } = await import("../dist/index.js");
+// Bind once outside the timed loop. Only replay retains the drained sequence.
+function bind({ input, operation = "parse", options }: (typeof cases)[string]) {
+  switch (operation) {
+    case "baseline":
+      return () => JSON.parse(input) as unknown;
+    case "repair":
+      return () => repair(input);
+    case "many": {
+      const read = () => parseMany(input);
+      return only === "--answers"
+        ? () => [...read()]
+        : () => {
+            for (const _ of read()) {
+              /* drain */
+            }
+          };
+    }
+    case "parse":
+      return options ? () => parse(input, options) : () => parse(input);
+    default:
+      throw new Error("Unknown throughput operation " + String(operation));
+  }
+}
+if (only === "--answers") {
+  // Undo the two spelling edits on the generated prefix. Closing only the
+  // open object and array preserves the partial score instead of restoring it.
+  const prefix = messy.replaceAll("name:", '"name":').replaceAll("'note':", '"note":');
+  if (!prefix.endsWith('"score":1') || !records.startsWith(prefix))
+    throw new Error("The throughput cut moved. Derive the last field from the new prefix.");
+  const tail = JSON.parse(prefix + "}]") as unknown[];
+  const cut = { path: [tail.length - 1, "score"], kind: "number" };
+  const complete = (text: string) => '{"ok":true,"value":' + text + ',"complete":true}';
+  for (const [job, request] of Object.entries(cases)) {
+    const { input, options, operation = "parse" } = request;
+    // Keep digits as text throughout so a rounded integer cannot match.
+    const expected =
+      operation === "baseline"
+        ? records
+        : operation === "many"
+          ? "[" +
+            jsonl
+              .split("\n")
+              .map((row) => complete(row))
+              .join(",") +
+            "]"
+          : input === messy
+            ? JSON.stringify({
+                ok: true,
+                value: operation === "repair" ? prefix + "}]" : tail,
+                complete: false,
+                cut,
+              })
+            : complete(input);
+    const actual = JSON.stringify(bind(request)());
+    console.log(
+      JSON.stringify({
+        job,
+        input,
+        operation,
+        options: options ?? {},
+        expected,
+        actual,
+      }),
+    );
+  }
+} else if (only === "") {
   // `process.execPath` rather than a name: the child must be the runtime the parent is, or the table
   // would mix engines under one heading.
   const rows = Object.keys(cases).map((label) => {
@@ -172,6 +249,6 @@ if (only === "") {
 } else {
   const one = cases[only];
   if (one === undefined) throw new Error(`no such row: ${only}`);
-  const { ms, mbs } = time(only, one.bytes, one.run);
+  const { ms, mbs } = time(only, one.input.length, bind(one));
   console.log(JSON.stringify({ ms, mbs }));
 }

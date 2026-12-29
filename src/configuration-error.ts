@@ -5,8 +5,8 @@
  * `ExactNumber` method, `stringify`) can refuse a bad option without pulling in the option resolver.
  */
 
-import type { ConfigurationFailure } from "./types";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonConfigurationFailure } from "./types";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { signalFailures } from "./stop-signal";
 
 /**
@@ -14,37 +14,40 @@ import { signalFailures } from "./stop-signal";
  * except reasons whose owner supplies the text: every app ships this table, so text only an
  * optional entry can raise (`execution`, from `/async`) lives with that entry.
  */
-type OwnedReason = "import-required" | "execution";
-const REASON_TEXT: Readonly<Record<Exclude<ConfigurationFailure["reason"], OwnedReason>, string>> =
-  {
-    object: "must be a plain object",
-    // "This call", because `signal`, `view` or `execution` given to a verb that does not take them
-    // lands here too: options of the package, but not of that verb.
-    unknown: "is not an option of this call (check the spelling)",
-    boolean: "must be true or false",
-    policy: 'must be "drop", "keep" or "reject"',
-    "string-array": "must be an array of strings",
-    "positive-integer": "must be a positive safe integer",
-    scope: 'must be "all" or "selected"',
-    view: 'takes imported `sharedView` or `ownedView` from "partial-json-repair"; pass `{ view: sharedView }` or `{ view: ownedView }`',
-    // Short on purpose: every lean helper that can refuse an option ships this table.
-    "cut-suffix":
-      "must be true (appends an ellipsis, U+2026), false, or the string to append to a cut string",
-    selector: "must be a list of paths made of keys, indexes and wildcards",
-    "skip-tail": "must end every path in a key, so an array element is never removed",
-    "fragments-stream":
-      "with `fragments` requires a stream: use `parseStream` or `createStreamParser`",
-    "root-filter":
-      "with `occurrences` or `fragments` delivers matches before roots close; cannot combine with `objectOnly` or `requiredKeys`",
-    "fragments-view": "cannot be combined with `view`: fragments retain no value to show",
-    "parse-option-on-stream":
-      "is a parse option, and this parser's parse options are fixed: set it in `initParser` instead",
-    "metrics-report":
-      "is always on in `createMetrics`, which counts repairs from the report: remove it",
-    function: "must be a function",
-    signal:
-      "must have a boolean `aborted` and callable event methods when supplied (pass `controller.signal`, not the controller)",
-  };
+type OwnedReason = "import-required" | "execution" | "pacing" | "normalization-rule";
+const REASON_TEXT: Readonly<
+  Record<Exclude<AzaJsonConfigurationFailure["reason"], OwnedReason>, string>
+> = {
+  object: "must be a plain object",
+  // "This call", because `signal`, `view` or `execution` given to a verb that does not take them
+  // lands here too: options of the package, but not of that verb.
+  unknown: "is not an option of this call (check the spelling)",
+  boolean: "must be true or false",
+  policy: 'must be "drop", "keep" or "reject"',
+  "string-array": "must be an array of strings",
+  "positive-integer": "must be a positive safe integer",
+  limit:
+    "must be a positive safe integer, or a negative one or Infinity for no limit; omit it for the default",
+  scope: 'must be "all" or "selected"',
+  view: 'takes imported `sharedView` or `ownedView` from "partial-json-repair"; pass `{ view: sharedView }` or `{ view: ownedView }`',
+  // Short on purpose: every lean helper that can refuse an option ships this table.
+  "cut-suffix":
+    "must be true (appends an ellipsis, U+2026), false, or the string to append to a cut string",
+  selector: "must be a list of paths made of keys, indexes and wildcards",
+  "skip-tail": "must end every path in a key, so an array element is never removed",
+  "fragments-stream":
+    "with `fragments` requires a stream: use `parseStream` or `createStreamParser`",
+  "root-filter":
+    "with `occurrences` or `fragments` delivers matches before roots close; cannot combine with `objectOnly` or `requiredKeys`",
+  "fragments-view": "cannot be combined with `view`: fragments retain no value to show",
+  "parse-option-on-stream":
+    "is a parse option, and this parser's parse options are fixed: set it in `initParser` instead",
+  "metrics-report":
+    "is always on in `createMetrics`, which counts repairs from the report: remove it",
+  function: "must be a function",
+  signal:
+    "must have a boolean `aborted` and callable event methods when supplied (pass `controller.signal`, not the controller)",
+};
 
 /**
  * Invalid options are the caller's bug (HLD): the types reject every misuse they can express, and
@@ -52,12 +55,12 @@ const REASON_TEXT: Readonly<Record<Exclude<ConfigurationFailure["reason"], Owned
  * load options at run time; every other failure stays a typed result.
  */
 export const configurationError = (
-  failure: ConfigurationFailure,
+  failure: AzaJsonConfigurationFailure,
   // Feature owners supply specialized guidance so unrelated helpers never import that text; the one
   // `execution` refusal (`async-operation.ts` `strategyOf`) always passes its own.
   explanation = failure.reason === "import-required"
     ? importText(failure.field)
-    : REASON_TEXT[failure.reason as Exclude<ConfigurationFailure["reason"], OwnedReason>],
+    : REASON_TEXT[failure.reason as Exclude<AzaJsonConfigurationFailure["reason"], OwnedReason>],
 ): TypeError =>
   new TypeError(`partial-json-repair: option \`${failure.field}\` ${explanation}.`, {
     cause: failure,
@@ -139,7 +142,7 @@ export const checkHelperOptions = (
  * A `signal` that is not one would be ignored silently and the call could never be cancelled. The
  * common slip is passing the `AbortController` instead of its `signal`; it has no `aborted` flag.
  */
-export const resolveSignal = (signal: unknown): StopSignal | undefined => {
+export const resolveSignal = (signal: unknown): AzaJsonStopSignal | undefined => {
   if (signal === undefined) return undefined;
   try {
     if (typeof signal === "object" && signal !== null && "aborted" in signal) {
@@ -151,7 +154,7 @@ export const resolveSignal = (signal: unknown): StopSignal | undefined => {
         (add === undefined || typeof add === "function") &&
         (remove === undefined || typeof remove === "function")
       )
-        return signal as StopSignal;
+        return signal as AzaJsonStopSignal;
     }
   } catch (cause) {
     // Host inspection failed, not option shape: the existing stop channel preserves its cause.

@@ -3,22 +3,28 @@
 import type {
   Exact,
   Given,
-  ParserOptions,
-  ParserSettings,
+  AzaJsonParserOptions,
+  AzaJsonParserSettings,
   ResolvedOptions,
-  StreamParserOptions,
+  AzaJsonStreamParserOptions,
 } from "./options";
-import type { StreamParser } from "./parser";
-import type { StreamBuild } from "./parser-stream";
+import type { AzaJsonStreamParser } from "./parser";
+import type { StreamBuild } from "./parser";
 import type { PositionAt } from "./positions";
 import type { ScanCursor } from "./scan-cursor";
-import type { ParsedStream } from "./transport";
-import type { Diagnostics, Input, ParseError, ParserClosedFailure, Result } from "./types";
+import type { AzaJsonParsedStream } from "./transport";
+import type {
+  AzaJsonDiagnostics,
+  AzaJsonInput,
+  AzaJsonParseError,
+  AzaJsonParserClosedFailure,
+  AzaJsonResult,
+} from "./types";
 import { resolveOptions } from "./options";
 import { bareFailure, RELEASED } from "./parser-outcome";
 
 /** Validated reusable configuration; imported verbs choose which operation code is reachable. */
-export class ParserConfiguration<Options extends ParserOptions = ParserOptions> {
+export class ParserConfiguration<Options extends AzaJsonParserOptions = AzaJsonParserOptions> {
   // Native private storage carries the option type and cannot be forged by an option object's keys.
   #state: {
     readonly options: ResolvedOptions;
@@ -32,12 +38,15 @@ export class ParserConfiguration<Options extends ParserOptions = ParserOptions> 
   }
 
   /** @internal */
-  static create<Options extends ParserOptions, Members extends object = Record<never, never>>(
+  static create<
+    Options extends AzaJsonParserOptions,
+    Members extends object = Record<never, never>,
+  >(
     options: ResolvedOptions,
     inherited: Options,
     observer?: ParseObserver,
     members?: Members,
-  ): Parser<Options> & Members {
+  ): AzaJsonParser<Options> & Members {
     const parser = new ParserConfiguration(options, inherited, observer);
     // Compute the disposal key only at construction; an unused import must do no setup work.
     const configured = Object.assign(parser, members, {
@@ -49,11 +58,11 @@ export class ParserConfiguration<Options extends ParserOptions = ParserOptions> 
     return configured;
   }
 
-  get options(): ParserSettings {
+  get options(): AzaJsonParserSettings {
     return this.#state.options;
   }
 
-  readonly close: (this: void) => Result<undefined, never> = () => {
+  readonly close: (this: void) => AzaJsonResult<undefined, never> = () => {
     // A synchronous configuration owns no running calls; closing prevents only future operations.
     this.#state.closed = true;
     return RELEASED;
@@ -67,7 +76,7 @@ export class ParserConfiguration<Options extends ParserOptions = ParserOptions> 
   /** @internal */
   static state(parser: ParserConfiguration): Readonly<{
     options: ResolvedOptions;
-    inherited: ParserOptions;
+    inherited: AzaJsonParserOptions;
     observer: ParseObserver | undefined;
     closed: boolean;
   }> {
@@ -75,8 +84,8 @@ export class ParserConfiguration<Options extends ParserOptions = ParserOptions> 
   }
 }
 
-export type Parser<Options extends ParserOptions = ParserOptions> = ParserConfiguration<Options> &
-  Disposable;
+export type AzaJsonParser<Options extends AzaJsonParserOptions = AzaJsonParserOptions> =
+  ParserConfiguration<Options> & Disposable;
 
 /**
  * Counting hooks a metrics scope attaches to its configuration. Each verb hands the scope its
@@ -90,7 +99,7 @@ export type ParseObserver = {
     started: number,
   ) => Counted | IterableIterator<Counted>;
   /** Builds a stream whose cursor reports retained-input peaks and compactions to the scope. */
-  readonly stream: <O extends StreamParserOptions>(
+  readonly stream: <O extends AzaJsonStreamParserOptions>(
     build: (cursorFor: (positionAt: PositionAt) => ScanCursor) => StreamBuild<O>,
   ) => ObservedStream<O>;
 };
@@ -98,19 +107,19 @@ export type ParseObserver = {
 /** What the counter reads from any outcome or item; every verb's result has this shape. */
 export type Counted = {
   readonly ok: boolean;
-  readonly diagnostics?: Diagnostics;
-  readonly failure?: { readonly kind: string; readonly issue?: ParseError };
+  readonly diagnostics?: AzaJsonDiagnostics;
+  readonly failure?: { readonly kind: string; readonly issue?: AzaJsonParseError };
 };
 
-export type ObservedStream<O extends StreamParserOptions> = {
+export type ObservedStream<O extends AzaJsonStreamParserOptions> = {
   readonly built: StreamBuild<O>;
   /** The push parser, counting what it yields and folding its buffer record once it closes. */
-  readonly parser: () => StreamParser<O>;
+  readonly parser: () => AzaJsonStreamParser<O>;
   /** Wraps what `drive` returned, counting items as they leave its iterator. */
-  readonly parsed: (stream: ParsedStream<O>) => ParsedStream<O>;
+  readonly parsed: (stream: AzaJsonParsedStream<O>) => AzaJsonParsedStream<O>;
 };
 
-export const isParser = (value: unknown): value is Parser =>
+export const isParser = (value: unknown): value is AzaJsonParser =>
   typeof value === "object" && value !== null && ParserConfiguration.is(value);
 
 /** Resolve overrides even after close so a typed failure cannot hide an invalid option. */
@@ -118,23 +127,23 @@ export function configuredCall<
   Output extends Counted | IterableIterator<Counted>,
   Closed extends Counted | IterableIterator<Counted>,
 >(
-  parser: Parser,
-  input: Input,
-  overrides: ParserOptions | undefined,
-  operation: (options: ResolvedOptions, input: Input) => Output,
+  parser: AzaJsonParser,
+  input: AzaJsonInput,
+  overrides: AzaJsonParserOptions | undefined,
+  operation: (options: ResolvedOptions, input: AzaJsonInput) => Output,
   onClosed: (options: ResolvedOptions) => Closed,
 ): Output | Closed;
 export function configuredCall<Output extends Counted | IterableIterator<Counted>>(
-  parser: Parser,
-  input: Input,
-  overrides: ParserOptions | undefined,
-  operation: (options: ResolvedOptions, input: Input) => Output,
+  parser: AzaJsonParser,
+  input: AzaJsonInput,
+  overrides: AzaJsonParserOptions | undefined,
+  operation: (options: ResolvedOptions, input: AzaJsonInput) => Output,
 ): Output | ReturnType<typeof closedParser>;
 export function configuredCall(
-  parser: Parser,
-  input: Input,
-  overrides: ParserOptions | undefined,
-  operation: (options: ResolvedOptions, input: Input) => Counted | IterableIterator<Counted>,
+  parser: AzaJsonParser,
+  input: AzaJsonInput,
+  overrides: AzaJsonParserOptions | undefined,
+  operation: (options: ResolvedOptions, input: AzaJsonInput) => Counted | IterableIterator<Counted>,
   onClosed: (options: ResolvedOptions) => Counted | IterableIterator<Counted> = closedParser,
 ): Counted | IterableIterator<Counted> {
   const state = ParserConfiguration.state(parser);
@@ -146,23 +155,25 @@ export function configuredCall(
 }
 
 export const closedParser = (options: ResolvedOptions) =>
-  bareFailure({ kind: "parser-closed" } satisfies ParserClosedFailure, options.diagnostics);
+  bareFailure({ kind: "parser-closed" } satisfies AzaJsonParserClosedFailure, options.diagnostics);
 
 export const closedParserIterator = (options: ResolvedOptions) => [closedParser(options)].values();
 
 /** Validate once and capture caller-owned options before any input is consumed. */
-export function initParser<Options extends ParserOptions>(
-  options: Exact<Options, ParserOptions>,
-): Parser<Options>;
-export function initParser<Options extends ParserOptions | undefined>(
-  options: Exact<Options, ParserOptions>,
-): Parser<Given<Options>>;
-export function initParser<Options extends ParserOptions = Record<never, never>>(): Parser<Options>;
-export function initParser<Options extends ParserOptions = never>(
-  options?: Exact<NoInfer<Options>, ParserOptions>,
-): Parser<Options>;
-export function initParser(options?: ParserOptions): Parser {
-  let inherited: ParserOptions = {};
+export function initParser<Options extends AzaJsonParserOptions>(
+  options: Exact<Options, AzaJsonParserOptions>,
+): AzaJsonParser<Options>;
+export function initParser<Options extends AzaJsonParserOptions | undefined>(
+  options: Exact<Options, AzaJsonParserOptions>,
+): AzaJsonParser<Given<Options>>;
+export function initParser<
+  Options extends AzaJsonParserOptions = Record<never, never>,
+>(): AzaJsonParser<Options>;
+export function initParser<Options extends AzaJsonParserOptions = never>(
+  options?: Exact<NoInfer<Options>, AzaJsonParserOptions>,
+): AzaJsonParser<Options>;
+export function initParser(options?: AzaJsonParserOptions): AzaJsonParser {
+  let inherited: AzaJsonParserOptions = {};
   const resolved = resolveOptions(options, undefined, (captured) => {
     inherited = captured;
   });

@@ -2,12 +2,14 @@
 
 /** Run each request through one resumable operation and its shared stop state. */
 
-import type { ParserOptions } from "./options";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonParserOptions } from "./options";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { executeCooperatively } from "./cooperative-executor";
 import { validateOptions } from "./options";
 import { fromWire, select, skip } from "./selection-feature";
+import { segmentFromWire } from "./wire-segment";
 import { locations } from "./positions";
+import { safeText } from "./safe-text";
 import { diagnostics } from "./report";
 import { describeWorkerValue, planWorkerPieces } from "./worker-output";
 import type {
@@ -23,12 +25,11 @@ import type { WholeSingleRequest } from "./whole-operation";
 import { repairOperation } from "./repair-operation";
 import { spanOperation } from "./span-operation";
 import { manySteps } from "./whole-reader";
-import { recovered } from "./parser-outcome";
-import type { Diagnostics, Recovery } from "./types";
+import type { AzaJsonDiagnostics, AzaJsonRecovery } from "./types";
 
 type ExecutionRequest = Omit<WorkerRequest, "options"> & {
   readonly options: Exclude<ReturnType<typeof validateOptions>, { readonly kind: string }>;
-  readonly signal: StopSignal;
+  readonly signal: AzaJsonStopSignal;
 };
 
 const send = (port: WorkerPort<unknown, WorkerResponse>, message: WorkerResponse): void => {
@@ -37,7 +38,7 @@ const send = (port: WorkerPort<unknown, WorkerResponse>, message: WorkerResponse
   port.postMessage(message);
 };
 
-const stopSignal = (request: WorkerRequest): StopSignal => {
+const stopSignal = (request: WorkerRequest): AzaJsonStopSignal => {
   if (request.stop === undefined) {
     let aborted = false;
     request.port.addEventListener("message", ({ data }) => {
@@ -87,6 +88,7 @@ const runMany = (request: ExecutionRequest): void => {
   const scheduled =
     iterator === undefined
       ? executeCooperatively(
+          wholeOperation,
           manySteps,
           request.input,
           request.options,
@@ -117,6 +119,8 @@ const runMany = (request: ExecutionRequest): void => {
     if (pending === undefined) deliver({ kind: "item", result: describeWorkerValue(value) });
     else pull();
   };
+  // recursion bounded: `deliverValue` calls back only when an outcome has pieces, and `pull` then
+  // sends one piece and returns, so depth is at most 2; later pieces wait for the next "pull" message.
   const pull = (): void => {
     if (discarded) return;
     try {
@@ -201,7 +205,7 @@ const runMany = (request: ExecutionRequest): void => {
 const runOne = (request: ExecutionRequest, operation: WholeSingleRequest): void => {
   let finished = false;
   let waiting = request.retainRecovery === true;
-  let recovery: Recovery | undefined;
+  let recovery: AzaJsonRecovery | undefined;
   const finish = (message: WorkerResponse): void => {
     if (finished) return;
     if (waiting && message.kind === "done") {
@@ -220,14 +224,15 @@ const runOne = (request: ExecutionRequest, operation: WholeSingleRequest): void 
       if (data === "discard") waiting = false;
     });
     const reading = executeCooperatively(
+      wholeOperation,
       operation,
       request.input,
       request.options,
       "cooperative",
       request.signal,
       waiting
-        ? (data, cut) => {
-            recovery = recovered(data, cut);
+        ? (retained) => {
+            recovery = retained;
           }
         : undefined,
     );
@@ -258,8 +263,8 @@ const runOne = (request: ExecutionRequest, operation: WholeSingleRequest): void 
       request.signal,
       undefined,
       waiting
-        ? (data, cut) => {
-            recovery = recovered(data, cut);
+        ? (retained) => {
+            recovery = retained;
           }
         : undefined,
     );
@@ -320,7 +325,7 @@ const runOne = (request: ExecutionRequest, operation: WholeSingleRequest): void 
         }
         const report =
           typeof value === "object" && value !== null
-            ? (Reflect.get(value, "diagnostics") as Diagnostics | undefined)
+            ? (Reflect.get(value, "diagnostics") as AzaJsonDiagnostics | undefined)
             : undefined;
         value = {
           ok: false,
@@ -336,10 +341,11 @@ const runOne = (request: ExecutionRequest, operation: WholeSingleRequest): void 
 };
 
 /** Rebuilds each feature from the settings `encodeWorkerOptions` sent. */
-const decodeWorkerOptions = (options: WorkerParserOptions): ParserOptions => {
+const decodeWorkerOptions = (options: WorkerParserOptions): AzaJsonParserOptions => {
   const {
     diagnostics: report,
     locations: spans,
+    safeText: clean,
     select: picked,
     skip: skipped,
     ...plain
@@ -348,10 +354,15 @@ const decodeWorkerOptions = (options: WorkerParserOptions): ParserOptions => {
     ...plain,
     ...(report === undefined ? {} : { diagnostics: diagnostics(report) }),
     ...(spans === undefined ? {} : { locations }),
+    ...(clean === undefined ? {} : { safeText }),
     ...(picked === undefined
       ? {}
-      : { select: select(fromWire(picked.paths), { occurrences: picked.occurrences }) }),
-    ...(skipped === undefined ? {} : { skip: skip(fromWire(skipped)) }),
+      : {
+          select: select(fromWire(picked.paths, segmentFromWire), {
+            occurrences: picked.occurrences,
+          }),
+        }),
+    ...(skipped === undefined ? {} : { skip: skip(fromWire(skipped, segmentFromWire)) }),
   };
 };
 
@@ -404,7 +415,7 @@ const acknowledgeStartup = (request: WorkerStartup): void => {
 };
 const listenOnWebWorker = (): void => {
   if (typeof web.addEventListener !== "function" || typeof web.postMessage !== "function")
-    throw new Error("async worker needs a message listener");
+    throw new TypeError("async worker needs a message listener");
   web.addEventListener("message", ({ data }) => {
     if (data.operation === "start") acknowledgeStartup(data);
     else receive(data);

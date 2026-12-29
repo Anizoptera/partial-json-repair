@@ -21,7 +21,8 @@ use core::fmt::{self, Write};
 
 /// Anything a conformance record can hold. One method, so a new observable type cannot be added
 /// without deciding its canonical spelling.
-pub trait Canonical {
+#[cfg(any(test, feature = "conformance"))]
+pub trait AzaJsonCanonical {
     /// Appends this value's canonical form to `out`.
     fn write_canonical(&self, out: &mut String);
 }
@@ -33,14 +34,17 @@ pub trait Canonical {
 /// escape set is `JSON.stringify`'s — the two ASCII shorthands it uses, the C0 range as `\u00xx`,
 /// and any surrogate as `\udxxx` — because a record differing only in escape spelling would report
 /// a mismatch that is about the serialiser rather than the parse.
-pub fn write_units(units: &[u16], out: &mut String) {
+pub fn write_units(units: impl IntoIterator<Item = u16>, out: &mut String) {
     let _ = write_units_to(units, out);
 }
 
 /// Streams escaped code units into the caller's writer, stopping on its first refusal.
-pub(crate) fn write_units_to(units: &[u16], out: &mut impl Write) -> fmt::Result {
+pub(crate) fn write_units_to(
+    units: impl IntoIterator<Item = u16>,
+    out: &mut impl Write,
+) -> fmt::Result {
     out.write_char('"')?;
-    for decoded in char::decode_utf16(units.iter().copied()) {
+    for decoded in char::decode_utf16(units) {
         match decoded {
             Ok(c) => write_char(c, out)?,
             Err(lone) => {
@@ -62,9 +66,17 @@ pub fn write_str(text: &str, out: &mut String) {
 /// Streams escaped text without first allocating its complete JSON spelling.
 pub(crate) fn write_str_to(text: &str, out: &mut impl Write) -> fmt::Result {
     out.write_char('"')?;
-    for c in text.chars() {
-        write_char(c, out)?;
+    // Every byte that needs an escape is ASCII, so a byte scan finds them and the text between
+    // goes out as one run (a per-character write was the cost `src/AGENTS.md` forbids).
+    let mut start = 0;
+    for (at, &byte) in text.as_bytes().iter().enumerate() {
+        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+            out.write_str(&text[start..at])?;
+            write_char(char::from(byte), out)?;
+            start = at + 1;
+        }
     }
+    out.write_str(&text[start..])?;
     out.write_char('"')
 }
 
@@ -106,7 +118,7 @@ pub(crate) fn write_f64_to(value: f64, out: &mut impl Write) -> fmt::Result {
     // JavaScript spells a magnitude inside this window positionally and everything outside it
     // exponentially; Rust's `{}` never switches. Inside the window the two agree exactly, including
     // on integral values, which `{}` prints for `f64` without a trailing `.0`. The bounds are not a
-    // reading of the specification — `tests/number_spelling.rs` holds them against the engine, and
+    // reading of the specification — `tests/number_spelling.rs` holds them against recovery, and
     // moving either end by one decade makes it fail.
     if !(1e-6..1e21).contains(&value.abs()) {
         write_exponential(value, out)

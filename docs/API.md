@@ -2,13 +2,13 @@
 
 Recover JSON with simple calls; request reports and selective output only when needed.
 
-This document is the public contract; `README.md` shows the package at work. Examples use
-caller-provided input and handlers.
+This document defines the current API; `README.md` shows the package at work. Unreleased interfaces change to better serve callers; only prior published releases establish compatibility obligations. Examples use caller-provided input and handlers.
 
 ## Design
 
-Return explicit outcomes, keep diagnostics optional, preserve source content, and use each
-language's normal types without changing recovery semantics.
+Return explicit outcomes, preserve source content and keep diagnostics optional. Each language uses its own types and chooses the fastest, leanest default for each operation.
+
+Recovery serves the caller's usable data, not standards conformance. JSON and schema specifications and host-parser behavior are reference material, never reasons to discard useful recovery. Explicit caller policies and resource limits still apply; losses and failures remain inspectable, and `repair` produces JSON text for callers that need to pass the result to a JSON reader.
 
 ## Rules every call follows
 
@@ -20,7 +20,7 @@ language's normal types without changing recovery semantics.
   whole-input `parse` built on top of the streaming parser would charge every caller for a resumable
   scanner they did not ask for, and is refused however tidy it looks.
 - Existing API behavior: expected failures come back as typed values rather than exceptions.
-- Both implementations answer the same for the same input.
+- Compare the same operation on the same input under equivalent explicit settings. Defaults can differ. For example, Rust keeps repeated members by default. Choose `AzaJsonDuplicateKeys::Resolve` for last-value replacement.
 
 Expected failure, recovered data, and optional explanation are different facts; an absent report
 must not hide a refusal or stopped scan.
@@ -97,7 +97,7 @@ parse(input, parser, overrides?)   reuse that configuration without importing ot
 
 `initParser` amortizes option validation and selector compilation and returns the parser. Invalid
 options are the caller's bug: constructors and verbs validate them before reading input. Invalid
-options produce a `TypeError`, with the typed `ConfigurationFailure` (`invalid-options`, `field`, `reason`) as
+options produce a `TypeError`, with the typed `AzaJsonConfigurationFailure` (`invalid-options`, `field`, `reason`) as
 its `cause`. Promise-returning async verbs reject with it; `parseManyAsync` throws when the iterator
 is created, before its first pull. The option types are exact, so a key a verb does not
 take is a compile error whether it is written inline or passed in a variable; the `TypeError` covers
@@ -123,17 +123,20 @@ never imports it contains none of it, with no bundler configuration and no impor
 | --- | --- | --- |
 | `diagnostics` | `{ diagnostics }` or `{ diagnostics: diagnostics({ maxEntries?, scope? }) }` | `diagnostics` on both result branches |
 | `locations` | `{ locations }` | `span` on every successful whole value |
+| `safeText` | `{ safeText }` | Keys and strings without the characters that hide or forge content |
 | `select` | `{ select: select(paths, { occurrences?, fragments? }) }` | Matches instead of whole values |
 | `decodedFragments` | `{ select: select(paths, { fragments: decodedFragments }) }` on a stream | Decoded scalar contents in bounded pieces |
 | `sourceFragments` | `{ select: select(paths, { fragments: sourceFragments }) }` on a stream | Original scalar spelling in bounded pieces |
 | `skip` | `{ skip: skip(paths) }` | Named object members are not built |
 | `ownedView` | `{ view: ownedView }` on a stream | Independent mutable snapshots |
 | `sharedView` | `{ view: sharedView }` on a stream | Read-only snapshots sharing frozen completed branches |
+| `liveView` | `{ view: liveView }` on a stream | Read-only changing containers through `current()` |
+| `LIVE_PREVIEW` | Stream options | Automatic live readings, with completion separate from content |
 
 - The option key keeps its name; only its value changes. A feature value is the feature itself, or
   the feature called with its settings. Settings travel with the feature, because a setting for a
   feature that is not loaded would type-check and do nothing.
-- `maxEntries` (default 1000) caps the entries one report retains; `entriesComplete` says whether
+- `maxEntries` (default 1 000 000, far above what a large damaged document produces) caps the entries one report retains; `entriesComplete` says whether
   that cap left any out. `scope: "all"` also audits skipped and unselected content; the default
   covers the selected results and the recovery needed to find them.
 - `select` and `skip` are factories because their paths are compiled behind the import; a path that
@@ -147,11 +150,13 @@ never imports it contains none of it, with no bundler configuration and no impor
   select the required ownership through `ownedView` or `sharedView`, never a string option.
 - `locations` is its own feature, never a report setting, so a caller who wants spans pays for no
   report.
+- `safeText` is for text from an untrusted source that a caller shows or stores. Every decoded key and string, on every route (values, `repair` text, stream values, decoded fragments, every view), loses C0 controls but tab and line breaks, DEL and C1 controls, the soft hyphen, zero-width spaces, joiners and directional marks (U+200B-U+200F), bidirectional overrides and isolates (U+202A-U+202E, U+2066-U+2069), the word joiner and invisible operators (U+2060-U+2064) and the byte order mark; a lone surrogate becomes U+FFFD. Each changed key or string is reported once as `unsafe-text` at its path, and the cleaning runs before key policy reads a key. It is opt-in because the built-in parser reads clean text without visiting each character, and the check costs a pass over the input; text holding nothing to clean still takes the built-in route. Source fragments deliver the source as spelled and are not cleaned.
 - Passing `true` where a feature belongs is a compile error, and at run time a `TypeError` whose
   message names the import to use and whose `cause` is the typed `invalid-options` reason.
-- `exactNumbers`, `cutSuffix`, `builtinParsers`, `recover`, the limits and the root filters stay plain
+- `exactNumbers`, `keepScriptEscapes`, `cutSuffix`, `builtinParsers`, `recover`, the limits and the root filters stay plain
   options: each is a branch inside code that default parsing needs anyway, so an import would remove
   nothing.
+- `keepScriptEscapes: true` keeps the JavaScript string escapes JSON lacks (`\x41`, `\v`, `\0`, a backslash before a line break) as their source text, backslash included, instead of decoding them, on every route; each is reported as an invalid escape, and `repair` writes the backslash escaped, so its text still parses to the same value. Beside `safeText`, it serves untrusted text where a decoded NUL or control must never appear, while keeping what the writer spelled.
 - Worker execution rebuilds each feature from a serialisable descriptor it carries, so the async
   entry accepts the same values.
 - A later native engine arrives the same way, as an imported value from its own entry; adding it
@@ -175,24 +180,24 @@ Typed failure values need no `Error` subclass, identity helper, or dependency.
 
 <!-- not-compiled -->
 ```ts
-type Result<T, F> =
+type AzaJsonResult<T, F> =
   { readonly ok: true; readonly value: T } | { readonly ok: false; readonly failure: F };
 
-type Cut = {
-  readonly path: SourcePath;
-  readonly kind: "string" | "number" | "missing" | "between";
+type AzaJsonCut = {
+  readonly path: AzaJsonSourcePath;
+  readonly kind: "string" | "number" | "missing" | "discarded" | "between" | "literal";
   readonly text?: string;
 };
-type Completion =
+type AzaJsonCompletion =
   | { readonly complete: true; readonly cut?: undefined }
-  | { readonly complete: false; readonly cut: Cut };
+  | { readonly complete: false; readonly cut: AzaJsonCut };
 
-type Recovery<T> = { readonly value: T } & Completion;
+type AzaJsonRecovery<T> = { readonly value: T } & AzaJsonCompletion;
 
-type MaybeReported<T, F> = Result<T, F> & {
-  readonly diagnostics?: Diagnostics;
+type MaybeReported<T, F> = AzaJsonResult<T, F> & {
+  readonly diagnostics?: AzaJsonDiagnostics;
 };
-type Reported<T, F> = Result<T, F> & { readonly diagnostics: Diagnostics };
+type AzaJsonReported<T, F> = AzaJsonResult<T, F> & { readonly diagnostics: AzaJsonDiagnostics };
 ```
 
 Parsing `{"ok":false}` succeeds with that object in `value`. Success requires `value`, even when
@@ -206,25 +211,30 @@ successes of `parse`, `repair` and `parseMany`, retained stream values, snapshot
 `failure.recovered`. Incomplete recovery may accompany success or failure; inspect `ok` separately
 to distinguish accepted recovery from refusal or stopped processing.
 
+The same records carry `limited` when a limit cut content the caller receives: `depth-cut`, `scalar-cut`, `replay-cut` or `retained-cut`, one entry per kind with the `path` and `at` of its first occurrence, with or without `diagnostics`. Without it, a value that lost members to a limit (or to the internal cap standing in for an unset one) would read `ok: true, complete: true` exactly like intact input. `complete` still describes the source only. Totals and every occurrence are the report's job. A cut inside unselected input is not listed, and a selected match lists only the cuts at or below its path. A root token dropped whole has no outcome of its own, so its `scalar-cut` is listed on the next value, where its report entry lands too.
+
 - **One cut per value.** Text is written front to back, so the cut is at the end, and every container
   on `cut.path` may be missing later items.
 - **`path` names an item only when the source made it addressable.** An array index or a complete
-  key names that item: `[1, tru` gives `{ path: [1], kind: "missing" }`, and `{"a":1,"b":` gives
+  key names that item: `[1, tr` gives `{ path: [1], kind: "missing" }`, and `{"a":1,"b":` gives
   `{ path: ["b"], kind: "missing" }`. Input ending inside a key names no item: `{"a":1,"ke` gives
   `{ path: [], kind: "between", text: '"ke' }`. A key is never invented.
 - **`kind`**: `string`, the string at `path` was still arriving and holds every character written,
   quoted or not (`{"status": complet`, and `01`, which is kept as its text);
-  `number`, a number cut where it is already a valid token, which may be short; `missing`, the item
+  `number`, a number cut where it is already a valid token, which may be short; `literal`, a literal
+  cut short of every form it is written in, but long enough to name one value (`tru`, `nul`, `fals`,
+  `Infi`, `undef`), is in the value as that literal and `text` holds its spelling; `missing`, the item
   at `path` was started but is not in the value (an unfinished number such as `1e`, `-` or a trailing
-  digit separator in any radix, a partial `true` or other word, a member whose value never arrived);
+  digit separator in any radix, a shorter prefix of a literal such as `tr`, another word that may
+  still become a value, a member whose value never arrived);
+  `discarded`, the item is still missing and its unfinished source spelling was discarded under a storage bound, so `text` is unavailable;
   `between`, the source ended between
   items of the container at `path`, and nothing it wrote was dropped. A complete literal the end
   touched (`[1, true`) counts as finished, so its cut is `between`: no continuation extends `true`.
-- **`text`** is the unfinished token the value leaves out (`tru`, `"ke`, `\u00`), never a delimiter
+- **`text`** is the unfinished token the value leaves out or, for `literal`, completes (`tru`, `"ke`, `\u00`), never a delimiter
   or whitespace, and is absent when there is none. An incomplete escape is never placed in a value;
   it is in `text`.
-  Selection preserves this text too; retained-storage limits may stop a stream while it is still
-  reading the token. Skipping a value does not authorize dropping its cut metadata.
+  Selection preserves this text too while it fits the caller's bound. When retained source is discarded, `kind: "discarded"` identifies the loss and `limited` names its path; recovery continues unless `failFast` was requested. Skipping a value does not authorize silently dropping its cut metadata.
 - **A consumer's test**: a path that prefixes `cut.path` identifies the source occurrence still
   being extended. A closed occurrence is not final membership: later duplicate keys or ancestors
   may replace it. Final selected matches wait for their root to complete.
@@ -250,8 +260,8 @@ if (result.ok) {
 }
 ```
 
-`Value` includes every supported recovered type, including exact numbers. Parsing does not validate
-an application type: no unchecked `parse<T>()`. `Result<T, F>` describes the container only.
+`AzaJson` includes every supported recovered type, including exact numbers. Parsing does not validate
+an application type: no unchecked `parse<T>()`. `AzaJsonResult<T, F>` describes the container only.
 
 Stream failures preserve the source's cause or abort reason as `unknown`. A source failure may
 carry the unfinished recovered prefix, but never repeats delivered values. Expose only failures
@@ -263,23 +273,23 @@ explicitly; wrapping them in an object does not make them serializable.
 
 ### Call results and selection
 
-`Input` is `string | Uint8Array`; `Value` is the recovered value domain, not a caller-supplied type.
+`AzaJsonInput` is `string | Uint8Array`; `AzaJson` is the recovered value domain, not a caller-supplied type.
 An absent `select` returns whole values. A present `select` returns matches, including for `[]`.
 A match carries its value WHOLE: selecting a container gives everything beneath it, to any depth.
 Only what lies outside every match goes unbuilt.
-Passing a `Parser` to the same imported verb reuses its validated settings and compiled selectors;
+Passing an `AzaJsonParser` to the same imported verb reuses its validated settings and compiled selectors;
 the table names each operation once because its recovery behavior is unchanged.
 
 | Call | Without `select` | With `select` |
 | --- | --- | --- |
-| `parse(input, options?)` | `Result<Value, ParseFailure>` | `Result<readonly Match<Value>[], ParseFailure>` |
-| `repair(input, options?)` | `Result<string, RepairFailure>` | `Result<readonly Match<string>[], RepairFailure>` |
-| `findJsonSpan(input, options?)` | `Result<Span, ParseFailure>` | `Result<readonly Match<Span>[], ParseFailure>` |
+| `parse(input, options?)` | `AzaJsonResult<AzaJson, AzaJsonParseFailure>` | `AzaJsonResult<readonly AzaJsonMatch<AzaJson>[], AzaJsonParseFailure>` |
+| `repair(input, options?)` | `AzaJsonResult<string, AzaJsonRepairFailure>` | `AzaJsonResult<readonly AzaJsonMatch<string>[], AzaJsonRepairFailure>` |
+| `findJsonSpan(input, options?)` | `AzaJsonResult<AzaJsonSpan, AzaJsonParseFailure>` | `AzaJsonResult<readonly AzaJsonMatch<AzaJsonSpan>[], AzaJsonParseFailure>` |
 | `parseMany(input, options?)` | iterator of value results | iterator of match results |
 | `parseStream(source, options?)` | async iterator of value results | async iterator of match results |
-| `initParser(options?)` | validated `Parser` configuration | selection reflected in calls using that handle |
-| `createStreamParser(options?)` | `StreamParser` | same, with selection reflected in drain results |
-| `stringify(value, options?)` | `Result<string, EncodingFailure>` | selection is not an encoding option |
+| `initParser(options?)` | validated `AzaJsonParser` configuration | selection reflected in calls using that handle |
+| `createStreamParser(options?)` | `AzaJsonStreamParser` | same, with selection reflected in drain results |
+| `stringify(value, options?)` | `AzaJsonStringifyResult` | selection is not an encoding option |
 
 The async entry preserves those payload shapes while making progress and cancellation explicit:
 
@@ -289,7 +299,7 @@ The async entry preserves those payload shapes while making progress and cancell
 | `repairAsync(input, options)` | `Promise` of the corresponding `repair` result |
 | `findJsonSpanAsync(input, options)` | `Promise` of the corresponding `findJsonSpan` result |
 | `parseManyAsync(input, options)` | async iterator of the corresponding `parseMany` results; invalid options throw at the call |
-| `initAsyncParser(options)` | `AsyncParser`, synchronously |
+| `initAsyncParser(options)` | `AzaJsonAsyncParser`, synchronously |
 
 `options` always holds `execution`; a configured parser holds it instead, and its per-call overrides
 may replace it. `execution` belongs to async configuration and per-call async options. A constructor `signal`
@@ -299,18 +309,18 @@ signals are already aborted at the call, the task reason wins. Operation subscri
 on settlement. `close()` prevents new calls; cancel the task to stop running calls.
 
 ```ts
-type SourcePath = readonly (string | number)[];
-type Position = {
+type AzaJsonSourcePath = readonly (string | number)[];
+type AzaJsonPosition = {
   readonly offset: number;
   readonly unit: "utf16" | "byte";
   readonly chunk?: number;
 };
-type Span = { readonly start: Position; readonly end: Position }; // half-open
-type Match<T> = {
+type AzaJsonSpan = { readonly start: AzaJsonPosition; readonly end: AzaJsonPosition }; // half-open
+type AzaJsonMatch<T> = {
   readonly value: T;
-  readonly path: SourcePath;
+  readonly path: AzaJsonSourcePath;
   readonly valueIndex: number;
-  readonly span: Span;
+  readonly span: AzaJsonSpan;
   readonly selectors: readonly number[];
 };
 ```
@@ -334,28 +344,28 @@ else console.error(r.failure);
 console.log(r.diagnostics.repairs, r.diagnostics.confidence);
 ```
 
+In Rust, enable the `report` Cargo feature and request a report on the parser. The feature alone leaves reporting off.
+
 ```rust
-let p = Parser { diagnostics: DiagnosticsMode::On, ..Parser::default() };
-let r = p.parse(text)?;
-let report = r.diagnostics.expect("requested above");
+use partial_json_repair::{AzaJsonDiagnosticsMode, AzaJsonParser};
+
+let parser = AzaJsonParser { diagnostics: AzaJsonDiagnosticsMode::On, ..Default::default() };
+let result = parser.parse("[1,]").unwrap();
+let report = result.diagnostics.expect("requested above");
+assert!(!report.repairs.is_empty());
 ```
 
-In Rust the configuration IS the parser, and there is no builder: struct-update syntax already means
-"everything I did not write", every field is independently valid, so a `build()` returning `Result`
-would be a call that can never fail. `initParser` exists on the TypeScript side because it validates
-a caller's literal at run time; Rust's types do that at compile time.
+Use struct update syntax to change just the settings you need. Rust checks the field types at compile time. TypeScript's `initParser` validates settings at runtime.
 
-**Reports are selected at run time, not by type.** A `Parser<Reporting>` could make `diagnostics`
-non-optional and remove the `expect` above, and it is rejected because every binding this core feeds
-— native, WASM, the C header — crosses one byte-buffer boundary carrying options as DATA: a
-type-level choice would compile both engines into every artifact and a C header could express
-neither. The cost is stated rather than hidden — a caller who asked for a report still unwraps an
-`Option` the type could have guaranteed. Report-enabled failures also carry diagnostics. Both modes
-use ordinary `Result`; checked recovery remains attached to failures, not successful data.
+The same Rust parser type accepts settings from native code and bindings. `AzaJsonOutcome` carries optional diagnostics on success and failure so a caller can select reporting at runtime. Failure still carries available recovery when reporting is off.
+
+Use `AzaJsonDiagnosticsMode::Off` for ordinary calls. With `report` enabled, `On` describes the result and `All` also audits skipped content. These are opaque values. Inspect them with `reporting()` and `audits()`.
+
+Rust's optional `report.schema` is boxed so enabling schema support does not place its vectors inline in ordinary reports. Field access borrows through the box; use `*details` to move the complete schema report out when a by-value `AzaJsonSchemaReport` is needed.
 
 Use one `diagnostics` feature for repairs, errors, and confidence so callers need not coordinate
 separate report switches. Scan limits, policy checks, refusals and their positions still run when
-reports are off: a default `policy-refused` or `limit-reached` failure carries its `issue` or `at`
+reports are off: a `policy-refused` failure, or `limit-reached` under `failFast`, carries its `issue` or `at`
 with line, column and context.
 
 ### Caller-owned metrics
@@ -364,7 +374,7 @@ with line, column and context.
 always reads a report, so passing `diagnostics` throws `metrics-report` instead of being overridden.
 Every verb given the scope (`parse(text, measured)`, `parseMany`, `repair`, `findJsonSpan`,
 `parseStream(source, measured)`, `createStreamParser(measured)`) accumulates outcome counts and repair counts
-keyed by `RepairKind`; `security.blockedKeys` counts blocked occurrences per dangerous key, dropped
+keyed by `AzaJsonRepairKind`; `security.blockedKeys` counts blocked occurrences per dangerous key, dropped
 or refused with the document under `reject`, one entry per configured key, so it cannot grow with
 the input (a null-prototype record, so `__proto__` is an ordinary entry). `read(reset?)` returns
 detached nested records, and `reset()` begins a new interval without changing an active stream.
@@ -374,6 +384,10 @@ and compaction counts come from the stream scanner's cursor; buffer refusals com
 terminal outcome. Metrics expose no engine counters because automatic routing is intentionally
 invisible. The ordinary parser has no counter owner, and a supported bundler drops the metrics
 module when its export is unused.
+
+Rust's caller-owned `AzaJsonMetrics` records outcomes with requested diagnostics. Repair and blocked-key totals remain exact after `max_diagnostics` omits detail; `entries_complete` describes stored entries, not total-count accuracy. `new`, `default` and `reset` start an empty, complete interval. Blocked-key summary storage has one counter per configured name, never one entry per occurrence.
+
+Rust manual streams collect buffer statistics only after `with_buffer_metrics()`. `buffer_metrics()` then reports current and peak retained input bytes and the number of releases that removed retained input. They include the chunk being drained, which a stream copies into its buffer and releases as roots complete; they exclude recovered values, allocation headroom and caller-held snapshots; they measure carry storage, not process memory. Statistics survive end, failure and close, where current retained bytes become zero.
 
 Set `objectOnly` / `object_only` to accept only object roots. `requiredKeys` / `required_keys`
 also requires every named own key, so inherited JavaScript properties never qualify. Every verb
@@ -396,11 +410,107 @@ Native and WASM adapters preserve behavior, not JavaScript signatures. Reuse con
 batch results to reduce crossings. Define handle lifetime, buffer ownership, release, and typed
 failure before fixing a binary boundary; byte ranges alone do not specify an incremental parser.
 
-### Rust needs more than the same names
+### Names
 
-The Rust crate is not released with the first npm release and has not yet caught up with the
-recorded corpus; the Rust sections below are the contract it
-must meet when it ships, not a description of a published crate.
+One table for both languages; code in either follows it, and nothing else restates it.
+
+**Rule.** Every exported type, trait, interface and derive is `AzaJson` plus its concept
+(`AzaJsonParser`: "Aza's JSON parser"). Functions, values, enum variants, fields and modules keep
+plain names. Why: the brand shows at sight, and a generic noun (`Parser`, `Error`, `Result`) would
+collide with another library's export in the same file; the `Json` part keeps every name readable on
+its own, so there is no exception to remember. The recovered value itself is `AzaJson`, because the
+value IS recovered JSON.
+
+**Verbs** (plain, one canonical name per action; aliases only where an ecosystem standardised one):
+
+| Action | TypeScript | Rust | Aliases |
+|---|---|---|---|
+| recover one value | `parse` | `parse` | |
+| recover every root | `parseMany` | `parse_many` | |
+| repaired JSON text | `repair` | `repair` | |
+| where the JSON is | `findJsonSpan` | `find_json_span` | |
+| encode a value | `stringify` | `stringify` | |
+| first parser that accepts | `tryParsers` | `try_parsers` | |
+| read against a declared shape | `project` | `project`, `project_with(&schema)` | |
+| convert into a serde type | — (no serde) | `parse_typed` | `from_str`, `from_slice`, `from_reader` |
+| stream | `createStreamParser`, `parseStream` | `AzaJsonStreamParser::new`, `parse_stream`, `parse_stream_async` | |
+
+`project` and `parse_typed` are separate verbs on purpose: a type often implements both
+`AzaJsonRecover` and `Deserialize`, and choosing by trait would change defaults, repairs and error
+lists when a derive or feature is added.
+
+`from_str`, `from_slice` and `from_reader` keep serde_json's promise: strict JSON, whole input. A repair, prose or a second value returns `AzaJsonTypedFailure::NotStrict` with the recovered value and the first repair's kind and path, so code that swaps serde_json imports never accepts damaged input silently. `parse_typed` accepts the same input; ask for a report to see what changed. Both allow whitespace, a byte-order mark (UTF-16 and UTF-32 bytes included) and duplicate keys, and turn an unpaired surrogate escape into U+FFFD.
+
+Rust typed readers keep the original I/O error and any available recovery, including completion and requested diagnostics. `from_reader` retains the first recovered value; `records` retains its undelivered record and never repeats records already returned. A failed read never returns an ordinary typed success.
+
+Rust `records` positions are absolute byte offsets in the reader, including requested diagnostics; internal read-block boundaries are not caller-visible chunks. Offset tracking must not retain a history of reads.
+
+**TypeScript types.** Every exported type takes the prefix and keeps its concept:
+`X` → `AzaJsonX` for `AbortedFailure`, `AsyncExecution`, `AsyncFailure`, `AsyncOptions`,
+`AsyncOverrides`, `AsyncParser`, `AsyncRepairFailure`, `AutoExecution`, `BigIntConversionFailure`,
+`ChunkSource`, `CleanupFailure`, `CloseFailure`, `Completed`, `Completion`, `ConfigurationFailure`,
+`CooperativeExecution`, `CustomParser`, `Cut`, `CutKind`, `DangerousKeyPolicy`,
+`DecodedFragmentsFeature`, `Diagnostics`, `DiagnosticsFeature`, `DiagnosticsSettings`,
+`EncodingFailure`, `ErrorKind`, `ExactNumber`, `ExecutionUnavailableFailure`, `FailureKind`, `Fragment`, `Input`,
+`LocationsFeature`, `ManyOutcome`, `Match`, `MetricsParser`, `NonJsonValueFailure`,
+`NumberConversionFailure`, `ParsedStream`, `ParseError`, `ParseFailure`, `ParseMetrics`,
+`ParseOutcome`, `Parser`, `ParserClosedFailure`, `ParserOptions`, `ParserSettings`, `PathSegment`,
+`Position`, `Recovery`, `Repair`, `RepairFailure`, `RepairKind`, `RepairOutcome`, `Reportable`,
+`Reported`, `Result`, `SchedulingFailure`, `Selected`, `SelectFeature`, `SelectorPath`,
+`SelectSettings`, `Shaped`, `SignalFailure`, `SkipFeature`, `Snapshot`, `SnapshotFailure`,
+`SnapshotResult`, `SourceFragment`, `SourceFragmentsFeature`, `SourcePath`, `Span`, `SpanOutcome`,
+`StopSignal`, `StreamFailure`, `StreamItem`, `StreamOnlyOptions`, `StreamOptions`, `StreamParser`,
+`StreamParserOptions`, `StreamSummary`, `StringifyOptions`, `SwitchableRepair`,
+`TryParsersFailure`, `TryParsersOptions`, `ViewFeature`, `ViewMode`, `WorkerExecution`.
+One exception to "keep the concept": `Value` → `AzaJson`, the same name as Rust's value.
+Values (`auto`, `diagnostics`, `LLM_BALANCED`, `ANY`, …) and functions keep their names.
+
+**Rust types.** Concepts shared with TypeScript take the same name as there (`Parser` →
+`AzaJsonParser`, `Diagnostics` → `AzaJsonDiagnostics`, `Value` → `AzaJson`, `Span` → `AzaJsonSpan`, and so on
+for `DangerousKeyPolicy`, `Fragment`, `Match`, `ParseError`, `ParseFailure`, `PathSegment`,
+`Position`, `Repair`, `RepairKind`, `SelectorPath`, `SourcePath`,
+`StreamFailure`, `StreamItem`, `StreamParser`, `StreamSummary`, `StringifyOptions`,
+`SwitchableRepair`, `EncodingFailure`, `ErrorKind`, `Snapshot`, `CustomParser`, `TryParsersFailure`). Rust-only concepts take the prefix the same way: `AsInput`, `Input`, `JsonString` →
+`AzaJsonString`, `Number` → `AzaJsonNumber`, `Object` → `AzaJsonObject`, `Array` → `AzaJsonArray` (a `Vec` with an iterative `Drop`, so a deep value never overflows the stack when released), `Outcome`, `Success`,
+`Failed`, `Counts`, `Scope`, `Unit`, `NonJsonKind`, `Resource`, `ScalarKind`,
+`DiagnosticsMode`, `PathStep`, `StreamEvent`, `Summarized`, `ParsedStream`, `ParsedAsyncStream`,
+`ViewFailure`, `SelectorFailure`, `SelectorField`, `SelectorReason`, `ConversionFailure`,
+`Report`. Rust's `options::Recovery` is the per-kind `recover` switch set, a different concept from
+TypeScript's `Recovery` (data a failure still holds): it becomes `AzaJsonRecoverSwitches`, and the
+failure data (Rust's `RecoveredAs<T>`, with `Recovered` its plain-value form) becomes
+`AzaJsonRecovery<T>` in both languages.
+
+Merged by the generic stream mode (the mode type fixes the item type at compile time):
+
+| Today | Becomes |
+|---|---|
+| `StreamParser`, `SelectedStreamParser`, `FragmentStreamParser`, `ViewedStreamParser`, `ViewedSelectedStreamParser` | `AzaJsonStreamParser<M>` |
+
+Kept as separate types: `AzaJsonSelectedParser` and `AzaJsonFragmentedParser` (from
+`AzaJsonParser::select` and `.fragments()`), because their verbs return matches or fragments instead
+of values, and a runtime setting must not change a return type; and one item alias per mode
+(`AzaJsonStreamItem`, `AzaJsonSelectedStreamItem`, `AzaJsonFragmentStreamItem`), which already name
+each mode's item without a generic.
+
+Mode types: `AzaJsonValues`, `AzaJsonMatches`, `AzaJsonFragments`, `AzaJsonTyped<T>`,
+`AzaJsonProjected`, and `AzaJsonViewed<M>` for a mode plus borrowed views (so `snapshot()` exists only
+there), all implementing the sealed `AzaJsonStreamMode` trait.
+
+No longer public (internal machinery that leaked through `pub mod`): `scan::{Scanner, ScanError,
+ScanErrorKind, Edit, IssueKind, RawIssue, RawRepair, Refused, Spanned, Suspended}`, `chars::Expect`,
+`selector::{Compiled, Label, Placement, Selection}`, `parse::{Reader, SelectedIter}`. `Canonical`
+and `canonical_of` move behind a `conformance` feature that only the conformance runner enables:
+canonical strings carry test markers and must never reach a production caller.
+
+New types, both languages unless marked: `AzaJsonCut`, `AzaJsonCutKind`, `AzaJsonMetrics`,
+`AzaJsonSchema` (TS: the type of a schema value; Rust takes `AzaJson`), `AzaJsonSchemaCache` (Rust: a parser's schema readings), `AzaJsonRecover` (trait and derive; Rust), `AzaJsonPartial<T>`,
+`AzaJsonField<T>`, `AzaJsonPartialValue`, `AzaJsonDeparture`, `AzaJsonUnrecognizedKeyword`, `AzaJsonOperation` and
+`AzaJsonProgress`, `AzaJsonManyOperation`, `AzaJsonCancelled` (Rust; TS keeps its execution strategies), `AzaJsonScratch` (Rust),
+`AzaJsonTryParsersFailure`.
+
+### Rust defaults and opt-in costs
+
+Rust callers get the fastest, leanest implementation for the requested result. Enabling another capability in the same binary must leave ordinary calls just as efficient. Request extra processing explicitly. When a recognized repair is refused, the call still returns the refusal and available recovery with reporting off. Some settings choose how to read ambiguous text. For example, `LeadingZeroNumber` lets `0123` become a number instead of keeping the digits as text.
 
 Rust callers need typed errors, explicit ownership, and optional application-type validation;
 matching JavaScript method names alone does not provide those contracts.
@@ -419,10 +529,9 @@ simple but may materialize more; direct typed recovery can avoid that work only 
 the same repair, duplicate-key, and refusal semantics. Neither control-flow style wins by definition.
 See [Serde's ignored-value interface](https://serde.rs/ignored-any.html).
 
-**Borrow when input lifetime permits; own when the result must outlive it.** A Rust value
-borrows unchanged source slices and owns decoded or repaired content. An explicit owned conversion
-lets callers release input storage. Stream results may own content or retain bounded backing storage;
-the public lifetime must make that cost clear. `Cow<str>` alone cannot represent unpaired surrogates.
+**Borrow while input lives; own results that must outlive it.** Rust values borrow unchanged source slices and own decoded or repaired content; `into_owned()` releases the source dependency. Stream lifetimes must make ownership or bounded backing storage clear. `Cow<str>` cannot preserve lone surrogates.
+
+`parse_typed`, `from_str` and `from_slice` can lend unchanged UTF-8 strings to borrowed fields. A field that needs decoding cannot lend temporary storage: use an owned field, or recover a dynamic value and borrow its decoded content through `AzaJson::deserialize`. A conversion failure keeps that recovered value.
 
 **Malformed input is an expected typed failure, not a reason to panic.** Lints catch some panic
 sites, not stack exhaustion, allocation failure, or every panic in called code. Test malformed
@@ -430,36 +539,66 @@ inputs, depth limits, cleanup, and native boundary behavior; do not call a lint 
 
 ### Rust call sites and ownership
 
-The Rust crate is `partial-json-repair` (`partial_json_repair` in code). The core has no required
-third-party dependencies. Enable `serde` for checked application-type conversion and `async` for
-standard async-stream integration; neither changes the recovered value domain.
+`value.last_leaf()` follows the last item or member value at each level. It returns the scalar itself, or `None` if it reaches an empty container. A chat view can read `view.value.last_leaf().and_then(|v| v.text())` after each feed. This follows visible order, so resolving a duplicate in an earlier slot does not move it to the end. Use `changes()` for updates elsewhere.
+
+Cancelling a stepped Rust operation preserves available root data in `recovered`, or selected nodes in `matches` when selection is active; a selection placeholder is never recovered JSON. Requested diagnostics mark stopped inspection incomplete. Later-value inspection can pause at scanner checkpoints, with or without reports, while retaining the first root's projection state without copying its value. Quoted decoding, numeric and bare-word extent scanning, decimal and radix conversion, line lookahead, depth-limited container skips and container boundaries also pause over already available input; cancellation retains decoded value prefixes without finalizing numeric prefixes. Numeric conversion caches decoded source across pauses and builds full spelling only for an exact value or requested repair edit. Radix carry propagation and decimal output share one resumable arithmetic implementation with direct parsing. Async value sources and previews use scanner checkpoints within a received chunk, retaining that chunk without pulling more input on a work pause. Bare-word checkpoints retain unbanked source instead of decoding the same prefix repeatedly; their retained bounds count malformed-byte replacements as decoded units. Owned repair output from source edits or malformed UTF-8 pauses during planning, sizing and writing, including selected matches and host transports; cancellation retains decoded values and original paths rather than unfinished repaired text. Borrowed UTF-8 validation, other decoding and terminal projection metadata still have indivisible work, and so does each scalar of clean text the default parse route reads: it pauses between values, and one string or number is a single linear pass of the same kind as validation.
+
+Rust selected `parse_many` projects match metadata and copies requested reports only as each item is requested. Cancellation preserves undelivered selected nodes with source completion and an incomplete requested report; nodes already returned are not repeated.
+
+The Rust crate is `partial-json-repair` (`partial_json_repair` in code). Defaults favor speed and low resource use per operation. The default `std` feature includes optimized readers and their dependencies. Set `default-features = false` for `no_std` with `alloc`. Enable `serde` for checked application-type conversion and `async` for standard async streams.
 
 ```rust
+use partial_json_repair::AzaJsonParser;
+
 let value = partial_json_repair::parse(input)?.value; // shipped defaults, no setup
 let owned = value.into_owned();
-let parser = Parser { exact_numbers: true, ..Parser::default() };
+let parser = AzaJsonParser { exact_numbers: true, ..AzaJsonParser::default() };
 let value = parser.parse(input)?.value;
-let order: Order = value.deserialize()?; // optional serde feature; validation can fail
+let order: Order = value.deserialize()?.value; // serde feature, .replaced lists replacement paths
 ```
 
-Every verb exists twice: as a `Parser` method, and as a free function of the SAME name reading the
-shipped defaults. D2 gives the common task no setup, D3 keeps one action from answering to two
-names, and the free function is D4's shortcut — it removes setup and nothing else.
+Call `parse` for the defaults or `AzaJsonParser::parse` for configured recovery. Both return a document on success.
 
-`Value<'a>` represents null, booleans, numbers, lossless strings, arrays, ordered objects, and
-explicitly enabled undefined. `Number<'a>` distinguishes ordinary floating point from exact
+Rust calls by job. A free function uses the defaults, the method of the same name on a configured parser its settings. The feature stands in brackets.
+
+| Job | Call | Gives |
+| --- | --- | --- |
+| Read one value | `parse` | `AzaJsonDocument` with its completion |
+| Read every value of a text | `parse_many` | An iterator of outcomes, each value read when it is asked for |
+| Get clean JSON text | `repair` | The source itself where nothing had to change |
+| Locate a value in prose | `find_json_span` | Its extent |
+| Fill a struct from a damaged reply | `parse_typed` [`serde`] | The struct and the paths of replaced text. A cut value is a failure that carries what was recovered |
+| Replace serde_json | `from_str`, `from_slice`, `from_reader`, `to_string`, `to_vec`, `to_writer`, their `_pretty` forms, `to_value` [`serde`] | Strict JSON only. `NotStrict` carries the recovered value |
+| Learn what a struct left out | `parse_typed_listing_unread` [`unread`] | The struct and each member it has no field for, with path and source |
+| Read records of a log | `records` [`serde`, `std`] | Each record converted alone, with the offset behind it |
+| Read one field | `select(…)?.get` [`select`] | `AzaJsonGot`: the value's source text, unread, or recovery's answer. `value()` gives the value of either |
+| Find every match | `query`, or `for_each_match` to collect nothing [`select`] | Values of one document, whose paths are built when read, or the recovering `parse_many` |
+| Show a reply while it arrives | `AzaJsonStreamParser::viewed`, then `view`, `open_view` or `changes` after each `feed` | The current reading, or only what the chunk changed |
+| Pass long text on while it arrives | `select(…)?.fragments()?`, or `source_fragments` for the original spelling [`select`] | `Start`, `Data` and `End` of each selected scalar |
+| Read a source of chunks | `parse_stream`, `read_chunks` for a reader, `parse_stream_async` [`async`] | Values as they complete |
+| Steer recovery by a schema | `#[derive(AzaJsonRecover)]` and `project`, or a JSON Schema [`derive`, `schema`] | Values shaped as the schema says, with what departs from it listed |
+| Update a stored object | `merge_objects`, `merge_objects_with` [`merge`] | JSON text: stored order kept, new values win, the rest copied |
+| Change a value | `AzaJsonEditable` [`edit`] | A value to insert into, remove from and write back |
+| Build a value | `AzaJsonBuilder`, `AzaJsonDocument::array` and `object` | A document |
+| Describe unknown data | `AzaJsonShape` [`shape`], `record_shape` [`record-shape`] | Counts per path and a JSON Schema, or one fingerprint per record |
+| Stop a long read half way | `AzaJsonParser::operation`, then `step` until it is done; an iterator of `parse_many` steps too | Bounded work per step. Cancelling keeps what was read |
+
+`AzaJsonDocument::root()` returns an `AzaJson<'_>` view of null, booleans, numbers, lossless strings, arrays, ordered objects, or
+explicitly enabled undefined. `AzaJsonNumber<'a>` distinguishes ordinary floating point from exact
 tokens. Deserializing preserves that distinction: an exact number reaches the narrowest integer that
 holds it, and a magnitude no double can hold reaches a text field as its digits rather than becoming
-infinity. `JsonString<'a>` carries recovered strings, repaired text and diagnostic context; it exposes
+infinity. `AzaJsonString<'a>` carries recovered strings, repaired text and diagnostic context; it exposes
 checked `as_str()` and lossless `code_units()`. Object lookup accepts text or code units, so a lone surrogate key remains addressable.
 `into_owned()` releases the result's dependency on source storage. Public wrappers hide storage
 layout; they do not expose a particular hash table or string encoding as a permanent contract.
 
-Borrow unchanged one-shot input through `Input<'a>` conversions from `&str`, `&[u8]`, or `&[u16]`.
-Rust text and UTF-8 bytes use byte positions; explicit UTF-16 input uses code-unit positions.
-Stream chunks implement `AsInput`: strings, byte and UTF-16 slices or buffers borrow their existing
-storage. Use `Input` when successive chunks have different representations. Custom transport
-wrappers implement `as_input(&self) -> Input<'_>` without decoding or copying their contents.
+Borrow unchanged one-shot input through `AzaJsonInput<'a>` conversions from `&str`, `&[u8]`, or `&AzaJsonUtf16`.
+UTF-16 is converted once into `AzaJsonUtf16` (`AzaJsonUtf16::new(&units)`), which the caller owns and every verb borrows, lazy ones included: the scanner reads one alphabet, and lone surrogates survive.
+Rust text and UTF-8 bytes use byte positions; UTF-16 input uses code-unit positions.
+Stream chunks implement `AzaJsonAsChunk` and lend an `AzaJsonChunk` with strings, byte and UTF-16 slices or buffers, raw, because a surrogate pair may straddle two chunks. `feed` copies each chunk
+into the stream buffer once, so the drain holds no borrow of the caller's chunk and positions stay
+contiguous across chunks. Use `AzaJsonChunk` when successive chunks have different representations. Custom transport
+wrappers implement `as_input(&self) -> AzaJsonChunk<'_>` without decoding or copying their contents.
 Streaming results are owned. A manual `feed` drain borrows the stream mutably, preventing another
 feed while active; a borrowed view likewise prevents mutation until that view is released.
 
@@ -468,9 +607,25 @@ iterator; `parse_stream_async`, behind the `async` feature, accepts a standard f
 returns a `Stream` of typed results without choosing an executor. It is a sibling verb rather than an
 `async` module because `async` is a keyword: a module of that name is only reachable as `r#async`,
 a wart every call site would pay. Preserve the source error type as a generic parameter.
+
+Reading a JSON Lines file in Rust: map it into memory (the `memmap2` crate) and call `parse_many` on the mapped bytes. That is the cheapest route and keeps memory flat at any file size, since the page cache holds the bytes; reading the file into a `String` or `Vec` first costs a few percent more work and memory equal to the file. A source that is not a file (a socket, a pipe) goes through `parse_stream(read_chunks(reader))`: memory stays flat too, at about 1.7 times the work of the mapped read.
 Drop stops parser-owned work; callers needing asynchronous source cleanup explicitly await `close` —
 in Rust `into_source` hands the source back for that, since no `Drop` can await.
 The same drain core serves synchronous, asynchronous, and manual callers.
+
+Rust source failures carry `AzaJsonRecovery` with the recovered value and its completion metadata, plus requested diagnostics on the failed outcome. A disconnect must not hide which node was cut or how its prefix was repaired; completed roots are not repeated.
+
+Cancelled Rust operations carry `completion` beside `recovered` or selected `matches`, even without diagnostics. It describes the requested root, including when cancellation stops inspection of later roots or production of repaired text.
+
+Rust manual source-fragment streams support `with_summary()`. The summary counts source occurrences, including replaced duplicates, without changing their original spelling or reading ahead; closing or abandoning a drain does not invent a terminal summary.
+
+The optional Rust `preview` feature provides `with_previews()` on ordinary source streams. Preview events revise the current root; completed results still arrive once. The same cursor scans bounded slices within large chunks, and asynchronous polling yields between slices without choosing an executor. With `std`, previews coalesce by elapsed time between deliveries; without a host clock they use geometrically spaced input checkpoints. Synchronous sources flush received progress before the next potentially blocking read; asynchronous sources flush when that read returns `Pending`. Iterator previews own their data so they can be held; they copy current content. Use the existing borrowed `open_view` when data need not outlive the current parser borrow. A screen that redraws only what one chunk changed calls `changes()` on a viewed stream after each `feed`: each `AzaJsonChange` carries its `path()` and is `Whole`, `Added`, `Text` (with the text that was added) or `Closed`, and none of them walks or copies what was told before.
+
+For ready-to-render Rust streams, use `STREAMING_PREVIEW.parse_stream(source)` or `STREAMING_PREVIEW.parse_stream_async(source)`: they select automatic delivery and `…` on unfinished strings. Ordinary `with_previews()` keeps source text unmarked unless the parser explicitly sets `cut_suffix`. `AzaJsonPreviewEvent::Preview` carries the root index and a `Result` containing `AzaJsonRecovery` or its standing refusal; `Item` carries the ordinary completed result or source failure.
+
+Rust `cut_suffix` uses `AzaJsonString`: set ordinary text with `"marker".into()` or preserve arbitrary UTF-16 with `Vec<u16>.into()`. Open text nodes borrow the same lossless marker type; read `code_units()` when a marker contains lone surrogates. Repair output escapes those units instead of replacing or refusing them.
+
+For Rust push sources, call `with_previews()` on `AzaJsonStreamParser`, or use `STREAMING_PREVIEW.stream_parser()`, then consume each `feed` and `end` drain. An unread input suffix is abandoned when its drain is dropped. Add `with_summary()` to receive the final account as `AzaJsonPreviewEvent::Summary`; previews do not count as completed roots.
 
 Call `with_summary()` on a Rust stream to append its completion account. Source iteration or manual
 `feed`/`end` drains yield `StreamEvent::Item(result)`, then one `StreamEvent::Summary(StreamSummary)`
@@ -530,9 +685,7 @@ ultimately reaches TypeScript. Forced native selection tries every applicable na
 returns the typed load, permission, ABI, initialization, or capability cause. One configured parser
 or stream keeps its selected engine until it closes.
 
-Which engine ran is never a field on a success. P3 rules that only the route differs, so a fallback
-must be invisible in the data — reporting which engine ran would contradict it and would let callers
-branch on something we promise is not observable.
+A fallback within a call must preserve its result. Success therefore carries no engine identifier.
 
 An automatic engine may decline a capability before consuming input. Once a stream starts, keep
 one authoritative state; do not switch engines by silently rescanning its consumed prefix.
@@ -541,7 +694,7 @@ Measure startup, conversion, output construction, steady-state calls, and retain
 ## Failure and diagnostic vocabulary
 
 `src/types.ts` owns the published declarations. Every outcome a
-caller branches on is a tagged name from a closed set, never prose: `RepairKind`, `ErrorKind`, and
+caller branches on is a tagged name from a closed set, never prose: `AzaJsonRepairKind`, `AzaJsonErrorKind`, and
 the `Failure` kinds. English belongs to a formatter at the edge, because a caller branching on
 wording breaks when the wording improves. Each union maps one-for-one onto a Rust `enum`.
 
@@ -578,8 +731,7 @@ Its requested report still describes that candidate's repairs after later candid
 | `no-json-found` | none | Provide a candidate; null is a successful value. |
 | `no-match` | expected object kind, required own keys, optional first compatible object | Change the filter or inspect the recovered candidate. |
 | `policy-refused` | source issue, optional recovery | Inspect recovery or change the requested policy. |
-| `limit-reached` | resource, configured limit, source position when known, optional recovery | Change the bound or request less retained output. |
-| `unsupported-encoding` | encoding name | Decode that encoding before parsing. |
+| `limit-reached` | resource, configured limit, source position when known, optional recovery | Only with `failFast` or a set `maxErrors`: raise the bound or drop `failFast`. |
 | `invalid-source` | invalid iterator, reader, or chunk shape, optional unfinished recovery | Inspect recovery and supply the documented source interface. |
 | `source-failed` | original cause, optional unfinished recovery | Repair or retry the source; completed results are not repeated. |
 | `aborted` | original reason, optional recovery | Inspect recovery; treat the operation as stopped, not complete. |
@@ -587,10 +739,10 @@ Its requested report still describes that candidate's repairs after later candid
 | `stream-closed` | none | Create a parser for a new stream. |
 | `parser-closed` | none | Create a new parser; this one was released by `close()`. |
 | `async-parser`, `acceptance-failed`, `result-inspection-failed`, `parsers-exhausted` | `parserIndex` for the first three, plus `cause` for the middle two; only `attempts` for the last (`tryParsers`) | Pass synchronous parsers, fix the `isResult` check, or add a parser for the format. |
-| `non-json-value` | value kind and path (`stringify` only) | Correct the value before encoding; `stringify` returns no partial text. |
+| `non-json-value` | value kind and path (`stringify` under `failFast`; otherwise a `replaced` entry) | Correct the value before encoding, or drop `failFast` to have it written as `null` and listed. |
 | `overflow`, `underflow`, `inexact` | none (`toNumber`) | Keep the exact number, or pass `allowRounding` when `inexact` is acceptable. |
 | `not-integer`, `digits-exceeded` | `digits` and `maxDigits` for the second (`toBigInt`) | Keep the exact number or raise `maxDigits`. |
-| `cycle`, `accessor`, `invalid-value` | `path`, plus the thrown `cause` for `invalid-value` (`stringify`) | Remove a cycle, accessor, or unsupported value before encoding. |
+| `cycle`, `accessor`, `invalid-value` | `path`, plus the thrown `cause` for `invalid-value` (`stringify` under `failFast`; otherwise a `replaced` entry) | Remove the cycle, accessor, or unsupported value before encoding, or drop `failFast`. |
 | `non-scalar-selection` | selected path | Select scalar contents when requesting fragments. |
 
 An independent cleanup failure accompanies an earlier failure as `cleanupFailure`; it never replaces
@@ -619,13 +771,12 @@ map; a field set to `undefined` is not supplied and keeps the configured value. 
   JavaScript extensions, and broken-input repair. The presets are `LLM_BALANCED` (the default),
   `LLM_FULL`, `STRICT`, and `COMPAT`. The default enables `allowJavaScript` to recover useful literal
   and non-decimal forms. `repair` fails exactly when `parse` fails: a recovered value with no JSON
-  spelling is written as `null` in place and reported as `js-literal`. Read `docs/MIGRATION.md` before
+  spelling is written as `null` in place and reported as `non-json-literal`. Read `docs/MIGRATION.md` before
   replacing a legacy preset with diagnostics-off defaults.
 - `recover` overrides a single repair kind, winning over whichever flag would otherwise decide it,
   in both directions: switch on a recovery the preset leaves off, or switch off one it allows. It
   exists because one flag decides a family — a caller whose model never truncates cannot decline
-  truncation-healing while keeping comma and bracket repair. Off means what it means for a flag, so
-  the value is unchanged and only the verdict and the report move. Validate each key against the
+  truncation-healing while keeping comma and bracket repair. Disabling a recognized repair changes the verdict and preserves available recovery. Disabling a guess can change the value. With `leading-zero-number` off, `0123` stays text. With `guessed-string-end` off, an ambiguous line break can stay in the string. Validate each key against the
   repair kinds and each value as a boolean, naming the offending key rather than the object. Kinds
   no flag governs are switchable too; `dangerous-key` is not, because `onDangerousKey` governs it.
 - Refusing `duplicate-key` declines the `JSON.parse` fast path, because that path collapses a
@@ -652,15 +803,36 @@ map; a field set to `undefined` is not supplied and keeps the configured value. 
   not yet shown a mark of data (a quoted token, a colon, a second value) stops the scan only once it
   shows one or is accepted, and a candidate rejected as prose takes its errors with it: detection
   must not depend on which repairs are enabled. `diagnostics({ maxEntries })` caps the entries
-  each report retains, per root, without stopping recovery. Both default to 1000; their effects differ.
-- Keep the published `maxBuffer`, `maxDepth`, and `maxScalar` defaults. `maxBuffer` binds streams only and counts scanner-owned
-  input carry in original units, not a borrowed active chunk; depth counts nested containers, including
-  skipped ones. `maxScalar` also bounds an unfinished top-level bare token while candidacy is undecided.
-- `maxRetained` bounds stream-owned recovered content, including selected values pending finality;
-  its default is `maxBuffer`. Charge one unit per value and container entry, plus UTF-16 code units
+  each report retains, per root, without stopping recovery; it defaults to 1 000 000 and is what bounds a
+  report's memory. `maxErrors` has no limit by default: a stop is a caller's choice, any negative
+  value or `Infinity` also means none, and `STRICT` sets 1. Schema departures never count toward it and never stop anything.
+- **Limits never fail a call by default.** `maxDepth`, `maxScalar`, `maxBuffer` and `maxRetained` are
+  unset by default. Unset, each runs at an internal cap set far above what real input reaches, so it
+  only stops runaway growth and corrupt state; each cap's value and reason sit beside it in the code.
+  Reaching the cap, or the caller's value, skips the part past it, reports it (`depth-cut`,
+  `scalar-cut`, `replay-cut`, `retained-cut`, with its path) and recovery continues with the rest. A
+  caller's value replaces the cap: lower to protect their own code, higher, or any negative value
+  (`-1`; `Infinity` too) to remove it at their own risk; `null` means unset. A negative value is the
+  spelling JSON options can carry; Rust's limits are `NonZeroUsize`, where `NonZeroUsize::MAX`
+  removes the cap. The text caps (`maxBuffer`, `maxRetained`, `maxScalar`) are 2^29 units, the
+  largest string Node holds, so no text a host string carries reaches them; `maxDepth` is 512, far
+  above real JSON and well inside the ~3 000 levels Node's `structuredClone` (the worker route)
+  survives.
+  `failFast` (off; `STRICT` sets it) makes reaching any limit end the call as `limit-reached` with the
+  recovered data.
+- `maxBuffer` binds streams only and counts scanner-owned input carry in original units, not a
+  borrowed active chunk; depth counts nested containers, including skipped ones. `maxScalar` also
+  bounds an unfinished top-level bare token while candidacy is undecided.
+- `maxRetained` bounds stream-owned recovered content, including selected values pending finality.
+  A member that does not fit the room left is dropped whole (`retained-cut`, with its path) and read
+  on unbuilt, so later members still recover: `{"big":"…","done":true}` keeps `done`. A member
+  closed whole counts everything it holds on every route, so reporting on or off gives one answer. A
+  token longer than the whole bound is consumed without retaining the excess; it must not stop recovery of later members or records. Only `failFast` turns a storage cut into a terminal `limit-reached` failure.
+  Charge one unit per value and container entry, plus UTF-16 code units
   in strings and keys and characters in exact-number tokens, numbers still being read, or retained
   repaired text. These are
-  logical units, not allocator bytes. Delivered values and caller-held snapshots are excluded.
+  logical units, not allocator bytes. In Rust the source text of an open root is released with what
+  it was read into, except where a report or locations are asked for, which need it. Delivered values and caller-held snapshots are excluded.
   Whole-input calls do not enforce `maxBuffer` or `maxRetained`; callers must bound their input separately.
 - `exactNumbers: false`, no selection, no skip, `summary: false`, and no locations are the defaults.
   Passing a `select` value requests selection, even when its path list is empty.
@@ -680,7 +852,7 @@ map; a field set to `undefined` is not supplied and keeps the configured value. 
   shorter than one slice finishes before its first checkpoint, and text `parseAsync` or
   `repairAsync` hands to `JSON.parse` (see `builtinParsers`) is read in one unsliced call.
 - `select(paths, { occurrences: true })` permits delivery before ancestor finality; output records
-  source occurrences even when later duplicate ancestors replace them. It defaults to false.
+  source occurrences even when later duplicate ancestors replace them. It defaults to false. In Rust, call `occurrences()` on the selected parser to preserve those occurrences through whole-input verbs and its streams; a stream-only call changes only that stream.
 - Keep `onDangerousKey: "keep"`, `customDangerousKeys`, and `nullPrototype: false`; `drop` removes
   only matching members, while `reject` refuses their containing object without erasing unrelated recovery.
 - `builtinParsers` (default `true`) lets whole input reach the host's `JSON.parse` where that is
@@ -696,10 +868,10 @@ map; a field set to `undefined` is not supplied and keeps the configured value. 
   the literal. It is off by default because a caller cannot tell an appended marker from source
   text; `cut` already says where the value ended.
 
-`Diagnostics` contains repairs, errors, their total counts, `entriesComplete`, `scanComplete`,
+`AzaJsonDiagnostics` contains repairs, errors, their total counts, `entriesComplete`, `scanComplete`,
 `scope`, and confidence. Count and score all issues in the requested scope even when entry storage
 is capped. `entriesComplete: false` does not mean scanning stopped; `scanComplete: false` does.
-Confidence uses the shared repair-penalty table, not just retained entries, and is not a probability.
+Confidence uses the shared repair-penalty table, not just retained entries, and is not a probability. Compute its product from counts grouped by ascending penalty, independently of event order and entry storage; this can change floating-point rounding from a sequential event fold. Rust reports expose exact `repairs_by_kind` totals instead of an uncapped kind history.
 `laterValues` lists the source span of each value after the one `parse`, `repair` or `findJsonSpan`
 returned: what `parseMany` with the same options would deliver next. Verbs that deliver every value
 leave it empty. It holds at most `maxEntries` spans (`entriesComplete: false` past that), and the scan
@@ -757,6 +929,10 @@ An automaton is a candidate, not evidence that recursive wildcards are free.
 
 Use `ANY_DEPTH` when a field's ancestors are unknown; use fixed paths when they are known.
 
+`keyMatch({ contains | prefix | suffix: text })` matches an object member whose decoded key passes, so `select([[ANY_DEPTH, keyMatch({ suffix: "Id" })]])` finds every `...Id` member with its path, never a string value that spells it; a `skip` path may end in one. `valueMatch({ equals | contains | prefix | suffix: text })` ends a path and matches a completed scalar whose text passes: strings by decoded text, numbers, booleans and null by their JavaScript spelling (`String(value)`). A value-matched path never matches a container, and never shows an unfinished scalar or streams its fragments before it completes, because a prefix could still fail the test. Both are imported functions, so an app that selects exact keys ships no text matching; each serialises to its plain spelling (`{ contains }`, `{ value: { equals } }`) for workers. `skip` paths cannot end in a `valueMatch`.
+
+`indexRange({ from?, to? })` matches the array elements from `from` up to, not including, `to`, so `select([["rows", indexRange({ from: 1 })]])` takes every row after the first. `from` omitted starts at the first element, `to` omitted runs to the end. It never matches an object member, and a `skip` path cannot end in one because removing elements would shift the rest. It is imported like the text tests. Rust: `AzaJsonPathSegment::Slice { from, to }`.
+
 ### What selection does to each verb
 
 **`select` yields matches. It does not hand back a trimmed copy of the document.** Every value it
@@ -789,7 +965,12 @@ Per verb:
 - Overlapping matches remain distinct. Returned mutable values must not alias another match or
   parser state; copying overlapping output is part of the work explicitly requested by those selectors.
 - **Final matches may need retention until their ancestors close.** A later duplicate `items`
-  member can replace every previously observed match beneath it. Explicit source-occurrence mode
+  member can replace every previously observed match beneath it. In Rust, under the default
+  `AzaJsonDuplicateKeys::Keep`, a selected read answers what reading the whole value and then
+  the path answers: a fixed-key step (`a`, `..a`) reads the last repeat, as `get` does, while
+  `*`, a key pattern and `..` itself enumerate every repeat, so a match under an earlier repeat
+  stays when an enumerating selector reaches it. Rust `query` with a lone `..a` searches the bytes
+  for the key without building the value, so it lists every repeat. Explicit source-occurrence mode
   can release matches earlier, but those matches need not belong to the final recovered object.
   A large selected scalar still requires storage unless scalar fragments are requested.
 - The live view follows the same selection, so a UI can track one part of a large document. It
@@ -804,6 +985,7 @@ whole-source auditing is a separate opt-in. State that coverage with the report.
 Requested syntax and key policies still apply to the whole candidate. Report scope changes which
 explanations are collected, not whether an unselected policy violation is accepted. Validation may
 therefore scan skipped contents without constructing their values.
+A selected read by default proves only what its matches depend on: string and bracket structure everywhere, and full grammar in every root that holds a match. Damage confined to a root with no match is neither checked nor reported, so it yields no failure item; auditing skipped content checks it.
 Scanning delimiters does not imply that every skipped scalar was decoded, converted, or audited;
 do not report numeric-conversion loss where no conversion took place.
 
@@ -840,6 +1022,21 @@ Live views do not inherently require a TypeScript scanner; boundary cost depends
 Options change requested work without multiplying action names. Verify that disabled features
 do not perform their optional work; an attractive option surface is not evidence of this property.
 
+### Shape of unknown input
+
+`shape(input, options?)` tells a caller (often an agent) what JSON holds before they write a selector. It summarises exactly the values `parseMany` delivers with the same options (a failure's recovered value included), holding one value at a time. For every path it gives how often it occurred, its types (`undefined` counts where a recovered JavaScript `undefined` sits), and the length ranges of its strings (UTF-16 units) and arrays; array elements fold into one `items` path, and every value in the input folds into one summary, so a JSONL file reads as one record shape. Recovery, policy and limits are `parse`'s, so damaged or cut input is summarised as far as it reads and `complete` says whether every value ended.
+
+```ts
+import { shape } from "partial-json-repair";
+
+const summary = shape('{"id":1,"tags":["a","bc"]}\n{"id":2}');
+// summary.values === 2; summary.shape.keys?.id?.count === 2; summary.shape.keys?.tags?.items?.stringLength?.max === 2
+```
+
+`maxPaths` (default 256, about a screen; `null` means the default and `Infinity` none) bounds the distinct paths so the answer fits where the caller reads it. A value whose path would pass it is counted in `omitted` once with everything inside it, and the pass still reads the whole input. Every parse option applies as it does to `parseMany`: `select` summarises the selected values, root filters the roots they keep.
+
+With the `diagnostics` option the summary also carries `damage`: the repairs and refusals over every summarised value, and the lowest `confidence` of any of them (the minimum, because a product would decay with the record count and the worst record is the one to retry). Without it there is no `damage` and no report cost. `shapeAccumulator({ maxPaths? })` summarises values as they arrive, for a stream or a log read in chunks: `add` each item of `parseStream` (or of `parseManyAsync`) and read `summary()`, which equals `shape` over the whole text; each value can be released once added. It is its own import, so a stream caller ships no whole-input reader. Rust: `AzaJsonShape::new(max_paths)` and `add(&item)` do the same for `parse_many` and stream items. `mergeShapes(summaries, { maxPaths? })` folds summaries from separate calls (shards, files, pieces of a stream) into the summary one call over all of them gives, `values`, `complete` and `damage` included. `shapeToJsonSchema(shape)` writes what was seen as a JSON Schema: `type` lists every type met at a path and `required` the keys present in every object there. It writes no length or count constraints, because a sample's lengths are no rule and would refuse the next record. Each is its own import, so an app that only summarises ships neither.
+
 ### What we deliberately do not build
 
 - **A mandatory token visitor.** Ordinary callers should not assemble tokens. Selected scalar
@@ -863,9 +1060,9 @@ Two different jobs live here, and treating them as one is the mistake to avoid:
 
 ### Values as they finish
 
-Chunk boundaries do not frame JSONL records. `parseStream` uses the same root detection as `parseMany`, so `[1]\n[2]` yields two arrays; a root with no mark of data is held until the next root or the end of input shows it stands alone, so the last one arrives at the end. JSONL whose lines may be cut off needs complete-line framing followed by `parse` per line, because a line cut inside a string otherwise continues into the next.
+Chunk boundaries do not frame JSONL records. `parseStream` uses the same root detection as `parseMany`, so `[1]\n[2]` yields two arrays; a root with no mark of data is held until the next root or the end of input shows it stands alone, so the last one arrives at the end. JSONL whose lines may be cut off needs complete-line framing followed by `parse` per line, because a line cut inside a string otherwise continues into the next. Rust `records` does that framing itself: when a value is still open and the next line is a JSON object on its own, that line starts the next record.
 
-Default iteration yields ordinary `Result<T, StreamFailure<T>>` items. Root-local policy refusal
+Default iteration yields ordinary `AzaJsonResult<T, AzaJsonStreamFailure<T>>` items. Root-local policy refusal
 yields a failed result and permits the next root; limits, invalid input, source failure, and abort
 are terminal. A source with no recognized root yields `no-json-found` once; an unmatched selector
 over recognized roots does not. Never return partial recovery as a successful item.
@@ -897,7 +1094,7 @@ for await (const item of parseStream(chunks, { select: select([["id"]]), summary
 ### HTTP frameworks and native streams
 
 Read original request bytes, never through a framework's JSON body parser. `request.text()` can
-erase an unsupported encoding marker before recovery sees it. For an already bounded whole request,
+decode a UTF-16 or UTF-32 body as UTF-8 and garble it before recovery sees it. For an already bounded whole request,
 recover asynchronously and use checked serialization to keep exact digits:
 
 ```ts
@@ -1014,16 +1211,11 @@ It returns a typed result containing `undefined` before a root is available, oth
 `{ value, valueIndex, complete, cut }`. A refused or stopped root returns a failed result
 with any snapshot under `failure.recovered`. A recovered null is not absence. `cut` is present
 exactly when `complete` is false: `path` (keys and indexes from the root), `kind` (`string`,
-`number`, `missing` or `between`) and, when the source left a token unfinished, `text`. Mid-stream
-a number or word still arriving is held back, so its item is `missing` with its characters in
-`text`. `complete` is root finality, not source exhaustion.
+`number`, `missing`, `discarded`, `between` or `literal`) and, when the source left a token unfinished, `text`. Mid-stream a number or word still arriving is held back: its item is `missing` with its characters in `text`, or `discarded` without text when a storage bound discarded that spelling. `complete` is root finality, not source exhaustion.
 Retain only the current root for views; a delivered root is released when the next root begins,
 unless the caller holds a detached snapshot. No hidden stream history is promised.
 
-**The caller pulls a view when it is about to draw; the parser never pushes one.** A model emits
-tokens far faster than a screen paints, and the two rates have nothing to do with each other, so
-producing a view per chunk does work for frames nobody ever draws. Pulling makes the cost per frame
-instead of per token.
+**A plain view is pulled when the caller is about to draw; requested automatic previews are coalesced through ordinary iteration.** A model can emit tokens faster than a screen paints, so producing a view per source chunk wastes copies and consumer work. Both routes must preserve demand rather than queue a snapshot for every token.
 
 Which view, declared once when the stream parser is built — the same rule as the report, and for the
 same reason: the choice changes what the parser does internally and cannot flip mid-stream.
@@ -1036,15 +1228,42 @@ same reason: the choice changes what the parser does internally and cannot flip 
   checks, but does not guarantee the rendering cost.
 - **owned** — a full copy the caller may keep and modify. Cost is the whole tree, every time; never
   reused between pulls, because the caller may have modified the previous one.
+- **unfrozen sharing** — pass `view: unfrozenSharedView` to share completed branches without freezing them. Open containers are still copied, so later input preserves held snapshots; callers MUST keep shared branches read-only. This changes caller-write protection only, never recovery, dangerous-key handling, limits or cancellation. Use `{ ...STREAMING_PREVIEW, view: unfrozenSharedView }` for marked previews or override `NETWORK_PREVIEW` the same way. Ordinary parsing already skips freezing; this option removes only requested shared-view protection.
+- **live inspection** — pass `view: liveView` and read `current()`, or use `LIVE_PREVIEW` for ordinary push/pull updates tagged `kind: "live"`. Containers follow parser progress; scalar values and completion metadata describe the reading when taken. Lazy read-only proxies prevent writes, including through nested properties and descriptors, without copying or freezing the value tree. Growing strings remain visible. Each accessed container needs a cached proxy and reads pass through traps; use stable snapshots when retaining past states or relying on changed-branch identities. Live inspection exposes no `snapshot()` method; cut paths, failed recovery, cancellation and source cleanup keep their ordinary meanings. These proxies are for same-thread reading, not structured cloning; use `ownedView` when transferring a snapshot.
 - **borrowed** — Rust can express a scoped borrow. A JavaScript callback cannot prevent retaining
   its argument or mutating a nested object. Do not expose an unprotected live tree there; a shared
   protected snapshot or enforced read-only view must preserve parser state. Rust alone exposes
-  `view()` as a borrow tied to the parser; feeding requires that borrow to end.
+  `view()` as a borrow tied to the parser; feeding requires that borrow to end. A failed view is an
+  `AzaJsonViewFailure` with the `failure` and what is `recovered` so far; `detach()` returns
+  the failure with that value in it, to keep.
 
 **What is still arriving is reported beside the value.** By default, nothing is appended to mark
 incompleteness: the snapshot's `cut` identifies the unfinished path so a renderer can show it without
 changing the recovered content. An explicit `cutSuffix` adds the caller's chosen marker to cut
 strings; `cut` remains available to distinguish that marker from source content.
+
+For ready-to-render values through the normal stream API, pass `STREAMING_PREVIEW` to `createStreamParser`, or spread it into `parseStream` options. It enables shared snapshots and `cutSuffix: true`: strings show received content before their closing quote, already marked with `…`, so the renderer needs no path lookup or string processing. The marker disappears when that string closes, even while its parent remains open; completion metadata stays available. No separate recovery call is required. Default calls preserve source text without a marker.
+
+The preset delivers revisable previews through the ordinary iteration as `{ kind: "preview", outcome }`; `outcome` uses the normal `{ ok, value }` or `{ ok, failure }` envelope, with completion metadata and refused or stopped recovery. A preview is distinct from a completed value, so it must not be accumulated as another root. Pull streams coalesce updates across ready chunks and deliver available progress while awaiting input, including within one large chunk, without caller polling; push streams deliver previews as their feeds are consumed. Default streams still deliver only their requested values, fragments and summary. Preview cadence is automatic; snapshots retain their existing copying cost for open containers, so preview delivery alone does not provide changed-content network transfer.
+
+A preview may have `complete: true` when its closing delimiter has arrived but lookahead still holds its delivery. Render that available root immediately; only an ordinary root outcome counts as completed-value delivery. Later context may still revise a held candidate.
+
+A view, preview or stopped recovery shows an open string's most likely reading: bytes the parser is still judging (a quote of the other kind, a raw line break, comma or closer that may end the string, a CR before its LF) appear as text, because most input is closer to correct JSON than not. Later input revises that reading when it proves the bytes were structure, so treat each reading as a replacement. Fragments never revise delivered text: they withhold judged bytes until the input decides.
+
+Scanner checkpoints, host cooperation and publication have different jobs: checkpoints bound resumable work, host yields let callbacks run, and publication asks the consumer to process new state. Streaming and already-available input must use bounded cooperative work without publishing every checkpoint or source chunk. Provide ready presets for real-time UI use and network publication, with independently configurable work budgets and publication intervals. Defaults must work without tuning; coalesce pending previews, respect demand, and measure copying, scheduling, throughput and latency across the whole call before choosing their values. Network publication must not delay completed values, failures or cancellation.
+
+Pass `pacing: streamPacing({ workMilliseconds, publicationMilliseconds })` to tune a stream. Import `streamPacing` from the package; it validates and captures the settings once, keeping configuration code out of consumers that use only defaults. `workMilliseconds` is a positive finite active-work budget between host yields; `publicationMilliseconds` is a nonnegative finite interval between requested previews. Omitted or null fields use defaults. Publication settings do nothing unless previews are requested; neither setting changes scanner slices, recovered content or completed-value delivery. Concurrent operations share host time and honor the smallest active work budget, so a throughput-oriented stream cannot override another active stream's responsiveness request. These are scheduling targets, not hard real-time guarantees: an indivisible host operation can overrun them.
+
+Publication timers must preserve requested intervals across native rounding and delay limits; a timer clamp must never turn a long interval into rapid updates. Manual synchronous feeds flush requested previews as their drains are consumed; cooperative work budgets apply to the asynchronous pull driver.
+
+| Preset | Caller job | Host-work target | Preview interval |
+| --- | --- | --- | --- |
+| `STREAMING_PREVIEW` | Show growing strings in a UI, marking unfinished text with `…`. | 3 ms | 4 ms |
+| `NETWORK_PREVIEW` | Publish less frequent snapshots, preserving unmarked source text and completion metadata. | 3 ms | 32 ms |
+
+Both presets deliver the first useful preview promptly and completed results immediately. The network preset reduces intermediate serialization and consumer work; it does not select a transport or encode changed-content messages. A larger host-work budget is available through `streamPacing`, but a slower publication interval alone is no reason to delay cancellation and other requests. Full snapshots still copy open containers; the work target cannot bound an indivisible native copy or the caller's rendering work.
+
+Rust's `preview` feature offers the same UI and unmarked network presets. With `std`, `.with_pacing(AzaJsonStreamPacing { work_microseconds, publication })` separates a positive work budget from the publication `Duration`. For asynchronous network input, use `NETWORK_PREVIEW.parse_stream_async(source).with_timer(tokio::time::sleep)`: the application supplies its runtime's cancellable sleep future, and the library owns at most one pending wait. Completed results and source failures bypass that wait; dropping the stream cancels it, and `into_source()` returns a producer that needs asynchronous shutdown. Without a timer, previews flush before waiting for more input; without a clock, checkpoint-based cooperation and geometrically spaced snapshots remain available.
 
 A string snapshot shows recovered content available so far; requested diagnostics identify any
 reinterpretation. Hold incomplete escapes rather than invent missing digits. Do not show unfinished
@@ -1062,8 +1281,11 @@ snapshot, as the whole parse refuses it.
 
 #### What changed since you last looked
 
-Compare shared branch identities between retained snapshots. Do not expose a separate change-path
-API: it would need per-observer history, and cursor movement does not identify every changed branch.
+In TypeScript compare shared branch identities between retained snapshots: an unchanged branch is the
+same object. A Rust view is borrowed and has no such identities, so there call `changes()` on the stream
+after each `feed`: it tells the text a string gained, each new member or item, and each container that
+closed since the last call. Damage read another way can change what was shown before; the call then
+tells the whole value again, so applying every change always gives the current view.
 
 ### Going at the consumer's pace
 
@@ -1072,7 +1294,10 @@ API: it would need per-observer history, and cursor movement does not identify e
 - `feed(chunk)` returns a lazy iterator, not an eager result array. A later `feed`, `end` or
   `snapshot` first finishes an unread drain into a held queue; the next iteration read delivers the
   held items first, so every value is delivered exactly once. Held items count toward `maxRetained`;
-  past it the stream ends with `limit-reached` / `unread` after every held item.
+  past it the oldest unread items are dropped and reported, so an unread stream cannot grow memory
+  without bound. One non-terminal `{ ok: false, failure: { kind: "unread-dropped", count, limit } }`
+  stands where they would have been, and the stream goes on; a fragment occurrence goes whole, its
+  later pieces through its `end` with it, because a lone later piece would be wrong text; under `failFast` the stream ends with `limit-reached` / `unread` after every held item.
 - Retain a supplied byte view unchanged until its drain finishes. Breaking that drain closes the
   manual parser and releases its pending input; resuming requires a new parser, not an implicit replay.
 - Check cancellation before delivering another buffered result. Request `return()` or `cancel()`
@@ -1082,6 +1307,10 @@ API: it would need per-observer history, and cursor movement does not identify e
   diagnostics, snapshots, selected pending values, or caller-retained results. Describe each category's
   release condition; do not advertise a total-memory bound supplied by only one category.
   Raw text retained for quote replay counts even after it leaves the scanner window.
+  Only two things grow that carry: the replay a doubtful quote or line break inside a string keeps
+  until a later quote decides it, and a top-level bare token still undecided. Past the bound the
+  first is decided as content, which keeps every character of the string and gives up only the
+  reading that the string ended there (`replay-cut`); the second is dropped whole (`scalar-cut`).
 
 ### Selected scalar fragments
 
@@ -1092,7 +1321,8 @@ candidates buffer until their recovered type and spelling settle. Use source-tex
 when those candidates must leave without retaining their complete spelling. Fragments are
 a selection setting, so they cannot be requested without one; a whole-input verb refuses them with
 `fragments-stream`. They imply source-occurrence delivery, and cannot request final matches or live snapshots at the same
-time. Selecting a container in this mode yields `non-scalar-selection`; select its scalar children.
+time. A selected container yields `non-scalar-selection` and nothing of its own; scalars selected
+inside it are still delivered, so one selector may name both.
 
 Each successful decoded-content result contains one fragment with `kind: "start" | "data" | "end"`:
 `start` supplies an occurrence ID, root index, path,
@@ -1156,6 +1386,246 @@ outputs; unsupported capabilities require fallback or a typed refusal when the c
 engine. A TypeScript live-view path is a valid baseline, not a proven universal winner or an
 excuse to run a second scanner over the same stream.
 
+## Transferring repaired values
+
+Use `encodeUpdateBytes(readings, onFailure, options?)` when a network body needs bytes directly. The required handler receives backend failures locally; recovered data remains transferable. The returned async iterator owns encoder cleanup, including early exit and a pending source read. A throwing handler stops transmission and releases the source. The optional signal has the same meaning as on `encodeUpdates`.
+
+For Fetch handlers, wrap the bytes with `ReadableStream.from`: `new Response(ReadableStream.from(encodeUpdateBytes(readings, onFailure)))`. In Node, import `ReadableStream` from `node:stream/web`; a Hono handler returns the response directly. Node HTTP pipelines use `pipeline(Readable.from(encodeUpdateBytes(readings, onFailure)), response)`. These native bridges own network backpressure and cancellation; no manual result filtering, byte queue or framework-specific codec is needed. Use `application/octet-stream` for the response body, and pass `response.body` directly to `decodeUpdates` on the client.
+
+Do not pass an async iterator directly to Node 24.22.2's `Response`: cancelling a pending read can throw an uncaught closed-stream error in its native body adapter. The Web-stream bridge above preserves cancellation on that runtime; it also avoids relying on the async-iterator body extension.
+
+Create the source inside each request handler; share immutable rules, never an active iterator. `openSource` and `openReadings` below stand for the application's per-request producer, and `onFailure` handles failures on the server. Await or catch a Node pipeline's promise, including expected client disconnects.
+
+| Server | Body integration |
+| --- | --- |
+| Native Bun | A `Bun.serve` fetch handler returns `updateResponse(openSource(request), request.signal)`. |
+| Elysia | A route returns `updateResponse(openSource(request), request.signal)` using its `request` context field. |
+| Hono | A route returns `updateResponse(openSource(c.req.raw), c.req.raw.signal)`. |
+| Fastify | A route uses `reply.type("application/octet-stream").send(Readable.from(encodeUpdateBytes(openReadings(request), onFailure)))`. |
+| Native Node HTTP | Use `pipeline(Readable.from(encodeUpdateBytes(openReadings(request), onFailure)), response)`. |
+
+```ts
+import { ReadableStream } from "node:stream/web";
+import { encodeUpdateBytes, parseStream, NETWORK_PREVIEW } from "partial-json-repair";
+import type { AzaJsonChunkSource } from "partial-json-repair";
+
+export function updateResponse(source: AzaJsonChunkSource, signal: AbortSignal) {
+  const readings = parseStream(source, { ...NETWORK_PREVIEW, signal });
+  const bytes = encodeUpdateBytes(readings, failure => console.error(failure), { signal });
+  // Node and DOM declarations disagree on BYOB reader types; this native bridge emits only bytes.
+  const body = ReadableStream.from(bytes) as globalThis.ReadableStream<Uint8Array>;
+  return new Response(body, {
+    headers: { "content-type": "application/octet-stream" },
+  });
+}
+```
+
+`encodeUpdates(parseStream(source, NETWORK_PREVIEW))` yields typed local results whose successful values are UTF-8 wire bytes. Send those bytes through the application's transport. Only repaired values cross the wire: parser errors, repair diagnostics, source positions, summaries and completion metadata stay on the backend, with no option to transfer them. Handle failed encoder results locally; an input failure's available recovered value can still produce a subsequent wire update. The parsed source's outcomes and reports remain unchanged.
+
+`decodeUpdates(response.body)` accepts the same text/byte source shapes as `parseStream` and yields protected, stable values. Use them directly for rendering; held readings remain unchanged, so copying every update is unnecessary. Treat previews as replacement readings for the current display. Both calls accept `{ signal }`; omitted or null settings use defaults. Consume failed outcomes and call `close()` in `finally`; separately close a parsed source when its cleanup acknowledgement matters.
+
+```ts
+import { decodeUpdates, encodeUpdates, parseStream, NETWORK_PREVIEW } from "partial-json-repair";
+import type { AzaJsonChunkSource } from "partial-json-repair";
+
+export async function* responseBytes(source: AzaJsonChunkSource) {
+  const parsed = parseStream(source, NETWORK_PREVIEW);
+  const encoded = encodeUpdates(parsed);
+  try {
+    for await (const packet of encoded) {
+      if (packet.ok) yield packet.value;
+      else console.error(packet.failure); // Backend only; send no error packet to the client.
+    }
+  } finally { await encoded.close(); await parsed.close(); }
+}
+
+export async function receiveValues(body: AzaJsonChunkSource) {
+  const received = decodeUpdates(body);
+  try {
+    for await (const result of received) {
+      if (result.ok) console.log(result.value); // Replace the displayed reading.
+      else console.error(result.failure); // A local receipt or transport failure.
+    }
+  } finally { await received.close(); }
+}
+```
+
+Receipt applies each ordered frame before publication and preserves held readings. An incomplete, repeated or out-of-order frame fails with `invalid-transfer-value`; failures retain the last fully applied reading as `failure.lastUpdate?.value`. This describes transport progress, not whether the original JSON source completed. Exact-number values, undefined, non-finite numbers and lone surrogates keep their existing meanings; no ordinary JSON serialization is applied to recovered values themselves.
+
+Every transfer must send only changed content, including corrections within values; unchanged content must not be retransmitted. Source completion alone does not repeat a value. Changed object member order remains observable in the received record, including when no field value changed.
+
+The wire header identifies the protocol independently of the package version. Only one wire version is supported; unsupported headers fail before any update is applied. Unreleased formats may be replaced without compatibility support; compatibility applies only to formats in prior published releases. Operations use compact tuples and relative paths, retaining only the preceding path so repeated nested updates do not resend ancestor keys. Keep a stream's frames together and in order; paths and sequence numbers are local to that stream.
+
+With Rust's separate `transfer-encode` feature, `encode_updates(readings)` takes an iterator of owned `AzaJson` values and yields UTF-8 packets for the same receiver. Supply recovered or normalized values after handling their source outcomes locally; errors and reports are not wire input. The encoder takes ownership of its source and retains only the preceding reading. Dropping it stops consumption and releases that state; consuming it to the end releases the source and emits the terminal frame. Equal readings produce no repeated update.
+
+Rust's separate `transfer-decode` feature provides `decode_updates(source)` for an iterator of `Result<Chunk, SourceError>` chunks implementing `AsRef<[u8]>`. Call `read()` to borrow each applied value; the borrow prevents advancing while that view is in use. Request `snapshot()` only when a reading must survive later reads. Values preserve UTF-16 text, exact numbers, aliases, cycles, sparse array extents and object member order through typed accessors. Failed receipt exposes the original source cause or an invalid-frame reason together with `last_update`; no partially applied frame becomes visible. Dropping the receiver releases its source, pending bytes and applied graph; a terminal frame releases the source while keeping the final value available.
+
+## Normalizing recovered readings
+
+`normalize(rule, reading)` transforms a recovered `{ value, cut? }` without changing it. Declare `fields` for an object, `items` for an array, or `{}` for an unchanged value; no kind tag is needed. Use `from: "heading"` for one source key or `from: ["title", "heading"]` for ordered alternatives. Nested paths use segment arrays, such as `from: [["payload", "title"]]`; dots in string keys stay literal. Use the same immutable rule object for every update; its own fields and conversion settings are captured once. Value rules choose the first present source path, including null, false, zero and empty text. Object rules merge declared fields from matching sources; array rules merge current candidates by index. Missing fields stay absent, and later corrections retract fields rather than retaining stale earlier output. Paths are relative to the current source; omission or null means the canonical field name, or the current value for a root or array item. `[[]]` explicitly selects the current value. Wrapper priority precedes alias priority. A preferred source of the wrong shape is preserved with a `wrong-shape` entry, including a null wrapper. Explicit kind tags remain accepted and must agree with the rule's fields.
+
+The result has `present`, `value`, canonical `pending` records, `open` paths, `changes` with source paths, and the original `sourceCut` when present. Each pending record has a `path` and `state`: `open` means usable content that may change, and `withheld` means an unfinished source token or deferred conversion that is not usable yet. `open` is the path-only view, computed when inspected. These are local normalization facts, not parser success or validation. Check `present` before consuming a root; undefined can also be actual data. Source content stays in the original reading. Output owns selected containers, so later live updates cannot change a held result. Change order is unspecified.
+
+Pass a normalized result directly to another `normalize` call to reuse a mapping in stages. Canonical `pending` records carry completion and token eligibility through renamed or duplicated fields and copied containers; `sourceCut` remains in the original input coordinates. A path-only `open` input describes growing usable content but cannot identify provisional source numbers. Passing only `.value` discards completion and is appropriate only for data already known to be complete.
+
+Use `first: [rule, ...]` when alternatives need different conversions. It tries rules in order and stops at the first present value whose own shape or conversion succeeds. Null, false, zero and empty text remain present values. If every available alternative fails, its first source value remains available with issues; nested field issues do not reject an otherwise usable object. Use `collect: [rule, ...]` to gather usable values in order, optionally followed by `convert: "mean"` or another conversion chain. Missing or unusable branches do not become array entries; their issues remain inspectable. A collection can aggregate completed inputs while other inputs are still arriving, and marks that result open. Alternatives and collections select from the current scope unless their own `from` selects another container. Reuse the same child rule in several declarations; no preparation or per-update rule rebuilding is needed.
+
+Inside a field, an alternative without `from` reads that field's canonical name. Setting `from` on `first` or `collect` selects the child's current input instead. Collection `open` paths use accepted output indexes, so later item conversions still recognize growing strings; scalar aggregates carry only the scalar's open path.
+
+Object fields can explicitly select a scalar's current value with `from: [[]]` or an array member with an indexed path. For example, `{ fields: { text: { from: [[]] } } }` maps `"hello"` to `{ text: "hello" }`. Without a mapped field or pending conversion, a source of the wrong shape remains available with its issue. Use `first` to combine an ordinary object mapping with this scalar form.
+
+Read shared outer metadata with `from: { root: "locale" }` or a nested root path such as `from: { root: ["metadata", "locale"] }`. Root means the reading passed to this call, before wrapper selection. `from: ["locale", { root: "locale" }]` prefers the current item's locale, then the shared one. A root alternative is read once at its declared priority, retains its actual source path, and preserves growing or withheld completion. It never inserts missing parent containers.
+
+For list-or-singleton input, reuse one `itemRule` with `{ from: "rows", first: [{ items: itemRule }, { collect: [itemRule] }] }`. An existing array maps its items; a singleton becomes one mapped item. Explicit field selection keeps missing input absent, and present zero, false, empty text and null remain data.
+
+Use `{ kind: "split", separator: "," }` or `separator: [",", ";"]` to turn text into a list. Separators are literal, with declaration order breaking ties; no regular-expression syntax is interpreted. Empty pieces and whitespace are preserved, so trim items explicitly if wanted. An empty separator string splits UTF-16 code units; separator lists require nonempty strings, and an empty list keeps the whole text as one item. Growing input keeps its final item open while earlier delimited items can feed later conversions. Multiple multi-character alternatives and splits of joined mutable inputs conservatively keep every item open because later input can change earlier boundaries.
+
+An open path can name a withheld value that is absent from `.value`. Later normalization preserves and remaps that path without inserting placeholder data. A present alias still wins over a withheld candidate; actual own `undefined` remains present data.
+
+Use `{ kind: "within", min: 0, max: 1 }` before scaling a fractional source. The inclusive check keeps eligible numbers unchanged and reports `out-of-range` otherwise; it does not clamp them. In `first`, a later branch can interpret another declared scale; in `collect`, an ineligible source contributes no value. If every branch fails, the original selected value remains available with its issues. Numeric strings require an explicit preceding `number` conversion, and growing numeric strings still wait for completion.
+
+Explicit `number` conversion reads the whole completed string, including surrounding layout, leading plus or zeros, leading or trailing decimal points, exponents, hexadecimal/binary/octal prefixes and digit separators. For example, `"+2"`, `".5"`, `"2."`, `"0x10"` and `"1_000"` convert without caller-side cleanup. It keeps negative zero and uses exact numbers for magnitudes or integers that a double would change. Empty, unfinished or mixed text remains available with `number-syntax`; conversion never accepts just a numeric prefix. Source recovery remains unchanged.
+
+Use `convert: "entries"` to turn a record's own enumerable data properties into `[key, value]` pairs, then map them with ordinary `items` rules and indexed selectors. Each key is complete; its value keeps the source's growing or withheld completion. Arrays and accessor properties are not converted. `convert: "string"` renders explicit scalar values, preserving exact-number digits and negative zero; it never turns a container into `[object Object]`. Compose pair selection with `collect` and `join` when a display needs `key: value` text, and keep container values structured instead.
+
+Use imported `json` in `convert: json` to recover structured content encoded inside a string. Growing strings use streaming recovery, so unfinished numeric tokens stay withheld while partial text remains available. Finished strings use whole-input recovery; non-string values pass through unchanged. Inner completion follows the decoded paths through later normalization. A refused decode records `conversion-failed` with reason `json` and its typed `cause`, retaining available recovery. Ordinary normalization does not import the decoder or a parser.
+
+Argument-free conversions are `"number"`, `"mean"`, `"trim"` and `"lowercase"`; their `{ kind: ... }` forms also work. Use one `{ kind, ...settings }` object for a configured conversion, or an ordered list for a chain. Configured steps are `lookup` with an exact string-keyed scalar table, `scale` with source and target endpoint pairs, `clamp`, `round` with `nearest`/`floor`/`ceil`, and `join` with a separator. Text cleanup is explicit: `trim` removes outer whitespace and `lowercase` applies locale-independent case conversion. Ordinary fields preserve prose, code, whitespace and case. Numeric strings must spell JSON numbers; exact magnitudes stay exact, and arithmetic refuses an inexact exact-number conversion. A failed chain preserves the original selected value and reports `conversion-failed` with its reason. Text joins and cleanup may show growing text; a numeric or lookup step still waits for completion. A calculated number from a partial collection can feed later arithmetic while retaining its open marker; incomplete source numeric tokens remain withheld. Invalid rules throw a configuration TypeError before the reading is accessed; recursive rules that revisit the same source preserve that source and report `rule-cycle`.
+
+```ts
+import { normalize, parse } from "partial-json-repair";
+import type { AzaJsonNormalizationRule } from "partial-json-repair";
+
+const rule: AzaJsonNormalizationRule = {
+  from: ["payload", []],
+  fields: {
+    title: { from: ["title", "heading"] },
+    score: { convert: "number" },
+  },
+};
+const recovered = parse('{"payload":{"heading":"Hello","score":"12"}}');
+if (recovered.ok) {
+  const normalized = normalize(rule, recovered);
+  if (normalized.present) console.log(normalized.value); // { title: "Hello", score: 12 }
+}
+```
+
+For transfer, yield `{ ok: true, value: normalized.value }` for each present reading to `encodeUpdates`. Keep `changes`, `open`, source outcomes and errors in backend handling; none belongs in the transferred value. When a source fails, normalize its available `failure.recovered` separately without labeling that source successful.
+
+Use the same rules with `parse`, `parseAsync`, stream readings, or another normalized result. Run conversions that depend on token completion before value-only transfer: a received string alone cannot reveal whether its source quote has closed. Receipt promises applied value updates, not source completion. Pure field remapping after receipt remains possible; do not treat omitted completion metadata as evidence that received source content is complete.
+
+Rust's optional `normalize` feature exposes the same `normalize` verb for field and array mappings. Borrow an `AzaJsonNormalizationRule` with `Value`, `Fields`, `Items`, `Convert`, `First` or `Collect` shape and explicit `Current`/`Root` source paths; pass a successful parser outcome, stream snapshot, available `AzaJsonRecovery`, complete `AzaJson` value or prior `AzaJsonNormalized` by reference. Output owns its values and canonical pending paths; `value: None` means absent, while `Some(AzaJson::Undefined)` remains actual data. Rule links borrow their children, so deep mappings introduce no recursive configuration ownership.
+
+`Convert` takes an ordered slice of explicit conversion steps; a failed chain retains its original selected value with a typed `ConversionFailed` reason. `Number`, `String`, `Trim` and `Lowercase` handle scalar conversion and cleanup. Growing numeric strings and unfinished arrays awaiting a mean remain withheld. `Mean` accepts finite numeric arrays; an exact-number leaf must have an exactly equal finite double representation, otherwise the original array survives with `InexactNumber`.
+
+`First` tries rules lazily, accepts an otherwise usable object despite its child-field issues, and keeps the first failed source if no alternative works. `Collect { rules, convert }` gathers usable mappings in declaration order, omits rejected branches while retaining their issues, and applies explicit conversions to the collected array. Partial means remain usable and open as more contributors arrive; failed aggregate conversion preserves the collected array.
+
+Enable Rust's separate `normalize-json` feature and import `JSON` as a conversion step to recover JSON-encoded fields. Growing strings use unfinished stream recovery; finished strings use ordinary parsing. Structured values pass through unchanged. Decoded completion follows canonical output paths, and each affected change's `json` report retains decoded cuts, limits or a typed failure; failed recovery data belongs to the normalized value rather than a second retained tree. Other conversions still preserve their original selected source on failure.
+
+Rust conversion chains also accept `Round`, `Floor` and `Ceil`. `Round` uses ties toward positive infinity, matching JavaScript rather than Rust's away-from-zero tie rule; all three preserve negative zero and reject non-finite or inexact arithmetic input without discarding its source.
+
+Use `AzaJsonNormalizationBounds::new(min, max)` for finite ordered inclusive bounds and `AzaJsonNormalizationScale::new([from_start, from_end], [to_start, to_end])` for finite endpoints with distinct source endpoints. These constructors return a typed error for invalid configuration; scale intervals may descend. `Within(bounds)` rejects out-of-range contributors before later conversions, `Clamp(bounds)` restricts a value to those bounds, and `Scale(scale)` maps it linearly. Failed chains preserve their original selected source. Reuse these validated configurations across readings.
+
+`Join(&separator)` borrows an `AzaJsonString` separator, joins an array of strings, and preserves an existing string. Non-string items fail the chain without discarding its original source. Joined output preserves lone surrogates and carries one open root while any contributor is unfinished; later numeric conversion withholds that unfinished joined text until its source completes.
+
+`Entries` converts a record into `[key, value]` pairs. Canonical array-index keys appear first in ascending order, followed by other keys in source order, matching JavaScript property enumeration; the original Rust object keeps its source order. Each entry key is complete, while its value retains the original member's completion under `[entry_index, 1]`.
+
+Declare literal splitting with `AzaJsonNormalizationSplit::new([",", ";"])`, then borrow it in `Split(&declaration)`. The earliest match wins, with declaration order breaking ties. A single empty separator splits UTF-16 code units, including surrogate halves; an empty list keeps the text as one part, while mixed empty alternatives return `InvalidSeparator`. Finished pieces may feed later mappings while the final growing piece stays open. Contextual lowercase, joins and multiple separators containing longer alternatives keep all pieces open because later text can revise their boundaries.
+
+Declare an exact string-keyed domain table with `AzaJsonNormalizationLookup::new([("yes", true), ("no", false)])` and borrow it in `Lookup(&table)`. Cleanup remains explicit; unfinished names stay withheld, and an unknown name preserves the selected source with `UnmappedValue`. Replacements use `AzaJsonNormalizationLiteral`: strings, numbers, booleans or explicit `Null`, including false, zero and empty text. Strings and ordinary numeric literals infer their scalar forms; exact-number replacements accept `AzaJsonNumber::Exact`. Containers and undefined cannot be replacements. Keys and text values can borrow independent owners; output always owns its data.
+
+## Typed recovery
+
+Recovery says what the bytes hold. Projection reads that recovered value against a shape the caller
+declares. Conversion builds the caller's own value. They stay separate so a caller can always tell
+what the input said from what a schema or their own code made of it.
+
+**A schema is a map, not a law.** It steers recovery: which fields a partial lists, which union
+branch it shows, which opt-in schema repair fits. It never refuses input, never fails or withholds a
+value because the input breaks it, and never enforces value constraints (lengths, ranges, patterns,
+counts, uniqueness): a model that ignores its schema still gets its value recovered, with the
+mismatches reported. A caller who wants enforcement runs a validator of their choice on the result.
+
+**Shapes.** A JSON Schema of any draft, an OpenAPI or Gemini schema object, any mix of them, in
+TypeScript a Standard JSON Schema object (Zod, ArkType, Valibot), and in Rust a type with
+`#[derive(AzaJsonRecover)]`. Each is read into one forgiving reading for every dialect, cached per
+schema so repeated calls pay nothing; callers pass their schema as is and never compile it. It reads what shapes a value (`type` in
+any case, `nullable`, `properties`, `required`, `additionalProperties`, tuple `items` or `prefixItems`,
+`items`, `enum`, `const`, `anyOf`, `oneOf`, `allOf`, local `$ref` through `$defs` or `definitions`) and
+ignores the rest. Keyword and type names are read the way people and models misspell them: case,
+`_` and `-` are ignored (`anyof`, `additional_properties`), common aliases resolve (`props`, `defs`,
+`$def`, `min`/`max`, `maxProps`, `minLen`), and so do type names (`int`, `long`, `float`, `double`,
+`str`, `text`, `bool`, `list`, `dict`, `map`, `none`, `nil`). No schema is refused. Keywords it does not
+recognize, `$ref`s it cannot resolve and `$ref` loops that read no input are listed as unrecognized,
+as information about the schema; the rest still applies. The order of `unrecognized` entries is unspecified; each names its location by `pointer`.
+
+**While input arrives**, every field is `absent`, `growing` (strings and arrays) or `done`. Numbers,
+booleans and null are never shown until complete, so a partial never shows `12` that becomes `123`.
+`null` is `done(null)`, never `absent`: missing and null stay different. `done` means this
+occurrence is complete, not final: a later duplicate key, a dropped member or a refused object can
+still change it, and each such change is reported. Final membership exists only when the input ends.
+For `anyOf`/`oneOf` the partial shows the first branch, in declaration order, that the current
+members fit; it may switch while its object is open.
+
+**At the end**, the outcome is exactly `parse`'s: the recovered value, its completion, span and
+report. Every place the value departs from the shape (a missing required field, a wrong type, a value
+outside `enum`/`const`, no fitting or several `oneOf` branches, a member a `false` schema allows) is a
+recovery error of its own kind, listed in the report's `departures` with its value path and value
+index, when a report is requested. A departure has no source position, so it never sits among the
+source-located `errors` and never counts toward `maxErrors`; it never fails, withholds or alters the
+value: a caller who wants to retry a garbled reply reads `departures`. A caller-declared default
+fills only a field that is still absent at the end, and the outcome lists every defaulted path, so a
+default never looks like input. Converting into a Rust type that cannot hold the value (a missing
+field without a default, a cut value) is a conversion failure that keeps the recovered value.
+
+**Schema repairs** are switchable recovery kinds that typed projection applies, each listed in the
+report's `fits` with its value path and counted in `confidence`: `schema-key-alias` (an unknown key
+equal to exactly one field after case and `_`/`-` folding), `schema-key-typo` (an unknown key of four
+or more characters one edit from exactly one field), `schema-number-cast` (a string spelling a plain
+JSON number, to a field that wants a number and no string), `schema-extra-key` (drop a member the
+shape forbids: `additionalProperties: false` or a closed type), `schema-candidate` (of several roots,
+the first in source order that fits, when the first does not). All are on by default except
+`schema-key-typo`: a typo match can put a value in a field the input never named (`prize` into
+`price`). A field the input already spelled is never a match target, and two candidates match
+nothing. Plain `parse` and `repair` never use them, and a build that never projects compiles none of it.
+
+**Streaming hints** shape what a partial shows: `x-atomic: true` hides a value until it is complete
+(a URL or id useless half-written), and `x-gate: ["kind"]` hides an object until those members are
+complete (a tag that decides how the rest renders). Derived types write them with
+`#[recover(atomic)]` and `#[recover(gate)]`.
+
+**TypeScript** has two calls, each its own import, so an app ships only the walk it uses. Both take
+the schema itself: a JSON Schema object, or a Standard JSON Schema object (Zod, ArkType,
+Valibot), read through its input schema so partials show what the model wrote before any transform.
+Nothing is compiled by the caller. A configured parser keeps the reading of each schema object it is given, so a renderer projecting every chunk reads one schema once (treat a schema as immutable once passed to a parser); a call without a parser keeps nothing and reads the schema per call. `project(schema, input, options?)` or `project(schema, input, parser, overrides?)` returns `parse`'s outcome after the schema
+repairs, with `fits`, `departures` and `unrecognized` (what the schema held that steered nothing) in
+the report. When a refusal retains a value, report how that value fits and preserve the original failure. Projection accepts `parse`'s options except `select`. `projectPartial(schema,
+snapshot, parser?)` takes a stream snapshot or an outcome and returns the `AzaJsonPartialValue` a screen
+should show. The package never runs a validator: enforcement is the caller's choice, so pass
+`outcome.value` to theirs (a Standard Schema's `validate`, for one).
+
+```ts
+import { createStreamParser, ownedView, project, projectPartial } from "partial-json-repair";
+
+const schema = { type: "object", properties: { title: { type: "string" } } };
+const done = project(schema, '{"Title":"Hi"}'); // schema-key-alias: { title: "Hi" }
+const stream = createStreamParser({ view: ownedView });
+for (const _ of stream.feed('{"title":"Hel')) {
+  // values completed by this chunk
+}
+const shown = stream.snapshot();
+if (shown.ok && shown.value !== undefined) {
+  const partial = projectPartial(schema, shown.value); // title: { kind: "string", text: "Hel" }
+}
+```
+
+**Rust** takes the schema as a value too: `project_with(&schema, input)` and `project_partial(&schema, &value, cut)` on a parser, with `schema_of::<T>()` giving a derived type's schema; a parser keeps the readings of the schemas it was given (`schemas`), so projecting every chunk reads one schema once, while free functions keep nothing. A screen that redraws only what a chunk changed calls `partial_changes(&reading)` on a viewed stream after each `feed`, with the schema held by `read_schema`: each `AzaJsonPartialChange` carries the `node` to draw, its `path()` and, for a string that got longer, the text `added`. The node is the value that changed, or the one around it that the change can show, hide or read by another branch (`x-gate`, `x-atomic`, `anyOf`, `oneOf`). `project::<T>` (derived types) and `project_with` are distinct
+from serde conversion, `parse_typed::<T: Deserialize>`: projection gives partials, schema repairs and
+every departure from the shape; serde runs the caller's `Deserialize` and stops at its first error. A conversion failure
+carries the recovered `AzaJson` value beside the serde error. Typed projection returns `AzaJsonSuccess<AzaJsonConverted<T>>`: `value.value` holds the application value and `value.replaced` lists lone-surrogate replacement paths, independently of requested diagnostics; `fail_fast` refuses those conversions. Serde's `flatten`, internally tagged and
+untagged enums buffer through serde's private content type, which loses 128-bit integers and exact
+numbers; such types should derive `AzaJsonRecover`.
+
 ## Inputs
 
 One-shot input is `string | Uint8Array`. Streams produce chunks of those types; transports need
@@ -1179,14 +1649,15 @@ reach another engine unless the measured complete path justifies that conversion
 
 - **Remove a leading UTF-8 BOM from repaired output.** Requested diagnostics report `bom-removed`
   at zero confidence cost; otherwise successful repaired text could still be refused by `JSON.parse`.
-- **Refuse UTF-16 and UTF-32 BOMs with `unsupported-encoding`.** Recognize the longest mark first;
-  do not mistake UTF-32 for UTF-16 or guess an unmarked encoding from arbitrary bytes.
+- **Decode UTF-16 and UTF-32 input marked by a BOM.** Recognize the longest mark first; do not mistake
+  UTF-32 for UTF-16 or guess an unmarked encoding from arbitrary bytes. Positions stay in original
+  byte units, and the mark is reported as a `bom-removed` repair at offset 0.
 - Recognize a BOM only at the start of the logical source, allowing its bytes to span chunks;
   a later U+FEFF inside a string is data, not another encoding declaration.
-- **Replace malformed UTF-8 with U+FFFD using the Encoding Standard's decoding rules.** Requested
+- **Recover malformed UTF-8 with each package's cheapest replacement, while preserving byte provenance and useful surrounding content.** Rust replaces each malformed byte with `?` in the decoded text. This preserves byte positions and allows in-place replacement in owned storage. Borrowed input may require a copy. TypeScript uses the platform decoder's U+FFFD. Preserve surrounding content and report positions in the caller's input units. Requested
   diagnostics report `invalid-utf8` at the original bytes. The replacement is a recovery, not a
-  refusal, so the value succeeds; it fails only when the errors it counts exhaust `maxErrors`, and
-  then as `limit-reached` for `errors` with recovery attached. A genuine encoded U+FFFD is not a
+  refusal, so the value succeeds; it fails only when the errors it counts exhaust a set `maxErrors`, and
+  then as `limit-reached` for `errors` with recovery attached. A genuine encoded U+FFFD or `?` in the input is not a
   repair.
 - **A stream may mix text and byte chunks.** A position identifies the source chunk and its local
   offset in that chunk's units. Keep an incomplete UTF-8 tail across empty chunks; a nonempty text
@@ -1199,9 +1670,7 @@ reach another engine unless the measured complete path justifies that conversion
 character. Rust's `String` cannot hold that at all — it is not a limitation of any parser, it is
 what the type is.
 
-P3 requires preserving that value across engines. Rust can represent its code units without using
-`String`; use an internal lossless representation and a checked conversion when a caller needs
-`str`. Replacing it only on the Rust path would change the answer, even if a report mentions it.
+Preserve the original code units, including lone surrogates. Check representability when a caller needs `str`.
 The same issue applies to object keys, where replacement could merge previously distinct members.
 
 This is a representation choice, not an impossibility: `serde_json` documents accepting unpaired
@@ -1212,8 +1681,7 @@ See [the byte-deserializer contract](https://docs.rs/serde_json/latest/serde_jso
 
 - Objects, arrays, strings, numbers, booleans and null, with lossless representations where a host's
   ordinary type cannot preserve the required value.
-- A key given twice keeps the last value, matching `JSON.parse`; requested diagnostics report the
-  duplicate so callers can inspect the overwritten source member.
+- Repeated keys in TypeScript use last-value-wins replacement at the first position, matching native `JSON.parse` without retaining duplicate history; requested diagnostics identify overwrites. Rust keeps every member as written by default (`AzaJsonDuplicateKeys::Keep`: no check or index while reading, and nothing the input spelled is lost); `get` answers the last member of a name, iteration yields every member in source order, and stringify writes them as read. `AzaJsonDuplicateKeys::Resolve` gives the TypeScript answer and its report. Typed decoding hands a map target every member (a map insert keeps the last value; an insertion-ordered map keeps the first position too) and gives a target that refuses a repeat, such as serde's derived struct, one member per key at its first position with its last value.
 - Ordinary fractional arithmetic uses floating point; exact mode preserves decimal values.
   Integer precision loss, overflow, and underflow instead produce an exact-number value.
 - Apply dangerous-key policy where a key enters the tree; requested diagnostics report dropped
@@ -1223,17 +1691,20 @@ See [the byte-deserializer contract](https://docs.rs/serde_json/latest/serde_jso
   found nothing" has to be something the caller can branch on rather than an empty object that reads
   like data. `parse` of the text `null` is a different thing entirely: it SUCCEEDS, with the value
   null, and the tagged failure is what keeps the two apart without anybody inspecting the value.
+  At the root, an unfinished spelling such as `tru`, `-`, `1e` or `-In` alone supplies no
+  evidence of JSON. With bare root words off, return `no-json-found` even with selection.
+  Inside a recognized container the enclosing structure supplies that evidence, so cut rules apply.
 
 ### Exact numbers and JSON output
 
 - **Preserve integer values and numeric range by default.** `9007199254740993`,
   `9007199254740993.0`, and `9007199254740993e0` are the same mathematical integer and need the
   same protection. `1e400` must not become infinity, nor `1e-400` zero.
-- **Use `ExactNumber` for exact values.** It retains a validated JSON number token, including
+- **Use `AzaJsonExactNumber` for exact values.** It retains a validated JSON number token, including
   signed zero and decimal spelling. Exact mode uses it for every number; ordinary mode uses it
   only where the numeric policy requires protection. `bigint` alone cannot preserve fractions.
 
-`ExactNumber` is a library-created type, not an object recognized by its JSON fields. Export
+`AzaJsonExactNumber` is a library-created type, not an object recognized by its JSON fields. Export
 `isExactNumber(value)` for narrowing; a parsed object with a `text` field remains an ordinary object.
 This identity is necessary inside arbitrary JSON data, unlike the outer result's structural `ok` tag.
 
@@ -1244,18 +1715,22 @@ remain ordinary numbers even outside the safe-integer range; parsing is not an a
 Integer conversion requires an integral value and a caller-supplied expansion bound. It converts
 negative zero to `0n`, since BigInt represents integers, not numeric spelling. No implicit coercion.
 
-`stringify(value, { maxOutput? })` returns `Result<string, EncodingFailure>` and emits exact-number
-tokens unquoted on every runtime. Its default output bound is the default input-buffer bound;
-callers can change it explicitly. Reject cycles, accessors, unsupported values, and exceeded bounds.
+`stringify(value, { maxOutput?, failFast?, keyOrder? })` returns `AzaJsonStringifyResult` and emits exact-number
+tokens unquoted on every runtime. Its output bound, unset, is the text cap the stream limits share
+(2^29 units, the largest string Node holds), so only output no host string could carry fails, typed
+instead of a host throw; a value replaces it and any negative value or `Infinity` removes it. A part JSON cannot spell (a cycle, an accessor, `undefined`, `NaN`, a bigint, a function, a non-plain object, a value whose inspection threw) is written as `null`, keeping its key or index, and listed in `replaced` with its path and reason, so one bad field never costs the caller the whole document; `replaced` is absent when nothing was replaced. `failFast: true` refuses at the first such part instead. Exceeding the output bound always fails: no shorter text is the value.
+`keyOrder: sortedKeys` writes the members of every object in the code point order of their keys, so equal values give equal text; it is an import, and any `(left, right) => number` of your own works in its place. A plain object cannot hold that order itself, because JavaScript lists integer-like keys first. Rust: `value.with_sorted_keys()`.
+To change a recovered value, edit the plain objects and arrays `parse` returned and pass them to `stringify`: with `exactNumbers: true` every number nobody touched keeps its digits. Rust: `AzaJsonEditable`.
+To list the members a schema has no property for, give it `additionalProperties: false` and call `project(schema, input, { diagnostics })`: each is named with its path as `schema-extra-key`. Rust's typed reads: `parse_typed_listing_unread`.
 Do not call getters, custom coercion, or caller-defined `toJSON`. Proxy inspection can run traps;
 convert their thrown errors to `invalid-value`, without claiming control over a nonreturning trap.
 This is value encoding; `repair(input)` instead preserves source spelling.
 
-Rust keeps `stringify(&value)` for defaults. Set `StringifyOptions::max_output` to a
+Rust keeps `stringify(&value)` for defaults. Set `AzaJsonStringifyOptions::max_output` to a
 `NonZeroUsize`, then call `options.stringify(&value)` for an explicit limit. The bound counts
 encoded UTF-16 code units, including escapes and punctuation. Match
-`EncodingFailure::NonJsonValue { value_kind, path }` or `EncodingFailure::LimitReached { limit }`;
-neither returns incomplete JSON text.
+`AzaJsonEncodingFailure::NonJsonValue { value_kind, path }` or `AzaJsonEncodingFailure::LimitReached { limit }`
+on failure; a success carries the text and `replaced`, and `fail_fast` restores the refusal.
 
 Native `JSON.stringify` may use an exact number's `toJSON` only when `JSON.rawJSON` is supported;
 otherwise it must fail visibly, never round, quote the number, or expose its fields. Use the library's
@@ -1264,7 +1739,7 @@ otherwise it must fail visibly, never round, quote the number, or expose its fie
 
 Explicit JavaScript extensions `undefined`, `Infinity`, and `NaN` are distinct from numeric
 overflow in JSON text. JSON output cannot represent those extensions unchanged: `repair` writes each as `null` in place
-and reports it as `js-literal`, while `stringify` of a caller's value returns `non-json-value`.
+and reports it as `non-json-literal`, while `stringify` of a caller's value returns `non-json-value`.
 
 ### JSON inside a JSON string
 
@@ -1292,7 +1767,7 @@ change representation. A span may have endpoints in different chunks; never revi
 For the comma in `{"é":1,}`, the text offset is 6 and the byte offset is 7; for `{"🙂":1,}`,
 they are 7 and 9. ASCII-only tests cannot establish that an adapter preserves these units.
 
-P3 applies to the caller-visible input even when an adapter changes its physical representation.
+Preserve caller-visible input even when an adapter changes its physical representation.
 JavaScript text can reach Rust through a lossless encoding; an adapter must not replace lone
 surrogates or return byte offsets when the caller supplied a string.
 
@@ -1302,7 +1777,7 @@ Two things follow for whoever builds this:
 - Native adapters must map reported positions to the original input units. Do not prescribe a
   per-character counter or an unconditional transcoding pass before measuring the actual adapter.
 
-`ParseError` includes line, column and bounded context, also in typed refusals without reports.
+`AzaJsonParseError` includes line, column and bounded context, also in typed refusals without reports.
 Configuration and source failures need no source position; do not invent one.
 
 ## Key order
@@ -1317,9 +1792,7 @@ of serializing a value, so untouched source spans retain their spelling and orde
 
 ## Implementation acceptance
 
-Apply these checks to shipped routes; Rust, native and WASM checks remain deferred.
-Performance measurements identify later optimization work; timing misses and unknown causes never
-block acceptance by themselves. Keep correctness, resource ownership and working cancellation separate.
+Check each implementation through its public calls. Measure the default with optional paths present but unused, then measure the requested behavior separately. An average across routes can hide a regression.
 
 - Test public calls on clean, damaged, refused, empty, limited, and cancelled input, with reports on and off.
 - Compare text, bytes, mixed chunks, and every split of short adversarial inputs across engines.

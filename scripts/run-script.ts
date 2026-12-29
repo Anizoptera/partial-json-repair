@@ -13,17 +13,19 @@
  * `package.json` alone, so no caller can drift from the lane it runs.
  */
 import { spawn } from "node:child_process";
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import { scratchDir } from "./scratch";
+
 /**
- * The error ceiling for a complete lane: a lane that needs longer is a defect in itself. It is a real
- * deadline, not just a number in a document: a hung step otherwise blocks a commit forever, and
- * while a person can press Ctrl-C, a script, an agent or CI cannot — and killing THEM orphans the
- * children.
+ * Bound an individual lane or the hook's edit check so a hung child cannot block commits.
  */
 export const LANE_DEADLINE_MS = 5 * 60 * 1000;
+
+// The full gate still had Rust work in progress at 300 s. Give the
+// outer guard ten times that observation without extending commit checks.
+export const FULL_CHECK_FREEZE_MS = 10 * 300_000;
 
 // Browser startup and one page operation must finish before the platform owner keeps waiting.
 export const PLATFORM_OBSERVATION_MS = 20_000;
@@ -73,17 +75,19 @@ export interface ScriptRun {
  * Resolves rather than rejects on a failed script: a red gate is an ANSWER, not an exception, and a
  * caller running several must be able to collect every verdict instead of losing the rest to the
  * first throw. `signal` aborts by killing the child, so a cancelled run stops its work rather than
- * being abandoned to finish unwatched.
+ * being abandoned to finish unwatched. `env` adds to the inherited environment (the commit hook points
+ * Git at a scratch copy of the commit through `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`).
  */
 export const runScript = (
   script: string,
   signal?: AbortSignal,
   args: readonly string[] = [],
   cwd?: string,
+  env?: Readonly<Record<string, string>>,
 ): Promise<ScriptRun> => {
   const started = Date.now();
-  const dir = mkdtempSync(path.join(tmpdir(), "partial-json-repair-run-"));
-  const file = path.join(dir, "output");
+  const scratch = scratchDir("pjr-run-");
+  const file = path.join(scratch.path, "output");
   const fd = openSync(file, "w+");
 
   return new Promise<ScriptRun>((resolve) => {
@@ -91,7 +95,7 @@ export const runScript = (
     const finish = (kind: ScriptRun["kind"], extra?: string) => {
       closeSync(fd);
       const captured = readFileSync(file, "utf8");
-      rmSync(dir, { recursive: true, force: true });
+      scratch[Symbol.dispose]();
       resolve({
         script,
         kind,
@@ -101,6 +105,7 @@ export const runScript = (
     };
     const child = spawn("bun", ["run", script, "--", ...args], {
       cwd,
+      env: env === undefined ? undefined : { ...process.env, ...env },
       stdio: ["ignore", fd, fd],
       signal,
     });

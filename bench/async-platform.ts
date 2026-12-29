@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { Miniflare } from "miniflare";
 import { openBrowser } from "../scripts/browser";
+import { requestWorker, workerdOptions } from "../scripts/workerd";
 import { workerRecipe } from "../scripts/consumer-package";
 import type { Consumer } from "../scripts/consumer-package";
 import { PLATFORM_OBSERVATION_MS } from "../scripts/run-script";
@@ -83,7 +84,7 @@ const child = async (): Promise<string> => {
   }
   const required = (flag: string): string => {
     const value = flags.get(flag);
-    if (typeof value !== "string") throw new Error("platform observer requires " + flag);
+    if (typeof value !== "string") throw new TypeError("platform observer requires " + flag);
     return value;
   };
   const positive = (flag: string): number => {
@@ -139,25 +140,18 @@ const child = async (): Promise<string> => {
   // Attempt every owned release and preserve a primary observation failure.
   await using resources = new AsyncDisposableStack();
   if (host === "workerd") {
-    // Explicit modules permit the untaken Node import without enabling Node compatibility.
-    const mf = new Miniflare({
-      modules: [
-        {
-          type: "ESModule",
-          path: "worker.mjs",
-          contents: `import { run } from "./${entry}"; export default { fetch: async () => new Response(await run(${JSON.stringify(request)})) };`,
-        },
-        ...Array.from(files, ([name, bytes]) => ({
-          type: "ESModule" as const,
-          path: name,
-          contents: bytes.toString("utf8"),
-        })),
-      ],
-      compatibilityDate: "2026-07-01",
-    });
+    const mf = new Miniflare(
+      workerdOptions([
+        [
+          "worker.mjs",
+          `import { run } from "./${entry}"; export default { fetch: async () => new Response(await run(${JSON.stringify(request)})) };`,
+        ],
+        ...Array.from(files, ([name, bytes]) => [name, bytes.toString("utf8")] as const),
+      ]),
+    );
     resources.defer(() => mf.dispose());
     raw = await bounded(async () => {
-      const response = await mf.dispatchFetch("http://localhost/");
+      const response = await requestWorker(mf, "/");
       const body = await response.text();
       if (!response.ok) throw new Error(`workerd observation failed (${response.status}): ${body}`);
       return body;
@@ -204,7 +198,7 @@ const child = async (): Promise<string> => {
     raw = await bounded(() => activeView.evaluate(expression));
   }
   if (typeof raw !== "string")
-    throw new Error("async platform did not return its completion record");
+    throw new TypeError("async platform did not return its completion record");
   if (request.oracleOnly) return raw;
   const value: unknown = JSON.parse(raw);
   if (

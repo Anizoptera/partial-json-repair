@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { Exact, Given, ParserOptions, StreamParserOptions } from "./options";
-import type { StreamItem } from "./parser";
-import type { Counted, Parser, ParseObserver } from "./parser-configuration";
+import type { Exact, Given, AzaJsonParserOptions, AzaJsonStreamParserOptions } from "./options";
+import type { AzaJsonStreamItem } from "./parser";
+import type { Counted, AzaJsonParser, ParseObserver } from "./parser-configuration";
 import { ParserConfiguration } from "./parser-configuration";
 import { configurationError, isPlainObject } from "./configuration-error";
 import { resolveOptions } from "./options";
 import type { TransportOptions } from "./transport";
 import type { BufferMetrics } from "./measured-scan-cursor";
 import { MeasuredScanCursor } from "./measured-scan-cursor";
-import type { Diagnostics, DiagnosticsFeature, ParseError, RepairKind } from "./types";
+import type {
+  AzaJsonDiagnostics,
+  AzaJsonDiagnosticsFeature,
+  AzaJsonParseError,
+  AzaJsonRepairKind,
+} from "./types";
 import { diagnostics, overflowOf } from "./report";
 import { REPAIR_PENALTY } from "./types";
 
-export type ParseMetrics = {
+export type AzaJsonParseMetrics = {
   // Per-kind repair counts require scanner diagnostics: JSON.parse erases duplicate keys.
   // Splitting these calls by engine would repeat totals rather than add an observation.
   readonly parseAttempts: number;
@@ -21,7 +26,7 @@ export type ParseMetrics = {
   readonly parseFailures: number;
   /** Milliseconds spent by the last fully or partially consumed call. */
   readonly parseDuration?: number;
-  readonly repairs: Readonly<Record<RepairKind, number>>;
+  readonly repairs: Readonly<Record<AzaJsonRepairKind, number>>;
   readonly memory: Readonly<{
     bufferCleanups: number;
     bufferOverflows: number;
@@ -44,20 +49,19 @@ export type ParseMetrics = {
  * calls produce is counted. A handle rather than methods, so a bundle keeps only the verbs it
  * imports (HLD D5) and the calls read the same with or without metrics (HLD D3).
  */
-export type MetricsParser<O extends ParserOptions = ParserOptions> = Parser<
-  O & { diagnostics: DiagnosticsFeature }
-> & {
-  /** A detached snapshot. Set `reset` to begin a new accounting interval after the read. */
-  read(reset?: boolean): ParseMetrics;
-  reset(): void;
-};
+export type AzaJsonMetricsParser<O extends AzaJsonParserOptions = AzaJsonParserOptions> =
+  AzaJsonParser<O & { diagnostics: AzaJsonDiagnosticsFeature }> & {
+    /** A detached snapshot. Set `reset` to begin a new accounting interval after the read. */
+    read(reset?: boolean): AzaJsonParseMetrics;
+    reset(): void;
+  };
 
 type MutableMetrics = {
   parseAttempts: number;
   parseSuccesses: number;
   parseFailures: number;
   parseDuration: number | undefined;
-  repairs: Record<RepairKind, number>;
+  repairs: Record<AzaJsonRepairKind, number>;
   bufferCleanups: number;
   bufferOverflows: number;
   maxBufferSize: number;
@@ -66,9 +70,9 @@ type MutableMetrics = {
   refusedKeys: number;
 };
 
-const emptyRepairs = (): Record<RepairKind, number> =>
+const emptyRepairs = (): Record<AzaJsonRepairKind, number> =>
   Object.fromEntries(Object.keys(REPAIR_PENALTY).map((kind) => [kind, 0])) as Record<
-    RepairKind,
+    AzaJsonRepairKind,
     number
   >;
 
@@ -93,21 +97,21 @@ const emptyMetrics = (): MutableMetrics => ({
  * throw the `configurationError`, like every other constructor (HLD). The type omits `diagnostics`;
  * a JavaScript caller passing it is refused before resolution so metrics always receive a report.
  */
-export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Record<never, never>>(
-  options: Exact<O, Omit<ParserOptions, "diagnostics">>,
-): MetricsParser<O>;
-export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> | undefined>(
-  options: Exact<O, Omit<ParserOptions, "diagnostics">>,
-): MetricsParser<Given<O>>;
 export function createMetrics<
-  O extends Omit<ParserOptions, "diagnostics"> = Record<never, never>,
->(): MetricsParser<O>;
-export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = never>(
-  options?: Exact<NoInfer<O>, Omit<ParserOptions, "diagnostics">>,
-): MetricsParser<O>;
-export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Record<never, never>>(
-  options?: Exact<O, Omit<ParserOptions, "diagnostics">>,
-): MetricsParser<O> {
+  O extends Omit<AzaJsonParserOptions, "diagnostics"> = Record<never, never>,
+>(options: Exact<O, Omit<AzaJsonParserOptions, "diagnostics">>): AzaJsonMetricsParser<O>;
+export function createMetrics<O extends Omit<AzaJsonParserOptions, "diagnostics"> | undefined>(
+  options: Exact<O, Omit<AzaJsonParserOptions, "diagnostics">>,
+): AzaJsonMetricsParser<Given<O>>;
+export function createMetrics<
+  O extends Omit<AzaJsonParserOptions, "diagnostics"> = Record<never, never>,
+>(): AzaJsonMetricsParser<O>;
+export function createMetrics<O extends Omit<AzaJsonParserOptions, "diagnostics"> = never>(
+  options?: Exact<NoInfer<O>, Omit<AzaJsonParserOptions, "diagnostics">>,
+): AzaJsonMetricsParser<O>;
+export function createMetrics<
+  O extends Omit<AzaJsonParserOptions, "diagnostics"> = Record<never, never>,
+>(options?: Exact<O, Omit<AzaJsonParserOptions, "diagnostics">>): AzaJsonMetricsParser<O> {
   if (options !== undefined) {
     if (!isPlainObject(options))
       throw configurationError({ kind: "invalid-options", field: "options", reason: "object" });
@@ -119,7 +123,7 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
       });
   }
   // Overrides resolve against the inherited settings, so they must carry the forced report too.
-  let inherited: ParserOptions = {};
+  let inherited: AzaJsonParserOptions = {};
   const resolved = resolveOptions(options, { diagnostics }, (captured) => {
     inherited = { ...captured, diagnostics };
   });
@@ -142,7 +146,7 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
   const abandoned =
     typeof FinalizationRegistry === "function" ? new FinalizationRegistry(fold) : undefined;
 
-  const recordDiagnostics = (report: Diagnostics | undefined): void => {
+  const recordDiagnostics = (report: AzaJsonDiagnostics | undefined): void => {
     if (report === undefined) return;
     for (const repair of report.repairs) {
       totals.repairs[repair.kind]++;
@@ -154,7 +158,7 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
     // complete the totals, so a document with more repairs than the cap is not under-reported.
     const overflow = overflowOf(report);
     if (overflow === undefined) return;
-    for (const kind of Object.keys(overflow) as (RepairKind | "keys")[])
+    for (const kind of Object.keys(overflow) as (AzaJsonRepairKind | "keys")[])
       if (kind !== "keys") totals.repairs[kind] += overflow[kind] ?? 0;
     for (const [key, n] of Object.entries(overflow.keys))
       totals.blockedKeys[key] = (totals.blockedKeys[key] ?? 0) + n;
@@ -162,8 +166,8 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
 
   const recordOutcome = (item: {
     readonly ok: boolean;
-    readonly diagnostics?: Diagnostics;
-    readonly failure?: { readonly kind: string; readonly issue?: ParseError };
+    readonly diagnostics?: AzaJsonDiagnostics;
+    readonly failure?: { readonly kind: string; readonly issue?: AzaJsonParseError };
   }): void => {
     totals.parseAttempts++;
     if (item.ok) totals.parseSuccesses++;
@@ -186,14 +190,14 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
     }
   };
 
-  const read = (andReset = false): ParseMetrics => {
+  const read = (andReset = false): AzaJsonParseMetrics => {
     let bufferCleanups = totals.bufferCleanups;
     let maxBufferSize = totals.maxBufferSize;
     for (const buffer of buffers) {
       bufferCleanups += buffer.cleanups;
       maxBufferSize = Math.max(maxBufferSize, buffer.peak);
     }
-    const snapshot: ParseMetrics = {
+    const snapshot: AzaJsonParseMetrics = {
       parseAttempts: totals.parseAttempts,
       parseSuccesses: totals.parseSuccesses,
       parseFailures: totals.parseFailures,
@@ -213,18 +217,18 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
   };
 
   /** One stream item, counted the same way whichever stream shape delivered it. */
-  const recordItem = (item: StreamItem): void => {
+  const recordItem = (item: AzaJsonStreamItem): void => {
     if (!("ok" in item)) return;
     recordOutcome(item);
     if (!item.ok && item.failure.kind === "limit-reached" && item.failure.resource === "buffer")
       totals.bufferOverflows++;
   };
 
-  const track = function* <P extends StreamParserOptions>(
-    items: IterableIterator<StreamItem<P>>,
+  const track = function* <P extends AzaJsonStreamParserOptions>(
+    items: IterableIterator<AzaJsonStreamItem<P>>,
     started: number,
     settled?: () => void,
-  ): Generator<StreamItem<P>, void, undefined> {
+  ): Generator<AzaJsonStreamItem<P>, void, undefined> {
     try {
       for (const item of items) {
         recordItem(item);
@@ -287,7 +291,7 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
               settle();
               return result;
             },
-            ...("snapshot" in parser ? { snapshot: parser.snapshot } : {}),
+            ...built.view,
           } as typeof parser;
         },
         parsed: (stream) => {
@@ -340,5 +344,5 @@ export function createMetrics<O extends Omit<ParserOptions, "diagnostics"> = Rec
   return ParserConfiguration.create(resolved, inherited, observer, {
     read,
     reset,
-  }) as MetricsParser<O>;
+  }) as AzaJsonMetricsParser<O>;
 }

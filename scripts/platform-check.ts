@@ -40,6 +40,7 @@ import {
   verifyPreIterationCancellation,
 } from "../test/pre-iteration-cancellation-probe";
 import type { Miniflare as MiniflareRuntime } from "miniflare";
+import { requestWorker, workerdOptions } from "./workerd";
 
 const ROOT = process.env.PJR_ROOT ?? path.resolve(import.meta.dir, "..");
 const HOSTS = ["webkit", "chromium", "workerd"] as const;
@@ -149,7 +150,7 @@ const syncMany = () => {
       }
       const denied = many(new Uint8Array([255,254]));
       const failure = denied.next();
-      if (failure.done || failure.value.ok || failure.value.failure.kind !== "unsupported-encoding" || !denied.next().done)
+      if (failure.done || failure.value.ok || failure.value.failure.kind !== "no-json-found" || !denied.next().done)
         throw new Error("synchronous terminal refusal changed");
       out.push({ pass, configured, values, failure: failure.value });
     } finally { parser?.close(); }
@@ -1604,7 +1605,7 @@ const workerdMemoryProbe = async (mf: MiniflareRuntime) => {
   const response = await fetch(discovery);
   if (!response.ok) throw new Error("workerd inspector discovery failed");
   const targets: unknown = await response.json();
-  if (!Array.isArray(targets)) throw new Error("workerd inspector returned no target list");
+  if (!Array.isArray(targets)) throw new TypeError("workerd inspector returned no target list");
   const urls: string[] = [];
   for (const target of targets as unknown[]) {
     if (
@@ -1655,7 +1656,7 @@ const workerdMemoryProbe = async (mf: MiniflareRuntime) => {
   socket.addEventListener("message", (event) => {
     let message: unknown;
     try {
-      if (typeof event.data !== "string") throw new Error("Inspector sent a non-text response");
+      if (typeof event.data !== "string") throw new TypeError("Inspector sent a non-text response");
       message = JSON.parse(event.data);
     } catch (cause) {
       rejectPending(new Error("workerd inspector returned malformed protocol data", { cause }));
@@ -1719,7 +1720,7 @@ const workerdMemoryProbe = async (mf: MiniflareRuntime) => {
         }
       });
     const phase = async (step: string): Promise<void> => {
-      const reply = await mf.dispatchFetch(`http://localhost/__memory/${step}`);
+      const reply = await requestWorker(mf, `/__memory/${step}`);
       if (!reply.ok || (await reply.text()) !== "true")
         throw new Error(`workerd memory phase failed: ${step}`);
     };
@@ -1815,7 +1816,7 @@ const runBrowser = async (backend: "webkit" | "chrome"): Promise<void> => {
             clearTimeout(timer);
           });
         });
-        if (typeof raw !== "string") throw new Error("page completion returned no JSON text");
+        if (typeof raw !== "string") throw new TypeError("page completion returned no JSON text");
         const got = JSON.parse(raw) as Results & { $page?: string };
         if (got.$page !== undefined) {
           failures.push(`${host}: page threw: ${got.$page.slice(0, 300)}`);
@@ -1910,16 +1911,9 @@ export default { async fetch(request) {
     const script = output.find((o) => o.type === "chunk" && o.isEntry);
     if (script === undefined || script.type !== "chunk") throw new Error("no workerd script");
     const { Miniflare } = await import("miniflare");
-    // Modules listed explicitly: miniflare's automatic collection refuses the package's
-    // `import("node:worker_threads")` at construction, though workerd never takes that branch.
-    const mf = new Miniflare({
-      name: "pjr-platform",
-      modules: [{ type: "ESModule", path: "worker.mjs", contents: script.code }],
-      compatibilityDate: "2026-07-01",
-      inspectorPort: 0,
-    });
+    const mf = new Miniflare(workerdOptions([["worker.mjs", script.code]], { inspectorPort: 0 }));
     try {
-      const response = await mf.dispatchFetch("http://localhost/");
+      const response = await requestWorker(mf, "/");
       const got = JSON.parse(await response.text()) as Results;
       const before = failures.length;
       judge("workerd", got, "unsupported");

@@ -104,7 +104,7 @@ describe("feature options", () => {
     const audited = capped({ scope: "all" });
     expect([audited.maxEntries, audited.scope]).toEqual([1, "all"]);
     expect([diagnostics.maxEntries, diagnostics.scope, capped.scope]).toEqual([
-      1000,
+      1_000_000,
       undefined,
       undefined,
     ]);
@@ -113,7 +113,7 @@ describe("feature options", () => {
     expect([
       audited({ maxEntries: undefined } as never).maxEntries,
       audited({ scope: undefined } as never).scope,
-    ]).toEqual([1000, undefined]);
+    ]).toEqual([1_000_000, undefined]);
   });
 
   it("validates settings where they are written, naming the setting", () => {

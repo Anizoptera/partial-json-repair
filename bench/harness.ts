@@ -20,10 +20,16 @@
 import { Bench } from "tinybench";
 
 type Case = () => unknown;
+type Answer = { input: unknown; settings: object; expected: unknown; actual: unknown };
+type Replay = () => Answer | Promise<Answer>;
 
 interface Group {
   readonly name: string;
-  readonly cases: { readonly name: string; readonly fn: Case }[];
+  readonly cases: {
+    readonly name: string;
+    readonly fn: Case;
+    readonly replay: Replay | undefined;
+  }[];
 }
 
 const groups: Group[] = [];
@@ -42,9 +48,9 @@ export const describe = (name: string, body: () => void): void => {
 };
 
 /** Registers one alternative within the open group. The callback may be async; tinybench awaits it. */
-export const bench = (name: string, fn: Case): void => {
+export const bench = (name: string, fn: Case, replay?: Replay): void => {
   if (open === undefined) throw new Error(`bench(${name}) outside a describe`);
-  open.cases.push({ name, fn });
+  open.cases.push({ name, fn, replay });
 };
 
 /**
@@ -59,6 +65,32 @@ export const bench = (name: string, fn: Case): void => {
  * called had changed shape: the two broken rows were blank, and nothing else said so.
  */
 export const run = async (): Promise<void> => {
+  if (process.argv.includes("--answers")) {
+    for (const group of groups) {
+      for (const { name, replay } of group.cases) {
+        if (!replay) throw new Error("Missing delivery for " + name);
+        // Keep only one stream of snapshots in memory at once.
+        // oxlint-disable-next-line no-await-in-loop
+        const { input, settings, expected, actual } = await replay();
+        console.log(
+          JSON.stringify({
+            job: [group.name, name],
+            input,
+            settings,
+            expected: JSON.stringify(expected),
+            actual: JSON.stringify(actual),
+          }),
+        );
+      }
+    }
+    return;
+  }
+  if (process.argv.includes("--jobs")) {
+    console.log(
+      JSON.stringify(groups.flatMap((group) => group.cases.map(({ name }) => [group.name, name]))),
+    );
+    return;
+  }
   const bun = (globalThis as { Bun?: { version: string } }).Bun;
   const runtime = bun === undefined ? `node ${process.versions.node}` : `bun ${bun.version}`;
   for (const group of groups) {

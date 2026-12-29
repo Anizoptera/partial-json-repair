@@ -11,20 +11,19 @@ import type { WholeInputReader } from "./whole-reader";
 import type { ResolvedOptions } from "./options";
 import { bareFailure, recovered, reportOf, shaped, takeOutcome } from "./parser-outcome";
 import type { Outcome } from "./parser-outcome";
-import type { StopSignal } from "./stop-signal";
+import type { AzaJsonStopSignal } from "./stop-signal";
 import { readStop } from "./stop-signal";
 import { byteLength, isBytes } from "./transport";
 import type {
-  AbortedFailure,
-  Cut,
-  Diagnostics,
-  Input,
-  Match,
-  ParseFailure,
-  Recovery,
-  SchedulingFailure,
-  SignalFailure,
-  Value,
+  AzaJsonAbortedFailure,
+  AzaJsonDiagnostics,
+  AzaJsonInput,
+  AzaJsonMatch,
+  AzaJsonParseFailure,
+  AzaJsonRecovery,
+  AzaJsonSchedulingFailure,
+  AzaJsonSignalFailure,
+  AzaJson,
 } from "./types";
 import {
   firstSteps,
@@ -63,26 +62,30 @@ export type WholeOperationStep =
 const BUILTIN_UNITS = 65_536;
 
 type WholeStopFailure =
-  | AbortedFailure
-  | SignalFailure
-  | SchedulingFailure
-  | Extract<ParseFailure, { kind: "invalid-input" }>;
+  | AzaJsonAbortedFailure
+  | AzaJsonSignalFailure
+  | AzaJsonSchedulingFailure
+  | Extract<AzaJsonParseFailure, { kind: "invalid-input" }>;
 
 // Cancellation belongs to async execution; a method on the shared reader would ship it in sync parse.
 export const stoppedOutcome = (
   reader: WholeInputReader,
   stopped: WholeStopFailure,
-  pending: { matches: Match[]; root?: number | "open" } | undefined,
+  pending: { matches: AzaJsonMatch[]; root?: number | "open" } | undefined,
 ): Outcome<never, WholeStopFailure> => {
   // stopReader supplies every selected recovery; only an unselected scanner needs live recovery.
   // It commits pending text before preparation and closes after projection in finally.
-  let diagnostics: Diagnostics | undefined;
-  let open: Recovery | undefined =
+  let diagnostics: AzaJsonDiagnostics | undefined;
+  let open: AzaJsonRecovery | undefined =
     pending === undefined
       ? reader.scanner.recovery()
       : pending.root === "open"
-        ? recovered(pending.matches, reader.scanner.cut())
-        : recovered(pending.matches, reader.scanner.cutAt(pending.root ?? reader.scanned));
+        ? recovered(pending.matches, reader.scanner.cut(), reader.scanner.openLimited())
+        : recovered(
+            pending.matches,
+            reader.scanner.cutAt(pending.root ?? reader.scanned),
+            reader.scanner.limitedAt(pending.root ?? reader.scanned),
+          );
   // Filtering can hold an earlier object; use it only without live recovery or an accepted root.
   if (
     reader.compatible !== undefined &&
@@ -109,17 +112,17 @@ export const stoppedOutcome = (
 };
 
 // A settled outcome's data and report, for a stop or source failure that arrives after it.
-const recoveryOf = (parsed: Outcome<Value, ParseFailure>): Recovery | undefined =>
+const recoveryOf = (parsed: Outcome<AzaJson, AzaJsonParseFailure>): AzaJsonRecovery | undefined =>
   parsed.ok
-    ? recovered(parsed.value, parsed.cut)
+    ? recovered(parsed.value, parsed.cut, parsed.limited)
     : "recovered" in parsed.failure
       ? parsed.failure.recovered
       : undefined;
 
 const failedAfter = <F>(
-  parsed: Outcome<Value, ParseFailure>,
+  parsed: Outcome<AzaJson, AzaJsonParseFailure>,
   failure: F,
-): { ok: false; failure: F; diagnostics?: Diagnostics } =>
+): { ok: false; failure: F; diagnostics?: AzaJsonDiagnostics } =>
   parsed.diagnostics === undefined
     ? { ok: false, failure }
     : { ok: false, failure, diagnostics: parsed.diagnostics };
@@ -139,7 +142,7 @@ export function* stopReader(reader: WholeInputReader, failure: WholeStopFailure,
       (pending === undefined || selection.recoveryRoot() !== undefined)
     ) {
       // Preserve unread completed matches or the unfinished root's live cut without EOF repairs.
-      const matches: Match[] = [];
+      const matches: AzaJsonMatch[] = [];
       let at = selection.recoverInto(matches, 0, units);
       while (at !== undefined) {
         yield { kind: "checkpoint" as const };
@@ -149,7 +152,7 @@ export function* stopReader(reader: WholeInputReader, failure: WholeStopFailure,
         // Accumulated occurrences precede the prepared root's remaining final matches.
         for (let index = 0; index < pending.matches.length; index++) {
           if (index > 0 && index % units === 0) yield { kind: "checkpoint" as const };
-          matches.push(pending.matches[index] as Match);
+          matches.push(pending.matches[index] as AzaJsonMatch);
         }
       }
       return shaped(
@@ -175,15 +178,15 @@ export function* stopReader(reader: WholeInputReader, failure: WholeStopFailure,
  */
 export function* wholeOperation(
   operation: WholeRequest,
-  input: Input,
+  input: AzaJsonInput,
   options: ResolvedOptions,
-  signal?: StopSignal,
+  signal?: AzaJsonStopSignal,
   units = WHOLE_INPUT_SLICE,
-  retain?: (value: unknown, cut: Cut | undefined) => void,
+  retain?: (recovery: AzaJsonRecovery) => void,
 ): Generator<
   WholeOperationStep,
   unknown,
-  AbortedFailure | SchedulingFailure | SignalFailure | undefined
+  AzaJsonAbortedFailure | AzaJsonSchedulingFailure | AzaJsonSignalFailure | undefined
 > {
   // A caller-supplied reader keeps multi-value delivery out of single-value consumers.
   const multiple = typeof operation === "function";
@@ -339,7 +342,7 @@ export function* wholeOperation(
           );
         }
         // Projection can discard the parsed tree; a cancellable worker retains that same tree until delivery.
-        if (parsed.ok) retain?.(parsed.value, parsed.cut);
+        if (parsed.ok) retain?.(recovered(parsed.value, parsed.cut, parsed.limited));
         let out: Parameters<typeof shaped>[0];
         if (operation === "parse") out = parsed;
         else if (operation.kind === "findJsonSpan" && !step.value.scanner.selecting)
@@ -357,7 +360,10 @@ export function* wholeOperation(
             const stopped = failed ?? readStop(signal);
             if (stopped !== undefined)
               return shaped(
-                failedAfter(parsed, { ...stopped, recovered: recovered(parsed.value, parsed.cut) }),
+                failedAfter(parsed, {
+                  ...stopped,
+                  recovered: recovered(parsed.value, parsed.cut, parsed.limited),
+                }),
               );
           }
         } else {
