@@ -1,174 +1,82 @@
-//! AVX2 backend, 32 lanes, selected at run time.
-//!
-//! Soundness rests on one invariant: no `Avx2` value is created and no `Avx2` method runs unless
-//! the CPU was detected to support AVX2. The trait and this module are crate-private, and the only
-//! callers are the `#[target_feature(enable = "avx2")]` entry points below, which [`dispatch`]
-//! reaches only after `is_x86_feature_detected!("avx2")` returned true. Every intrinsic call is
-//! therefore unsafe (the trait methods cannot carry `target_feature`) and its `SAFETY` comment
-//! cites that invariant.
-//!
-//! Short scans can lose to SSE2. Keep this tier behind `--cfg pjr_unverified_tiers` until
-//! the caller wins too. Miri: not covered (Miri does not implement AVX2 on an
-//! aarch64 host, and the tier cannot run there).
+//! Kernels that ask an x86_64 CPU for AVX2 at run time, each where its text is long enough to pay for the
+//! question. A build of the whole reader for AVX2 gains nothing beyond them, and reads whole documents
+//! slower on AMD (`rust/bench/per-cpu.md`).
 
+use crate::{
+    Nesting,
+    push_seen::halves::{HIGH, LOW},
+};
 use core::arch::x86_64::{
-    __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8,
-    _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+    __m256i, _mm_clmulepi64_si128, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_set_epi64x,
+    _mm_set1_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
+    _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
 };
 
-use crate::Vector;
+#[target_feature(enable = "avx2")]
+fn twice(table: &[u8; 16]) -> __m256i {
+    // SAFETY: the array holds the sixteen bytes read, at any alignment.
+    _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(table.as_ptr().cast()) })
+}
 
-#[derive(Clone, Copy)]
-pub(crate) struct Avx2(__m256i);
-
-impl Vector<32> for Avx2 {
-    #[inline(always)]
-    fn load(bytes: &[u8; 32]) -> Self {
-        // SAFETY: `bytes` is a reference to exactly 32 initialised bytes, the read
-        // `_mm256_loadu_si256` performs, with no alignment requirement; AVX2 is present per the
-        // module invariant.
-        Self(unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) })
+/// The bits of all the bytes, which are 32 or more.
+#[target_feature(enable = "avx2")]
+pub(crate) fn kinds(bytes: &[u8]) -> u8 {
+    let (low, high, half) = (twice(&LOW), twice(&HIGH), _mm256_set1_epi8(15));
+    let mut all = _mm256_setzero_si256();
+    for part in bytes.as_chunks::<32>().0.iter().chain(bytes.last_chunk()) {
+        // SAFETY: the array holds the 32 bytes read, at any alignment.
+        let part = unsafe { _mm256_loadu_si256(part.as_ptr().cast()) };
+        let top = _mm256_and_si256(_mm256_srli_epi16::<4>(part), half);
+        let low = _mm256_shuffle_epi8(low, _mm256_and_si256(part, half));
+        let kinds = _mm256_and_si256(low, _mm256_shuffle_epi8(high, top));
+        all = _mm256_or_si256(all, kinds);
     }
+    let mut lanes = [0; 32];
+    // SAFETY: the array holds the 32 bytes written, at any alignment.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), all) };
+    lanes.iter().fold(0, |all, kinds| all | kinds)
+}
 
-    #[inline(always)]
-    fn eq(self, byte: u8) -> Self {
-        // SAFETY: AVX is present per the module invariant (AVX2 implies AVX).
-        let splat = unsafe { _mm256_set1_epi8(byte.cast_signed()) };
-        // SAFETY: AVX2 is present per the module invariant.
-        Self(unsafe { _mm256_cmpeq_epi8(self.0, splat) })
-    }
-
-    #[inline(always)]
-    fn lt(self, bound: u8) -> Self {
-        // Unsigned `x < bound` as `min(x, bound - 1) == x`; `bound >= 1` per the trait contract.
-        // SAFETY: AVX is present per the module invariant (AVX2 implies AVX).
-        let ceiling = unsafe { _mm256_set1_epi8(bound.wrapping_sub(1).cast_signed()) };
-        // SAFETY: AVX2 is present per the module invariant.
-        let low = unsafe { _mm256_min_epu8(self.0, ceiling) };
-        // SAFETY: AVX2 is present per the module invariant.
-        Self(unsafe { _mm256_cmpeq_epi8(low, self.0) })
-    }
-
-    #[inline(always)]
-    fn or(self, other: Self) -> Self {
-        // SAFETY: AVX2 is present per the module invariant.
-        Self(unsafe { _mm256_or_si256(self.0, other.0) })
-    }
-
-    #[inline(always)]
-    fn and(self, other: Self) -> Self {
-        // SAFETY: AVX2 is present per the module invariant.
-        Self(unsafe { _mm256_and_si256(self.0, other.0) })
-    }
-
-    #[inline(always)]
-    fn movemask(self) -> u64 {
-        // SAFETY: AVX2 is present per the module invariant.
-        u64::from(unsafe { _mm256_movemask_epi8(self.0) }.cast_unsigned())
+/// [`crate::nesting`].
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn nesting(block: &[u8; 64]) -> Nesting {
+    let load = |at: usize| {
+        let half: &[u8; 32] = &block.as_chunks().0[at];
+        // SAFETY: the array holds the 32 bytes read, at any alignment.
+        unsafe { _mm256_loadu_si256(half.as_ptr().cast()) }
+    };
+    // Both halves are named each time: what an array's `map` calls is not compiled for AVX2.
+    let (low, high) = (load(0), load(1));
+    let mask = |low: __m256i, high: __m256i| {
+        let (low, high) = (_mm256_movemask_epi8(low), _mm256_movemask_epi8(high));
+        u64::from(low.cast_unsigned()) | u64::from(high.cast_unsigned()) << 32
+    };
+    let is = |low: __m256i, high: __m256i, byte: u8| {
+        let byte = _mm256_set1_epi8(byte.cast_signed());
+        mask(_mm256_cmpeq_epi8(low, byte), _mm256_cmpeq_epi8(high, byte))
+    };
+    let space = _mm256_set1_epi8(0x20);
+    let layout = |half: __m256i| _mm256_cmpeq_epi8(_mm256_min_epu8(half, space), half);
+    // Maps `[` onto `{` and `]` onto `}`, and nothing else onto either.
+    let (low_or, high_or) = (_mm256_or_si256(low, space), _mm256_or_si256(high, space));
+    Nesting {
+        quote: is(low, high, b'"'),
+        opens: is(low_or, high_or, b'{'),
+        closes: is(low_or, high_or, b'}'),
+        commas: is(low, high, b','),
+        backslash: is(low, high, b'\\'),
+        breaks: is(low, high, b'\n'),
+        text: !mask(layout(low), layout(high)),
     }
 }
 
-/// The kernels compiled with AVX2 enabled. `#[target_feature]` makes calling them unsafe from any
-/// context without the feature; the kernels are `#[inline(always)]`, so the whole loop is
-/// generated with AVX2 instructions.
-mod with_avx2 {
-    use super::Avx2;
-    use crate::{Masks, kernels};
-
-    #[target_feature(enable = "avx2")]
-    pub(super) fn string_stop(bytes: &[u8]) -> usize {
-        kernels::string_stop::<Avx2, 32>(bytes)
-    }
-    #[target_feature(enable = "avx2")]
-    pub(super) fn skip_ws(bytes: &[u8]) -> usize {
-        kernels::skip_ws::<Avx2, 32>(bytes)
-    }
-    #[target_feature(enable = "avx2")]
-    pub(super) fn digit_run(bytes: &[u8]) -> usize {
-        kernels::digit_run::<Avx2, 32>(bytes)
-    }
-    #[target_feature(enable = "avx2")]
-    pub(super) fn classify64(block: &[u8; 64]) -> Masks {
-        kernels::classify64::<Avx2, 32>(block)
-    }
-}
-
-/// Safe wrappers over [`with_avx2`]. They must only be stored or called after detection; the
-/// detection is in [`dispatch`], and tests call them only behind the same check.
-pub(crate) mod checked {
-    use super::with_avx2;
-    use crate::Masks;
-
-    pub(crate) fn string_stop(bytes: &[u8]) -> usize {
-        // SAFETY: reached only after AVX2 detection (module invariant and `checked` doc).
-        unsafe { with_avx2::string_stop(bytes) }
-    }
-    pub(crate) fn skip_ws(bytes: &[u8]) -> usize {
-        // SAFETY: reached only after AVX2 detection (module invariant and `checked` doc).
-        unsafe { with_avx2::skip_ws(bytes) }
-    }
-    pub(crate) fn digit_run(bytes: &[u8]) -> usize {
-        // SAFETY: reached only after AVX2 detection (module invariant and `checked` doc).
-        unsafe { with_avx2::digit_run(bytes) }
-    }
-    pub(crate) fn classify64(block: &[u8; 64]) -> Masks {
-        // SAFETY: reached only after AVX2 detection (module invariant and `checked` doc).
-        unsafe { with_avx2::classify64(block) }
-    }
-}
-
-/// Detect once, then call through a table of function pointers: one indirect call per kernel
-/// invocation instead of a feature test.
-pub(crate) mod dispatch {
-    use std::sync::OnceLock;
-
-    use crate::Masks;
-
-    struct Table {
-        string_stop: fn(&[u8]) -> usize,
-        skip_ws: fn(&[u8]) -> usize,
-        digit_run: fn(&[u8]) -> usize,
-        classify64: fn(&[u8; 64]) -> Masks,
-    }
-
-    static TABLE: OnceLock<Table> = OnceLock::new();
-
-    fn table() -> &'static Table {
-        TABLE.get_or_init(|| {
-            if std::is_x86_feature_detected!("avx2") {
-                use super::checked as k;
-                Table {
-                    string_stop: k::string_stop,
-                    skip_ws: k::skip_ws,
-                    digit_run: k::digit_run,
-                    classify64: k::classify64,
-                }
-            } else {
-                use crate::sse2 as k;
-                Table {
-                    string_stop: k::string_stop,
-                    skip_ws: k::skip_ws,
-                    digit_run: k::digit_run,
-                    classify64: k::classify64,
-                }
-            }
-        })
-    }
-
-    #[inline]
-    pub(crate) fn string_stop(bytes: &[u8]) -> usize {
-        (table().string_stop)(bytes)
-    }
-    #[inline]
-    pub(crate) fn skip_ws(bytes: &[u8]) -> usize {
-        (table().skip_ws)(bytes)
-    }
-    #[inline]
-    pub(crate) fn digit_run(bytes: &[u8]) -> usize {
-        (table().digit_run)(bytes)
-    }
-    #[inline]
-    pub(crate) fn classify64(block: &[u8; 64]) -> Masks {
-        (table().classify64)(block)
-    }
+/// [`crate::between_quotes`]: a product without carries by all ones adds up the bits below each.
+#[target_feature(enable = "pclmulqdq")]
+#[inline]
+pub(crate) fn between_quotes(quotes: u64) -> u64 {
+    let product =
+        _mm_clmulepi64_si128::<0>(_mm_set_epi64x(0, quotes.cast_signed()), _mm_set1_epi8(-1));
+    _mm_cvtsi128_si64(product).cast_unsigned()
 }

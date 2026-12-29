@@ -428,12 +428,13 @@ fn walk<L: Led>(
                 }
                 passed += 1;
                 if passed == Search::STEPS {
-                    let met = match step {
+                    let met;
+                    (search, met) = match step {
                         Segment::Key(key) => search.member::<true>(input, after, key.bytes()),
                         Segment::KeyPattern(AzaJsonKeyPattern::Prefix(prefix)) => {
                             search.member::<false>(input, after, prefix.bytes())
                         }
-                        _ => None,
+                        _ => (search, None),
                     };
                     // Told by a place alone: marks handed over would stay in memory, not registers.
                     match met {
@@ -452,11 +453,35 @@ fn walk<L: Led>(
     }
 }
 
+/// Defines a loop over blocks out of line, whose body `$body` x86_64 has a second time for a CPU with AVX2:
+/// masks of half the instructions, and counts of brackets that take one instead of a dozen. The CPU is
+/// asked once for the whole loop.
+macro_rules! over_blocks {
+    ($(#[$doc:meta])* fn $name:ident $(<$flag:ident>)? = $me:ident::$body:ident($($arg:ident: $type:ty),*) -> $out:ty) => {
+        $(#[$doc])*
+        #[inline(never)]
+        fn $name $(<const $flag: bool>)? (self, input: &[u8] $(, $arg: $type)*) -> $out {
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            {
+                #[target_feature(enable = "avx2,bmi1,bmi2,popcnt,pclmulqdq")]
+                fn wide $(<const $flag: bool>)? (me: $me, input: &[u8] $(, $arg: $type)*) -> $out {
+                    me.$body $(::<$flag>)? (input $(, $arg)*)
+                }
+                if partial_json_repair_kernels::has_wide() {
+                    // SAFETY: the CPU has just been found to have all of them.
+                    return unsafe { wide $(::<$flag>)? (self, input $(, $arg)*) };
+                }
+            }
+            self.$body $(::<$flag>)? (input $(, $arg)*)
+        }
+    };
+}
+
 /// Goes to the next member of a name in a long object at once, or past its end. A step for each member
 /// was fewer instructions than reading the whole text and up to 1.4 times the cycles: how many blocks
 /// the next comma is away is a guess lost for most members. Here a block takes the same steps whatever
 /// it holds, and only a string that is the key is looked at.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Search {
     /// How many objects are stepped through, and how many after the next one an escape hides the key in.
     waits: u32,
@@ -473,10 +498,30 @@ impl Search {
     /// So many members are stepped over first: in a short object nothing else pays.
     const STEPS: u32 = 2;
 
+    over_blocks! {
+        fn member<WHOLE> = Search::look_up(at: usize, key: &[u8]) -> (Search, Option<Met>)
+    }
+
+    #[inline(always)]
+    fn look_up<const WHOLE: bool>(
+        mut self,
+        input: &[u8],
+        at: usize,
+        key: &[u8],
+    ) -> (Self, Option<Met>) {
+        let met = self.next_member::<WHOLE>(input, at, key);
+        (self, met)
+    }
+
     /// The next member of the object with a comma at `at` whose key is `key`, or only starts so if not
     /// `WHOLE`. `None`: an escape may spell one, which only a step for each member tells.
-    #[inline(never)]
-    fn member<const WHOLE: bool>(&mut self, input: &[u8], at: usize, key: &[u8]) -> Option<Met> {
+    #[inline(always)]
+    fn next_member<const WHOLE: bool>(
+        &mut self,
+        input: &[u8],
+        at: usize,
+        key: &[u8],
+    ) -> Option<Met> {
         if self.waits > 0 {
             self.waits -= 1;
             return None;
@@ -620,33 +665,6 @@ fn layout_before(text: &[u8]) -> usize {
     text.len() - text.trim_ascii_end().len()
 }
 
-/// What stands in a block, inside strings too.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline(always)]
-fn nesting(block: &[u8; 64]) -> Nesting {
-    partial_json_repair_kernels::nesting(block)
-}
-
-/// What stands in a block, inside strings too. Elsewhere a mask of a comparison is one instruction,
-/// so the masks need no reduction shared between them.
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-#[inline(always)]
-fn nesting(block: &[u8; 64]) -> Nesting {
-    use sonic_simd::{Mask, Simd, u8x64};
-    // SAFETY: a block is 64 bytes long.
-    let bytes = unsafe { u8x64::from_slice_unaligned_unchecked(block) };
-    let is = |byte| bytes.eq(&u8x64::splat(byte)).bitmask();
-    let either = |a, b| (bytes.eq(&u8x64::splat(a)) | bytes.eq(&u8x64::splat(b))).bitmask();
-    Nesting {
-        quote: is(b'"'),
-        opens: either(b'[', b'{'),
-        closes: either(b']', b'}'),
-        commas: is(b','),
-        backslash: is(b'\\'),
-        ..Nesting::default()
-    }
-}
-
 /// The strings of a block, a bit for each byte.
 #[derive(Clone, Copy)]
 struct Strings {
@@ -733,10 +751,9 @@ impl Marks {
         }
     }
 
-    /// Out of line where a block now and then is needed, so that the walk stays small.
-    #[inline(never)]
-    fn classified(self, input: &[u8]) -> Self {
-        self.classify(input)
+    over_blocks! {
+        /// Out of line where a block now and then is needed, so that the walk stays small.
+        fn classified = Marks::classify() -> Marks
     }
 
     #[inline(always)]
@@ -755,7 +772,7 @@ impl Marks {
             commas,
             backslash: backslashes,
             ..
-        } = nesting(block_at(input, self.block, &mut [0; 64]));
+        } = partial_json_repair_kernels::nesting(block_at(input, self.block, &mut [0; 64]));
         let backslash = backslashes & !self.escaped;
         if backslash | self.escaped != 0 {
             let follows = backslash << 1 | self.escaped;
@@ -876,10 +893,14 @@ impl Marks {
         Some(at)
     }
 
+    over_blocks! {
+        fn closed = Marks::close() -> Option<(Marks, usize)>
+    }
+
     /// Works on a copy: an argument of this size arrives in memory and stays there, so each block would
     /// wait for the one before it to be stored.
-    #[inline(never)]
-    fn closed(self, input: &[u8]) -> Option<(Self, usize)> {
+    #[inline(always)]
+    fn close(self, input: &[u8]) -> Option<(Self, usize)> {
         let mut marks = self;
         marks.close_one(input).map(|at| (marks, at))
     }
@@ -934,8 +955,12 @@ impl Marks {
         Some(at)
     }
 
-    #[inline(never)]
-    fn passed(mut self, input: &[u8], from: usize, items: usize) -> Option<(Self, usize)> {
+    over_blocks! {
+        fn passed = Marks::pass_all(from: usize, items: usize) -> Option<(Marks, usize)>
+    }
+
+    #[inline(always)]
+    fn pass_all(mut self, input: &[u8], from: usize, items: usize) -> Option<(Self, usize)> {
         // How many containers are open inside the array.
         let mut open = 0;
         // Commas still to pass, and items that started.

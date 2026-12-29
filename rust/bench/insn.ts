@@ -2403,13 +2403,15 @@ try {
   // Peak per count process: a fixed cost (a process that counts a small case peaks at 466 to 491 MB), the case and its batch (`jobs::copies`, same formula), and
   // what is built from it. A record store holds long texts and few values: up to 19x the case with 16
   // copies. A dense document takes far more, since a tree node costs more than the number it holds:
-  // on the 66 MB `file/otfcc` ours peaks at 18x, serde_json at 39x and sonic-rs at 61x.
+  // on the 66 MB `file/otfcc` ours peaks at 18x, serde_json at 39x and sonic-rs at 61x, and two rivals
+  // keep more than twice that.
   const copiesOf = (bytes: number) =>
     Math.min(16, Math.max(1, Math.floor((8 * 2 ** 20) / (bytes + 1))));
   const memoryOf = (spec: string) => {
     const bytes = caseBytes(spec);
     const store = /:(?:real\/|(?:damage-)?jsonl)/u.test(spec);
-    return 500 * 2 ** 20 + (store ? copiesOf(bytes) + 4 : 64) * bytes;
+    const tree = /^(?:tryparse|jsonpath-rust)-/u.test(spec) ? 144 : 64;
+    return 500 * 2 ** 20 + (store ? copiesOf(bytes) + 4 : tree) * bytes;
   };
   const mib = (bytes: number) => `${(bytes / 1048576).toFixed(1)}M`;
   let running = 0;

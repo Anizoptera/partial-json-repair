@@ -55,7 +55,7 @@ default = ["std"]
 safe-text = []
 # The standard library: buffers kept between calls on one thread, reader and writer doors, paced
 # previews and kept schemas. Every build reads JSON with the same readers.
-std = ["serde?/std"]
+std = ["serde?/std", "partial-json-repair-kernels/std"]
 # AVX-512 kernels; take effect only where the `avx512f` target feature is on.
 avx512 = ["std", "sonic-simd/avx512"]
 # Internal continuation access for the native and WebAssembly transport crates. Unstable: no semver
@@ -115,8 +115,7 @@ schema = []
 derive = ["schema", "dep:partial-json-repair-derive"]
 
 [dependencies]
-# String-body run kernels. Without its `simd` feature the crate compiles no unsafe code and picks the
-# fastest SAFE tier; turn `simd` on only for a tier its paired A/B shows winning on the CPU that runs it.
+# String-body run kernels: safe ones for any target, vectors for those named below.
 partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version = "0.1.0" }
 # The vector types and number reading of the yy reader. Both are `no_std`.
 sonic-number = { path = "../sonic-number" }
@@ -143,6 +142,13 @@ partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version
   "simd-utf8",
   # JSON string escaping for writers (`ser.rs` `write_escaped`), copy-then-find as sonic-rs.
   "escape-neon",
+] }
+
+# SSE2 is part of every x86_64 CPU; with `std` a kernel over long text asks for AVX2 itself.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version = "0.1.0", features = [
+  "simd",
+  "simd-utf8",
 ] }
 
 [dev-dependencies]

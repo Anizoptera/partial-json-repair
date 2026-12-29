@@ -66,3 +66,4 @@ impl Vector<8> for Swar {
 }
 
 crate::kernels::entry_points!(Swar, 8);
+crate::kernels::block_entry_points!(Swar, 8);

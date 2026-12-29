@@ -46,6 +46,9 @@ pub use short::{move_down, short};
 
 // The workspace denies `unsafe_code`; these modules are the only place it is allowed, and only
 // when `simd` is on (with `simd` off, the crate root forbids it outright).
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+#[allow(unsafe_code, reason = "loads and stores of whole arrays")]
+mod avx2;
 #[cfg(all(
     any(feature = "simd", feature = "simd-index"),
     target_arch = "aarch64",
@@ -62,21 +65,6 @@ pub mod neon;
     reason = "SSE2 intrinsics; the feature is enabled at compile time"
 )]
 pub mod sse2;
-// AVX2 is runtime-selected. Until whole calls win on hardware, compile it only under
-// `--cfg pjr_unverified_tiers`, so a default build never carries code dispatch could not select.
-// Private: its entry points are sound only after detection, which only `dispatch` performs.
-#[cfg(all(
-    feature = "simd",
-    feature = "std",
-    pjr_unverified_tiers,
-    target_arch = "x86_64",
-    target_feature = "sse2"
-))]
-#[allow(
-    unsafe_code,
-    reason = "AVX2 intrinsics reachable only after runtime detection"
-)]
-mod avx2;
 
 #[cfg(test)]
 mod tests;
@@ -104,9 +92,7 @@ pub struct Masks {
 /// [`Vector::movemask`] are only meaningful on masks. Lane representation inside a mask is the
 /// backend's business (0xFF lanes for SIMD, 0x80 lanes for SWAR).
 ///
-/// The trait is crate-private on purpose: the AVX2 implementation is sound only on a CPU that was
-/// detected to have AVX2, and keeping the trait private lets the crate guarantee that its methods
-/// are reached only through the detected dispatch path.
+/// The trait is crate-private: a backend's methods are sound only where its module compiles.
 pub(crate) trait Vector<const N: usize>: Copy {
     /// Loads exactly `N` bytes. The array reference proves the bound, so no backend needs a
     /// runtime length check.
@@ -145,16 +131,18 @@ fn utf8_error(bytes: &[u8]) -> Result<&str, core::str::Utf8Error> {
 }
 
 /// `bytes` as text when it is valid UTF-8, else `None`: `core::str::from_utf8(bytes).ok()` with
-/// sonic-rs's validator (`simdutf8`) under `simd-utf8` on aarch64, and std's scalar check elsewhere
-/// until an x86 tier is measured. Our own NEON lookup check read `ours:transcript/1024` 5.93/B
+/// sonic-rs's validator (`simdutf8`) under `simd-utf8` on aarch64 and x86_64, where it asks the CPU for
+/// AVX2 or SSE4.2 itself, and std's scalar check elsewhere. Our own NEON lookup check read `ours:transcript/1024` 5.93/B
 /// against 5.82/B for `simdutf8`, so it was replaced.
 #[must_use]
 #[inline]
 pub fn utf8_text(bytes: &[u8]) -> Option<&str> {
     #[cfg(all(
         feature = "simd-utf8",
-        target_arch = "aarch64",
-        target_feature = "neon"
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
     ))]
     {
         // Per length, from one probe of instructions per byte (std / simdutf8 / this):
@@ -171,8 +159,10 @@ pub fn utf8_text(bytes: &[u8]) -> Option<&str> {
     }
     #[cfg(not(all(
         feature = "simd-utf8",
-        target_arch = "aarch64",
-        target_feature = "neon"
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
     )))]
     {
         core::str::from_utf8(bytes).ok()
@@ -183,8 +173,10 @@ pub fn utf8_text(bytes: &[u8]) -> Option<&str> {
 /// themselves, the text between them by `simdutf8`.
 #[cfg(all(
     feature = "simd-utf8",
-    target_arch = "aarch64",
-    target_feature = "neon"
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
 ))]
 #[inline(never)]
 #[allow(unsafe_code, reason = "every part of it was found to be text")]
@@ -218,8 +210,10 @@ fn long_text(bytes: &[u8]) -> Option<&str> {
 /// and the `simdutf8` call (inlined, it grew callers that never validate: `sroot/64` +3.4%).
 #[cfg(all(
     feature = "simd-utf8",
-    target_arch = "aarch64",
-    target_feature = "neon"
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
 ))]
 #[inline(never)]
 #[allow(
@@ -363,8 +357,10 @@ pub fn overwrite_malformed(mut bytes: &mut [u8]) {
 fn first_malformed(bytes: &[u8]) -> Option<(usize, Option<usize>)> {
     #[cfg(all(
         feature = "simd-utf8",
-        target_arch = "aarch64",
-        target_feature = "neon"
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
     ))]
     {
         simdutf8::compat::from_utf8(bytes)
@@ -373,8 +369,10 @@ fn first_malformed(bytes: &[u8]) -> Option<(usize, Option<usize>)> {
     }
     #[cfg(not(all(
         feature = "simd-utf8",
-        target_arch = "aarch64",
-        target_feature = "neon"
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
     )))]
     {
         core::str::from_utf8(bytes)
@@ -606,11 +604,7 @@ pub fn stage1_masks_with(block: &[u8; 64], extra: u8) -> (Stage1, u64) {
         target_feature = "neon"
     )))]
     {
-        let mut mask = 0u64;
-        for (i, &byte) in block.iter().enumerate() {
-            mask |= u64::from(byte == extra) << i;
-        }
-        (stage1_masks(block), mask)
+        (stage1_masks(block), dispatch::equal_to(block, extra))
     }
 }
 
@@ -637,11 +631,8 @@ pub fn stage1_masks_search(block: &[u8; 64], extra: u8) -> (Stage1, u64, u64) {
     )))]
     {
         let (stage1, first) = stage1_masks_with(block, extra);
-        let mut brackets = 0u64;
-        for (i, &byte) in block.iter().enumerate() {
-            brackets |= u64::from(matches!(byte, b'{' | b'}' | b'[' | b']')) << i;
-        }
-        (stage1, first, brackets)
+        let Nesting { opens, closes, .. } = nesting(block);
+        (stage1, first, opens | closes)
     }
 }
 
@@ -683,25 +674,41 @@ pub fn nesting(block: &[u8; 64]) -> Nesting {
         target_feature = "neon"
     )))]
     {
-        let mut found = Nesting::default();
-        for (i, &byte) in block.iter().enumerate() {
-            found.quote |= u64::from(byte == b'"') << i;
-            found.opens |= u64::from(byte | 0x20 == b'{') << i;
-            found.closes |= u64::from(byte | 0x20 == b'}') << i;
-            found.commas |= u64::from(byte == b',') << i;
-            found.backslash |= u64::from(byte == b'\\') << i;
-            found.breaks |= u64::from(byte == b'\n') << i;
-            found.text |= u64::from(byte > b' ') << i;
+        #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has just been found to have AVX2.
+            #[allow(unsafe_code)]
+            return unsafe { crate::avx2::nesting(block) };
         }
-        found
+        dispatch::nesting(block)
     }
+}
+
+/// Whether the CPU has AVX2 and what came with it: `avx2,bmi1,bmi2,popcnt,pclmulqdq`. For a loop compiled
+/// a second time with them.
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+#[must_use]
+#[inline]
+pub fn has_wide() -> bool {
+    std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("popcnt")
+        && std::is_x86_feature_detected!("pclmulqdq")
+        && std::is_x86_feature_detected!("bmi1")
+        && std::is_x86_feature_detected!("bmi2")
 }
 
 /// The bytes from each opening quote to before its closing one, where the block starts outside a
 /// string: bit i is the parity of `quotes` up to it.
 #[must_use]
 #[inline]
+#[allow(clippy::needless_return, reason = "each target keeps one of the arms")]
 pub fn between_quotes(quotes: u64) -> u64 {
+    #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("pclmulqdq") {
+        // SAFETY: the CPU has just been found to have it.
+        #[allow(unsafe_code)]
+        return unsafe { crate::avx2::between_quotes(quotes) };
+    }
     #[cfg(all(
         any(feature = "simd", feature = "simd-index"),
         target_arch = "aarch64",
@@ -732,35 +739,21 @@ mod dispatch {
         classify64, digit_run, find, label_or_backslash, lacks_all, skip_ws,
     };
 
-    // x86_64 with runtime detection: AVX2 when the CPU has it, else the SSE2 baseline.
-    #[cfg(all(
-        feature = "simd",
-        feature = "std",
-        pjr_unverified_tiers,
-        target_arch = "x86_64",
-        target_feature = "sse2"
-    ))]
-    pub(crate) use crate::avx2::dispatch::{classify64, digit_run, skip_ws, string_stop};
-    // The AVX2 table has no entry for this kernel yet, so it runs at SSE2 width on AVX2 CPUs: half
-    // the lanes per compare, still one pass.
-    #[cfg(all(
-        feature = "simd",
-        feature = "std",
-        pjr_unverified_tiers,
-        target_arch = "x86_64",
-        target_feature = "sse2"
-    ))]
-    pub(crate) use crate::sse2::{find, label_or_backslash, lacks_all};
-
-    #[cfg(all(
-        feature = "simd",
-        target_arch = "x86_64",
-        target_feature = "sse2",
-        not(all(feature = "std", pjr_unverified_tiers))
-    ))]
+    // Every x86_64 CPU has SSE2. Wider vectors serve single kernels that ask the CPU themselves.
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     pub(crate) use crate::sse2::{
-        classify64, digit_run, find, label_or_backslash, lacks_all, skip_ws, string_stop,
+        classify64, digit_run, equal_to, find, label_or_backslash, lacks_all, nesting, seen,
+        skip_ws, string_stop,
     };
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon"
+        )
+    )))]
+    pub(crate) use crate::swar::{equal_to, nesting, seen};
 
     // Every other target, and any build without `simd`: the fastest safe backend per kernel. The
     // array loop wins the run kernels (string_stop on string bodies: about 1.5x faster than SWAR on

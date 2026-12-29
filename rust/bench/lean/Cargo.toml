@@ -8,6 +8,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Calls that need an optional feature, timed by `scripts/rust/cpus.ts` alone.
+jobs = ["partial-json-repair/select", "partial-json-repair/serde"]
+
 [dependencies]
 partial-json-repair = { path = "../../crates/partial-json-repair" }
 

@@ -8,8 +8,8 @@
 //! (no escape needed, frequent in prose), and appended each run through a capacity-checked
 //! `push_str`.
 //!
-//! Two tiers: a safe one on every target, and NEON behind `escape-neon` (the core turns it on for
-//! aarch64 only while a paired measurement shows it winning, as for `simd-index`).
+//! Two tiers: a safe one on every target, and one loop over blocks whose test is SSE2 under `simd` or
+//! NEON under `escape-neon` (the core turns each on for its own targets).
 
 use alloc::string::String;
 
@@ -49,16 +49,22 @@ const fn needs(byte: u8) -> bool {
 /// Appends `text` escaped as a JSON string body to `out`.
 #[inline]
 pub fn escape_into(text: &str, out: &mut String) {
-    #[cfg(all(
-        feature = "escape-neon",
-        target_arch = "aarch64",
-        target_feature = "neon"
+    #[cfg(any(
+        all(
+            feature = "escape-neon",
+            target_arch = "aarch64",
+            target_feature = "neon"
+        ),
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")
     ))]
-    neon::escape_into(text, out);
-    #[cfg(not(all(
-        feature = "escape-neon",
-        target_arch = "aarch64",
-        target_feature = "neon"
+    blocks::escape_into(text, out);
+    #[cfg(not(any(
+        all(
+            feature = "escape-neon",
+            target_arch = "aarch64",
+            target_feature = "neon"
+        ),
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")
     )))]
     escape_safe(text, out);
 }
@@ -80,21 +86,29 @@ pub fn escape_safe(text: &str, out: &mut String) {
     out.push_str(&text[run..]);
 }
 
-#[cfg(all(
-    feature = "escape-neon",
-    target_arch = "aarch64",
-    target_feature = "neon"
+#[cfg(any(
+    all(
+        feature = "escape-neon",
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ),
+    all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")
 ))]
-#[allow(
-    unsafe_code,
-    reason = "NEON intrinsics and writes into reserved spare capacity"
-)]
-mod neon {
+#[allow(unsafe_code, reason = "writes into reserved spare capacity")]
+mod blocks {
+    #[cfg(target_arch = "aarch64")]
+    use super::neon::first_escape;
     use super::{String, escape_of, needs};
-    use core::arch::aarch64::{
-        uint8x16_t, vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
-        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vst1q_u8,
-    };
+
+    /// Where the first byte of `block` stands that needs an escape.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn first_escape(block: &[u8; 16]) -> Option<usize> {
+        use crate::{Vector, sse2::Sse2};
+        let v = Sse2::load(block);
+        let hits = v.lt(0x20).or(v.eq(b'"')).or(v.eq(b'\\')).movemask();
+        (hits != 0).then(|| hits.trailing_zeros() as usize)
+    }
 
     pub(super) fn escape_into(text: &str, out: &mut String) {
         let bytes = text.as_bytes();
@@ -110,17 +124,13 @@ mod neon {
         let base = base.cast::<u8>();
         let mut written = 0usize;
         let mut at = 0usize;
-        let (space, quote, slash) = (splat(0x1f), splat(b'"'), splat(b'\\'));
-        while at + 16 <= bytes.len() {
-            let v = load(bytes, at);
-            store(base, written, v);
-            let hit = or(le(v, space), or(eq(v, quote), eq(v, slash)));
-            if max(hit) == 0 {
+        while let Some(block) = bytes.get(at..).and_then(|rest| rest.first_chunk()) {
+            store(base, written, block);
+            let Some(first) = first_escape(block) else {
                 at += 16;
                 written += 16;
                 continue;
-            }
-            let first = first_hit(hit);
+            };
             at += first;
             written += first;
             while at < bytes.len() && needs(bytes[at]) {
@@ -142,22 +152,15 @@ mod neon {
     }
 
     #[inline(always)]
-    fn load(bytes: &[u8], at: usize) -> uint8x16_t {
-        debug_assert!(at + 16 <= bytes.len());
-        let from = bytes.as_ptr().wrapping_add(at);
-        // SAFETY: 16 bytes from `from` lie inside `bytes`.
-        unsafe { vld1q_u8(from) }
-    }
-    #[inline(always)]
     fn at(base: *mut u8, written: usize) -> *mut u8 {
         // `written` stays inside the reserved capacity (see `escape_into`); the writes check nothing.
         base.wrapping_add(written)
     }
     #[inline(always)]
-    fn store(base: *mut u8, written: usize, v: uint8x16_t) {
-        let to = at(base, written);
+    fn store(base: *mut u8, written: usize, block: &[u8; 16]) {
+        let to = at(base, written).cast::<[u8; 16]>();
         // SAFETY: 16 bytes past `written` fit the reserve (see `escape_into`).
-        unsafe { vst1q_u8(to, v) }
+        unsafe { to.write_unaligned(*block) }
     }
     #[inline(always)]
     fn put(base: *mut u8, written: usize, run: &[u8]) -> usize {
@@ -166,6 +169,34 @@ mod neon {
         // String's spare capacity.
         unsafe { core::ptr::copy_nonoverlapping(run.as_ptr(), to, run.len()) };
         written + run.len()
+    }
+}
+
+#[cfg(all(
+    feature = "escape-neon",
+    target_arch = "aarch64",
+    target_feature = "neon"
+))]
+#[allow(
+    unsafe_code,
+    reason = "NEON intrinsics; the feature is enabled at compile time"
+)]
+mod neon {
+    use core::arch::aarch64::{
+        uint8x16_t, vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+
+    /// Where the first byte of `block` stands that needs an escape.
+    #[inline(always)]
+    pub(super) fn first_escape(block: &[u8; 16]) -> Option<usize> {
+        // SAFETY: the array holds the sixteen bytes read, at any alignment.
+        let v = unsafe { vld1q_u8(block.as_ptr()) };
+        let hit = or(
+            le(v, splat(0x1f)),
+            or(eq(v, splat(b'"')), eq(v, splat(b'\\'))),
+        );
+        (max(hit) != 0).then(|| first_hit(hit))
     }
     #[inline(always)]
     fn splat(byte: u8) -> uint8x16_t {

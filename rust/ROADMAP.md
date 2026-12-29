@@ -14,8 +14,7 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
   - [ ] **No default call slower than the base.** Use named rows per `rust/bench/AGENTS.md`. Compare equal deliveries, including the text read after a view and the pieces returned by fragments. Edits: `query.rs`, `yy/search.rs`, `stream/held.rs`, `yy/recover/grow.rs`, `yy/at_path.rs`, `yy.rs`.
 
 1. **Finish the crate.**
-  - [ ] **AVX2: choose the reader once per call, or delete the tier.** No caller reaches `avx2.rs`: the crate leaves the kernels' `simd` feature off on x86. `bun scripts/rust/cpus.ts push` times whole calls built for AVX2 against the default on Intel and AMD. Beyond the noise ⇒ compile the reader for both and choose at the start of a call. Within it ⇒ delete `avx2.rs` and its switch. Edits: `partial-json-repair-kernels/src/lib.rs`, `avx2.rs`, `yy.rs`.
-  - [ ] **AVX-512: a third version of the same choice, or none.** The same run times it where a runner has it. It must beat the AVX2 build on whole calls and pass every test there.
+  - [ ] **x86: confirm the vector kernels on AMD and decide AVX-512.** `bun scripts/rust/cpus.ts push` times them against the last snapshot on AMD and Intel, and an AVX-512 build where a runner has it. A row slower than before ⇒ fix that kernel. AVX-512 beyond the noise on a whole call ⇒ a kernel for it beside the AVX2 ones, else delete the `avx512` feature. Edits: `partial-json-repair-kernels/src/avx2.rs`, `Cargo.toml`.
 
 2. **Verify the committed batch.** Run each separately.
   - [ ] **Counts that move between runs:** isolate drift on the edit, pretty writer, nested transcript and JSONL searches. Check both sides. A stable median alone cannot settle a gap. Edits: `rust/bench/profile.ts`, `rust/bench/insn.ts`.

@@ -19,7 +19,11 @@ const cargoHome = existsSync(standardRustup)
 const rustupHome = existsSync(standardRustup)
   ? join(homedir(), ".rustup")
   : process.env.RUSTUP_HOME;
-const rustup = existsSync(standardRustup) ? standardRustup : join(cargoHome, "bin", executable);
+// A package manager may keep it outside of Cargo's home.
+const rustup =
+  [standardRustup, join(cargoHome, "bin", executable)].find((path) => existsSync(path)) ??
+  Bun.which("rustup") ??
+  executable;
 const environment: NodeJS.ProcessEnv = { ...process.env, CARGO_HOME: cargoHome };
 if (rustupHome === undefined) delete environment.RUSTUP_HOME;
 else environment.RUSTUP_HOME = rustupHome;
@@ -33,6 +37,7 @@ const active = spawnSync(rustup, ["show", "active-toolchain"], {
   encoding: "utf8",
   env: environment,
 });
+if (active.error !== undefined) throw active.error;
 const toolchain = active.stdout.trim().split(/\s/u, 1)[0];
 if (active.status !== 0 || toolchain === undefined || toolchain === "")
   throw new Error(active.stderr.trim() || "rustup could not resolve the repository toolchain");

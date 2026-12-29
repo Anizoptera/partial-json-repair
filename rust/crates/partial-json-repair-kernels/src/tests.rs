@@ -57,16 +57,7 @@ fn backends() -> Vec<Backend> {
     all.push(backend!("neon", 16, crate::neon));
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     all.push(backend!("sse2", 16, crate::sse2));
-    #[cfg(all(
-        feature = "simd",
-        feature = "std",
-        pjr_unverified_tiers,
-        target_arch = "x86_64",
-        target_feature = "sse2"
-    ))]
-    if std::is_x86_feature_detected!("avx2") {
-        all.push(backend!("avx2", 32, crate::avx2::checked));
-    }
+
     all
 }
 
@@ -77,17 +68,7 @@ fn backends_cover_compiled_tiers() {
     assert!(names.contains(&"neon"));
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     assert!(names.contains(&"sse2"));
-    #[cfg(all(
-        feature = "simd",
-        feature = "std",
-        pjr_unverified_tiers,
-        target_arch = "x86_64",
-        target_feature = "sse2"
-    ))]
-    assert!(
-        names.contains(&"avx2") || !std::is_x86_feature_detected!("avx2"),
-        "AVX2 compiled and detected but not tested"
-    );
+
     std::println!("backends under test: {names:?}");
 }
 

@@ -81,6 +81,48 @@ fn view(input: &[u8]) -> usize {
     seen + stream.end().count()
 }
 
+/// The text of every post, and one number behind all of them, which skips the rest.
+#[cfg(feature = "jobs")]
+fn search<const LAST: bool>(input: &[u8]) -> usize {
+    use partial_json_repair::{
+        AzaJsonGot, AzaJsonPathSegment as Segment, AzaJsonQueried, AzaJsonSelectedParser,
+    };
+    thread_local! {
+        static SEARCHES: [AzaJsonSelectedParser; 2] = {
+            let key = |name: &'static str| Segment::Key(name.into());
+            [
+                vec![key("statuses"), Segment::Any, key("text")],
+                vec![key("search_metadata"), key("count")],
+            ]
+            .map(|path| AzaJsonParser::default().select(vec![path]).expect("a path"))
+        };
+    }
+    SEARCHES.with(|[texts, last]| {
+        if LAST {
+            return usize::from(matches!(last.get(input), AzaJsonGot::Lazy(_)));
+        }
+        match texts.query(input) {
+            AzaJsonQueried::Tree(hits) => hits.len(),
+            AzaJsonQueried::Recovered(_) => 0,
+        }
+    })
+}
+
+/// Writes a document read once, whichever `input` came first.
+#[cfg(feature = "jobs")]
+fn write(input: &[u8]) -> usize {
+    use partial_json_repair::AzaJsonDocument;
+    static READ: std::sync::OnceLock<AzaJsonDocument<'static>> = std::sync::OnceLock::new();
+    let read = READ.get_or_init(|| {
+        let input = Vec::leak(input.to_vec());
+        match AzaJsonParser::default().parse(&*input) {
+            Ok(read) => read.value,
+            Err(_) => panic!("a document"),
+        }
+    });
+    partial_json_repair::to_string(&read.root()).map_or(0, |text| text.len())
+}
+
 fn main() {
     // Argument parsing allocates. Keep it outside first-call accounting.
     std::sync::LazyLock::force(&CHUNK);
@@ -109,6 +151,12 @@ fn main() {
         "ours-many" => bind!(many),
         "ours-stream" => bind!(stream),
         "ours-view" => bind!(view),
+        #[cfg(feature = "jobs")]
+        "ours-texts" => (search::<false> as fn(&[u8]) -> usize, "search"),
+        #[cfg(feature = "jobs")]
+        "ours-last" => (search::<true> as fn(&[u8]) -> usize, "search"),
+        #[cfg(feature = "jobs")]
+        "ours-write" => bind!(write),
         other => {
             eprintln!("unknown lean subject {other}");
             std::process::exit(2);

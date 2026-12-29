@@ -7,7 +7,8 @@
  * `push`            sends the files of the checked commit to `origin` and collects what the free
  *                   runners print
  * `collect`         waits for the last run and prints it, pushing nothing
- * `remote <host>`   times the same calls on a Windows x86 machine reached by SSH, installing nothing
+ * `remote <host> [<commit>]`
+ *                   times the same calls on a Windows x86 machine reached by SSH, installing nothing
  * `answers`, `time` what a runner itself executes
  *
  * Pushing lives here so that every push meets the same conditions: `HLD.md` Permissions allows one
@@ -15,9 +16,9 @@
  * pushes a tag and writes to no branch but its own.
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync } from "node:fs";
 import { cpus } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { benchFiles } from "../../rust/bench/bench-files";
 import { checkedCommit } from "../owed";
@@ -28,21 +29,22 @@ const ROOT = join(import.meta.dir, "..", "..");
 /** The branch that holds only snapshots, and the workflow a push to it starts. */
 const BRANCH = "cpus";
 const WORKFLOW = "cpus.yml";
-/** Each build of the same crate, and what a processor must offer to run it. `again` is `default`
- * under a second name: what separates those two is noise. */
+/** Each build, and what a processor must offer to run it. `again` is `default` under a second name:
+ * what separates those two is noise. `before` is `default` of an earlier revision of the crates. */
 const BUILDS = {
   default: { flags: "", features: [], needs: [] },
   again: { flags: "", features: [], needs: [] },
+  before: { flags: "", features: [], needs: [] },
   avx2: { flags: "-Ctarget-cpu=x86-64-v3", features: [], needs: ["avx2", "bmi2"] },
   avx512: {
     flags: "-Ctarget-cpu=x86-64-v4",
-    features: ["--features", "partial-json-repair/avx512"],
+    features: ["partial-json-repair/avx512"],
     needs: ["avx512f", "avx512bw", "avx512vl"],
   },
 } as const;
 type Build = keyof typeof BUILDS;
 /** Whole calls, `<call>:<published file>@<bytes a feed>`: text, numbers, escapes, short values,
- * indentation, and a live view fed in tokens and in packets. */
+ * indentation, a live view fed in tokens and in packets, text beyond ASCII, a search and a write. */
 const CALLS = [
   "ours:twitter",
   "ours:citm_catalog",
@@ -56,6 +58,11 @@ const CALLS = [
   "ours-stream:twitter@4096",
   "ours-view:github_events@4096",
   "ours-view:github_events@16",
+  "ours-stream:poet@4096",
+  "ours-view:poet@16",
+  "ours-texts:twitter",
+  "ours-last:twitter",
+  "ours-write:twitter",
 ];
 const ROUNDS = 7;
 const MS = 60;
@@ -92,8 +99,8 @@ const offered = () =>
     ),
   );
 const runnable = (features: ReadonlySet<string | undefined>) =>
-  (Object.keys(BUILDS) as Build[]).filter((build) =>
-    BUILDS[build].needs.every((feature) => features.has(feature)),
+  (Object.keys(BUILDS) as Build[]).filter(
+    (build) => build !== "before" && BUILDS[build].needs.every((feature) => features.has(feature)),
   );
 
 /** Every process of a comparison, each round in the reverse order of the last, so that a machine
@@ -109,12 +116,30 @@ const argumentsOf = (call: string) => {
   const [spec = "", feed] = call.split("@");
   return feed === undefined ? [`profile:${spec}`] : [`profile:${spec}`, feed];
 };
-const lean = (build: Build, target: string[]) => {
+const lean = (build: Build, target: string[], sources = ROOT) => {
   const dir = `rust/target/cpus/${build}`;
   const { flags, features } = BUILDS[build];
-  const command = `build --locked --release --manifest-path rust/bench/lean/Cargo.toml --target-dir ${dir}`;
-  cargo([...command.split(" "), ...target, ...features], flags);
+  const manifest = join(sources, "rust/bench/lean/Cargo.toml");
+  const command = `build --release --target-dir ${dir} --features ${["jobs", ...features].join(",")}`;
+  cargo([...command.split(" "), "--manifest-path", manifest, ...target], flags);
   return join(ROOT, dir, target[1] ?? "", "release", "rust-lean");
+};
+
+/** The crates of `commit` in a folder of their own, under the program that times today's. */
+const earlier = (commit: string, into: string) => {
+  const parts = ["rust/Cargo.toml", "rust/crates"];
+  const archive = spawnSync("git", ["archive", commit, ...parts], {
+    cwd: ROOT,
+    maxBuffer: 1 << 28,
+  });
+  if (archive.status !== 0) throw new Error(archive.stderr.toString());
+  const untar = spawnSync("tar", ["-x"], { cwd: into, input: archive.stdout });
+  if (untar.status !== 0) throw new Error(untar.stderr.toString());
+  cpSync(join(ROOT, "rust/bench/lean"), join(into, "rust/bench/lean"), {
+    recursive: true,
+    filter: (path) => basename(path) !== "target",
+  });
+  return into;
 };
 
 /** What the program prints for a call. */
@@ -165,7 +190,7 @@ const answers = () => {
     const command = `test --manifest-path rust/Cargo.toml --target-dir rust/target/cpus/tests-${build}`;
     cargo(
       `${command} -p partial-json-repair-kernels -p partial-json-repair --all-features`.split(" "),
-      `${BUILDS[build].flags} --cfg pjr_unverified_tiers`.trim(),
+      BUILDS[build].flags,
     );
   }
 };
@@ -174,7 +199,16 @@ const time = async () => {
   const builds = runnable(offered());
   console.log(`processor: ${cpus()[0]?.model}; builds: ${builds.join(", ")}`);
   const cases = await benchFiles();
-  const programs = new Map(builds.map((build) => [build, lean(build, [])]));
+  using old = scratchDir("pjr-cpus-");
+  // A runner holds the last two snapshots.
+  if (spawnSync("git", ["cat-file", "-e", "HEAD^:rust/bench/lean"], { cwd: ROOT }).status === 0)
+    builds.push("before");
+  const programs = new Map(
+    builds.map((build) => [
+      build,
+      lean(build, [], build === "before" ? earlier("HEAD^", old.path) : ROOT),
+    ]),
+  );
   const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: String(MS) };
   compare(
     builds,
@@ -187,18 +221,24 @@ const time = async () => {
 };
 
 /** The programs run from a folder of their own on the other machine, which is removed with them. */
-const remote = async (host: string) => {
+const remote = async (host: string, commit?: string) => {
   const target = "x86_64-pc-windows-gnu";
   run(["rustup", "target", "add", target]);
   const cases = await benchFiles();
   // This machine's processor cannot say what that one offers; one that lacks AVX2 fails at once.
-  const builds: Build[] = ["default", "again", "avx2"];
+  const builds: Build[] = [
+    "default",
+    "again",
+    ...(commit === undefined ? [] : ["before" as const]),
+    "avx2",
+  ];
   const dir = `pjr-cpus-${process.pid}`;
   using scratch = scratchDir("pjr-cpus-");
+  using old = scratchDir("pjr-cpus-");
   mkdirSync(join(scratch.path, dir));
   for (const build of builds)
     copyFileSync(
-      `${lean(build, ["--target", target])}.exe`,
+      `${lean(build, ["--target", target], build === "before" && commit !== undefined ? earlier(commit, old.path) : ROOT)}.exe`,
       join(scratch.path, dir, `${build}.exe`),
     );
   for (const name of new Set(CALLS.map((call) => call.replaceAll(/^[^:]+:|@.*$/gu, ""))))
@@ -314,13 +354,15 @@ const collect = async () => {
   if (watched.status !== 0) throw new Error(`a job failed: ${started.url}`);
 };
 
-const [verb, host] = process.argv.slice(2);
+const [verb, host, commit] = process.argv.slice(2);
 if (verb === "push") await push();
 else if (verb === "collect") await collect();
 else if (verb === "answers") answers();
 else if (verb === "time") await time();
-else if (verb === "remote" && host !== undefined) await remote(host);
+else if (verb === "remote" && host !== undefined) await remote(host, commit);
 else {
-  console.error("usage: bun scripts/rust/cpus.ts push | collect | remote <host> | answers | time");
+  console.error(
+    "usage: bun scripts/rust/cpus.ts push | collect | remote <host> [<commit>] | answers | time",
+  );
   process.exit(2);
 }

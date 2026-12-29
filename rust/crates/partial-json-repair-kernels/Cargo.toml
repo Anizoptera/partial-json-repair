@@ -8,9 +8,8 @@ publish = false
 description = "Byte kernels for partial-json-repair: how far a string body, whitespace or digit run extends, and 64-byte class bitmaps."
 
 [features]
-# Off by default so the crate builds under `forbid(unsafe_code)`. The core crate leaves it off: no
-# unsafe tier has yet beaten the safe arrays in a paired whole-parse A/B (see each backend's doc).
-# Every unsafe backend (NEON, SSE2, AVX2) compiles only under this feature.
+# Every kernel on the vectors of the target. The core crate turns it on for x86_64, whose SSE2 every such
+# CPU has, and leaves it off for aarch64, where the kernels of `simd-index` are the ones that won.
 simd = []
 # NEON stage 1 of the structural index (`stage1_masks`, `stage1_masks_with`) and up to sixteen digits
 # of a number at once (`leading_digits`), the end of a string (`string_stop`) and the counts of lines
@@ -24,8 +23,8 @@ simd-index = []
 simd-utf8 = ["dep:simdutf8"]
 # NEON JSON string escaping alone (`escape_into`), judged as its own tier like `simd-index`.
 escape-neon = []
-# Runtime CPU detection for AVX2 needs `std::is_x86_feature_detected!` and `std::sync::OnceLock`.
-std = []
+# Asking an x86_64 CPU at run time for the wider vectors it has.
+std = ["simdutf8?/std"]
 
 [dependencies]
 simdutf8 = { version = "0.1.5", optional = true }

@@ -2,11 +2,7 @@
 //! test of one backend against SWAR checks only that backend's primitives, never a second copy of
 //! the logic.
 //!
-//! Everything here is `#[inline(always)]` so that an instantiation inside a
-//! `#[target_feature(enable = "avx2")]` function is compiled with that feature; a non-inlined
-//! call would fall back to the caller-independent baseline codegen.
-
-use crate::{Masks, Vector};
+use crate::{Masks, Nesting, Vector};
 
 /// Mask with the low `n` bits set, for `n < 64`. Used to drop the lanes that a short slice left empty.
 #[inline(always)]
@@ -20,8 +16,6 @@ const fn lane_bits<const N: usize>() -> u64 {
     if N >= 64 { u64::MAX } else { low_bits(N) }
 }
 
-// A callback can spill each AVX2 block and run its comparisons outside
-// the target-feature function. Inline the whole predicate with the loop.
 #[derive(Clone, Copy)]
 enum Run {
     String,
@@ -308,6 +302,34 @@ pub(crate) fn classify64<V: Vector<N>, const N: usize>(block: &[u8; 64]) -> Mask
     masks
 }
 
+/// Bit `i` set where `of` holds for byte `i` of `block`.
+#[inline(always)]
+fn mask64<V: Vector<N>, const N: usize>(block: &[u8; 64], of: impl Fn(V) -> V) -> u64 {
+    let (chunks, _) = block.as_chunks::<N>();
+    chunks
+        .iter()
+        .rev()
+        .fold(0, |bits, chunk| bits << N | of(V::load(chunk)).movemask())
+}
+
+#[inline(always)]
+pub(crate) fn equal_to<V: Vector<N>, const N: usize>(block: &[u8; 64], byte: u8) -> u64 {
+    mask64::<V, N>(block, |v| v.eq(byte))
+}
+
+#[inline(always)]
+pub(crate) fn nesting<V: Vector<N>, const N: usize>(block: &[u8; 64]) -> Nesting {
+    Nesting {
+        quote: equal_to::<V, N>(block, b'"'),
+        opens: mask64::<V, N>(block, |v| v.eq(b'{').or(v.eq(b'['))),
+        closes: mask64::<V, N>(block, |v| v.eq(b'}').or(v.eq(b']'))),
+        commas: equal_to::<V, N>(block, b','),
+        backslash: equal_to::<V, N>(block, b'\\'),
+        breaks: equal_to::<V, N>(block, b'\n'),
+        text: !mask64::<V, N>(block, |v| v.lt(b'!')),
+    }
+}
+
 /// Defines a backend's four public entry points by instantiating the kernels. They are public so
 /// fuzz targets and benchmarks outside this crate can compare one tier against another.
 macro_rules! entry_points {
@@ -357,3 +379,29 @@ macro_rules! entry_points {
     };
 }
 pub(crate) use entry_points;
+
+/// The kernels of a whole block, and of what a feed holds, for the vectors of a target without kernels
+/// of its own.
+macro_rules! block_entry_points {
+    ($vector:ty, $n:literal) => {
+        /// Bit `i` set where byte `i` is `byte`.
+        #[must_use]
+        #[inline]
+        pub fn equal_to(block: &[u8; 64], byte: u8) -> u64 {
+            $crate::kernels::equal_to::<$vector, $n>(block, byte)
+        }
+        /// See [`crate::nesting`].
+        #[must_use]
+        #[inline]
+        pub fn nesting(block: &[u8; 64]) -> $crate::Nesting {
+            $crate::kernels::nesting::<$vector, $n>(block)
+        }
+        /// What stands in `bytes`, which are sixteen or more.
+        #[must_use]
+        #[inline]
+        pub fn seen(bytes: &[u8]) -> $crate::Seen {
+            $crate::push_seen::seen::<$vector, $n>(bytes)
+        }
+    };
+}
+pub(crate) use block_entry_points;

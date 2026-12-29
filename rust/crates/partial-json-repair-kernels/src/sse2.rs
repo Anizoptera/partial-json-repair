@@ -64,3 +64,4 @@ impl Vector<16> for Sse2 {
 }
 
 crate::kernels::entry_points!(Sse2, 16);
+crate::kernels::block_entry_points!(Sse2, 16);

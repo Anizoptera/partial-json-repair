@@ -50,6 +50,7 @@ impl Seen {
     /// Part of a character stands there.
     pub const SPLIT: Self = Self(Self::NOT_ASCII);
 
+    #[cfg(any(test, feature = "simd", feature = "simd-index"))]
     const fn of(byte: u8) -> Self {
         Self(match byte {
             b'"' | b'\'' => Self::QUOTE,
@@ -153,9 +154,17 @@ pub fn push_seen(out: &mut Vec<u8>, bytes: &[u8]) -> Seen {
         target_feature = "neon"
     )))]
     {
-        reserve_feed(out, out.len() + bytes.len(), 0);
-        out.extend_from_slice(bytes);
-        Seen(bytes.iter().fold(0, |seen, &byte| seen | Seen::of(byte).0))
+        let end = out.len() + bytes.len();
+        if let Some(word) = crate::short(bytes) {
+            // Sixteen bytes are one store, a length known only here a call.
+            reserve_feed(out, end, word.len());
+            out.extend_from_slice(&word);
+            out.truncate(end);
+        } else {
+            reserve_feed(out, end, 0);
+            out.extend_from_slice(bytes);
+        }
+        look(bytes)
     }
 }
 
@@ -178,9 +187,106 @@ pub fn copy_seen(room: &mut [u8], bytes: &[u8]) -> Option<Seen> {
     )))]
     {
         room.copy_from_slice(bytes);
-        Some(Seen(
-            bytes.iter().fold(0, |seen, &byte| seen | Seen::of(byte).0),
-        ))
+        Some(look(bytes))
+    }
+}
+
+/// What stands in `bytes`, by the widest vectors that pay for their length.
+#[cfg(not(all(
+    any(feature = "simd", feature = "simd-index"),
+    target_arch = "aarch64",
+    target_feature = "neon"
+)))]
+#[inline]
+fn look(bytes: &[u8]) -> Seen {
+    #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+    if bytes.len() >= 64 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has just been found to have AVX2.
+        #[allow(unsafe_code)]
+        return Seen(unsafe { crate::avx2::kinds(bytes) });
+    }
+    if bytes.len() >= 16 {
+        return crate::dispatch::seen(bytes);
+    }
+    // The first and the last bytes, over and over: which stand there matters, not where.
+    let block = if let (Some(first), Some(last)) =
+        (bytes.first_chunk::<8>(), bytes.last_chunk::<8>())
+    {
+        u128::from(u64::from_le_bytes(*first)) | u128::from(u64::from_le_bytes(*last)) << 64
+    } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        (u128::from(u32::from_le_bytes(*first)) | u128::from(u32::from_le_bytes(*last)) << 32)
+            * (1 << 64 | 1)
+    } else if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
+        let four = u32::from_le_bytes([first, bytes[bytes.len() / 2], last, first]);
+        u128::from(four) * (u128::MAX / u128::from(u32::MAX))
+    } else {
+        return Seen(0);
+    };
+    crate::dispatch::seen(&block.to_le_bytes())
+}
+
+/// What stands in `bytes`, which are one vector or more: each kind is gathered over all of them and
+/// asked for once.
+#[inline(always)]
+pub(crate) fn seen<V: crate::Vector<N>, const N: usize>(bytes: &[u8]) -> Seen {
+    let kinds = |v: V| {
+        (
+            v.eq(b'"').or(v.eq(b'\'')),
+            v.eq(b'\\'),
+            v.eq(b']').or(v.eq(b'}')),
+            v.lt(0x20),
+            v.lt(0x80),
+        )
+    };
+    let last = bytes.last_chunk::<N>().expect("a vector or more");
+    let mut all = kinds(V::load(last));
+    for part in bytes.as_chunks::<N>().0 {
+        let more = kinds(V::load(part));
+        all = (
+            all.0.or(more.0),
+            all.1.or(more.1),
+            all.2.or(more.2),
+            all.3.or(more.3),
+            all.4.and(more.4),
+        );
+    }
+    let kind = |lanes: V, kind: u8| if lanes.movemask() == 0 { 0 } else { kind };
+    Seen(
+        kind(all.0, Seen::QUOTE)
+            | kind(all.1, Seen::ESCAPE)
+            | kind(all.2, Seen::CLOSER)
+            | kind(all.3, Seen::CONTROL)
+            | if all.4.movemask() == u64::MAX >> (64 - N) {
+                0
+            } else {
+                Seen::NOT_ASCII
+            },
+    )
+}
+
+/// The bits the entries of a byte's two halves share are those of [`Seen`].
+#[cfg(any(
+    all(feature = "simd", feature = "std", target_arch = "x86_64"),
+    all(
+        any(feature = "simd", feature = "simd-index"),
+        target_arch = "aarch64",
+        target_feature = "neon"
+    )
+))]
+pub(crate) mod halves {
+    pub(crate) const LOW: [u8; 16] = table(false);
+    pub(crate) const HIGH: [u8; 16] = table(true);
+
+    const fn table(high: bool) -> [u8; 16] {
+        let mut table = [0; 16];
+        let mut byte = 0;
+        while byte < 256 {
+            let (top, low) = (byte >> 4, byte & 15);
+            // Each kind of byte is every pair of its high and low halves.
+            table[if high { top } else { low }] |= super::Seen::of(byte as u8).0;
+            byte += 1;
+        }
+        table
     }
 }
 
@@ -194,27 +300,12 @@ pub fn copy_seen(room: &mut [u8], bytes: &[u8]) -> Option<Seen> {
     reason = "overlapping loads and stores inside both slices, and text proved ASCII"
 )]
 mod neon {
+    use super::halves::{HIGH, LOW};
     use alloc::vec::Vec;
     use core::arch::aarch64::{
         uint8x16_t, vandq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8, vqtbl1q_u8, vshrq_n_u8,
         vst1q_u8,
     };
-
-    /// The bits the entries of a byte's two halves share are those of [`super::Seen`].
-    const LOW: [u8; 16] = table(false);
-    const HIGH: [u8; 16] = table(true);
-
-    const fn table(high: bool) -> [u8; 16] {
-        let mut table = [0; 16];
-        let mut byte = 0;
-        while byte < 256 {
-            let (top, low) = (byte >> 4, byte & 15);
-            // Each kind of byte is every pair of its high and low halves.
-            table[if high { top } else { low }] |= super::Seen::of(byte as u8).0;
-            byte += 1;
-        }
-        table
-    }
 
     #[inline(always)]
     fn find(bytes: [u8; 16]) -> u8 {

@@ -204,9 +204,12 @@ async function json5Suite(dir: string): Promise<void> {
   using extracted = scratchDir(".json5-", dir);
   const into = extracted.path;
   {
-    const tar = Bun.spawnSync(["tar", "-xzf", join(dir, "json5-tests.tgz"), "-C", into]);
+    // A relative name: the `tar` that Git brings to Windows reads neither a drive nor a backslash.
+    const tar = Bun.spawnSync(["tar", "-xzf", "../json5-tests.tgz"], { cwd: into });
     if (tar.exitCode !== 0) throw new Error(`bench-files: tar failed: ${tar.stderr.toString()}`);
-    const files = [...new Bun.Glob("*/*/*.{json,json5,txt,js}").scanSync(into)].toSorted();
+    const files = [...new Bun.Glob("*/*/*.{json,json5,txt,js}").scanSync(into)]
+      .map((file) => file.replaceAll("\\", "/"))
+      .toSorted();
     const contents = await Promise.all(
       files.map(async (file) => ({ file, text: (await Bun.file(join(into, file)).text()).trim() })),
     );
@@ -279,7 +282,14 @@ async function ensure(dir: string, name: string, url: string, digest: string): P
   const path = join(dir, name);
   const held = Bun.file(path);
   if ((await held.exists()) && sha256(await held.bytes()) === digest) return;
-  const response = await fetch(url);
+  let response = await fetch(url);
+  // Many runners ask for the same files at once, and the host turns some away for a while.
+  for (let wait = 1; response.status >= 500 && wait <= 32; wait *= 2) {
+    // oxlint-disable-next-line no-await-in-loop -- each try waits for the one before it
+    await Bun.sleep(wait * 1000);
+    // oxlint-disable-next-line no-await-in-loop -- as above
+    response = await fetch(url);
+  }
   if (!response.ok) throw new Error(`bench-files: ${name} answered ${String(response.status)}`);
   const fetched = new Uint8Array(await response.arrayBuffer());
   const bytes = url.endsWith(".gz") ? Bun.gunzipSync(fetched) : fetched;
