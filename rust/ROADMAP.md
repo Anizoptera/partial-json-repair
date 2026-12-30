@@ -11,9 +11,8 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 **THE QUEUE** holds the closing checks. They run once, behind the last change to shipped code: each is void after another edit.
 
 1. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
-  - [ ] Count once with `bun rust/bench/insn.ts 115259cd`. Resolve regressions per delivery and keep missing evidence visible.
   - [ ] Pass `bun run check` on the settled tree.
-  - [ ] Run `bun run bench:baseline` and inspect the results.
+  - [ ] Push with `bun scripts/rust/cpus.ts push` and read `ours-stream:poet@4096` on the x86 Linux runners. It ran about 10% slower there than at `df38763a`, with level instruction counts. Near 1.0 now means the system allocator giving memory back caused it. Near 0.9 means our code did: find and fix it.
 
 ## Small oddities
 

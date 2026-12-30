@@ -254,14 +254,14 @@ Cells: bun 1.5.0 / node 26.15.1.
 
 | Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| partial-json-repair | 0.63 / 0.63 | 0.63 / 0.63 | 0.40 / 0.63 | 0.063 / 0.063 | 0.040 / 0.10 | 0.40 / 0.63 | 0.25 / 0.25 |
+| partial-json-repair | 0.63 / 0.63 | 0.63 / 0.63 | 0.40 / 0.63 | 0.040 / 0.063 | 0.040 / 0.10 | 0.40 / 0.63 | 0.25 / 0.25 |
 | `JSON.parse` | 1.0 / 1.0 | — | — | — | — | — | — |
-| jsonrepair | 0.10 / 0.16 | 0.063 / 0.10 | 0.063 / 0.16 | 0.063 / 0.16 | 0.063 / 0.10 | 0.10 / 0.16 | 0.063 / 0.10 |
+| jsonrepair | 0.10 / 0.16 | 0.063 / 0.10 | 0.10 / 0.16 | 0.063 / 0.16 | 0.063 / 0.10 | 0.10 / 0.16 | 0.063 / 0.10 |
 | partial-json | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | — | — |
-| best-effort-json-parser | 0.25 / 0.25 | 0.063 / 0.10 | 0.063 / 0.16 | 0.10 / 0.16 | — | 0.10 / 0.16 | 0.10 / 0.16 |
+| best-effort-json-parser | 0.25 / 0.25 | 0.063 / 0.10 | 0.063 / 0.16 | 0.063 / 0.16 | — | 0.10 / 0.16 | 0.10 / 0.16 |
 | json-repair-js | 1.0 / 1.0 | 0.16 / 0.16 | 0.16 / 0.16 | 0.16 / 0.16 | — | 0.25 / 0.25 | 0.16 / 0.16 |
 | untruncate-json | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | — | — |
-| repair-json-stream | 0.25 / 0.25 | 0.16 / 0.25 | 0.16 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.25 / 0.25 | 0.16 / 0.16 |
+| repair-json-stream | 0.25 / 0.25 | 0.25 / 0.25 | 0.16 / 0.25 | 0.16 / 0.25 | 0.16 / 0.25 | 0.25 / 0.25 | 0.16 / 0.25 |
 | simdjson | 1.0 / 1.0 | — | — | — | — | — | — |
 | json5 | 0.10 / 0.10 | — | 0.10 / 0.10 | — | — | 0.10 / 0.10 | 0.063 / 0.063 |
 | jsonc-parser | 0.25 / 0.40 | 0.25 / 0.40 | — | — | — | 0.25 / 0.40 | — |
@@ -302,13 +302,13 @@ Cells: webkit 22625.2.8.11.9 / chromium 160.0.8195.19 / workerd 1.20261026.1.
 
 | Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| partial-json-repair | 0.63 / 0.63 / 0.63 | 0.40 / 0.63 / 0.63 | 0.40 / 0.40 / 0.63 | 0.063 / 0.025 / 0.063 | 0.040 / 0.063 / 0.10 | 0.40 / 0.63 / 0.63 | 0.16 / 0.25 / 0.25 |
+| partial-json-repair | 0.63 / 0.63 / 0.63 | 0.40 / 0.63 / 0.63 | 0.40 / 0.40 / 0.63 | 0.040 / 0.025 / 0.063 | 0.040 / 0.063 / 0.10 | 0.40 / 0.63 / 0.63 | 0.16 / 0.25 / 0.25 |
 | `JSON.parse` | 1.0 / 1.0 / 1.0 | — | — | — | — | — | — |
 | jsonrepair | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.063 / 0.10 / 0.10 | 0.10 / 0.10 / 0.16 | 0.10 / 0.10 / 0.10 |
 | partial-json | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | — | — | — | — | — |
 | best-effort-json-parser | 0.25 / 0.25 / 0.25 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | 0.10 / 0.10 / 0.10 | — | 0.10 / 0.10 / 0.10 | 0.10 / 0.16 / 0.16 |
-| json-repair-js | 1.0 / 1.0 / 1.0 | 0.25 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | — | 0.40 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 |
-| untruncate-json | 0.40 / 0.40 / 0.40 | 0.25 / 0.40 / 0.40 | — | — | — | — | — |
+| json-repair-js | 1.0 / 1.0 / 1.0 | 0.16 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | 0.25 / 0.16 / 0.16 | — | 0.40 / 0.16 / 0.25 | 0.25 / 0.16 / 0.16 |
+| untruncate-json | 0.25 / 0.40 / 0.40 | 0.25 / 0.40 / 0.40 | — | — | — | — | — |
 | repair-json-stream | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.10 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | 0.25 / 0.16 / 0.25 |
 | json5 | 0.10 / 0.063 / 0.063 | — | 0.10 / 0.063 / 0.063 | — | — | 0.10 / 0.063 / 0.10 | 0.10 / 0.063 / 0.063 |
 | jsonc-parser | 0.25 / 0.25 / 0.25 | 0.25 / 0.25 / 0.25 | — | — | — | 0.25 / 0.25 / 0.25 | — |
@@ -402,7 +402,7 @@ Sampling can miss intervening peaks; differences do not identify allocation owne
 ## Streaming, other languages and bundle size
 
 These members are registered in `bench/prior-art/baseline.ts` and measured by the same
-`bun run bench:baseline` run as the speed table, on the same fixed rungs (Apple M4 Max, 2026-12-27, source `f5f7a427`).
+`bun run bench:baseline` run as the speed table, on the same fixed rungs (Apple M4 Max, 2026-12-30, source `bb7bc98e`).
 
 ```sh
 bun run bench:baseline:routes                     # every member: ok, fail, or unavailable with the reason
@@ -431,10 +431,10 @@ Cells: stream bun 1.5.0 / stream node 26.15.1.
 | Library | 4 KB, 16-char chunks | 4 KB, 256-char chunks | 4 KB, 4096-char chunks | 34 KB, 16-char chunks | 34 KB, 256-char chunks | 34 KB, 4096-char chunks | 1 MB, 16-char chunks | 1 MB, 256-char chunks | 1 MB, 4096-char chunks |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | partial-json-repair | 0.016 / 0.040 | 0.040 / 0.063 | 0.040 / 0.10 | 0.025 / 0.040 | 0.040 / 0.10 | 0.040 / 0.10 | 0.025 / 0.040 | 0.040 / 0.10 | 0.040 / 0.10 |
-| jsonriver | — | 0.10 / 0.25 | 0.16 / 0.40 | 0.063 / 0.16 | 0.16 / 0.25 | 0.16 / 0.40 | — | — | — |
+| jsonriver | — | 0.10 / 0.25 | 0.16 / 0.40 | 0.063 / 0.16 | 0.16 / 0.40 | 0.16 / 0.40 | — | — | — |
 | @streamparser/json | 0.10 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.16 / 0.16 | 0.16 / 0.25 | 0.16 / 0.25 | 0.10 / 0.16 | 0.10 / 0.25 | 0.10 / 0.25 |
 | ai parsePartialJson | — | 0.025 / 0.040 | 0.63 / 0.40 | — | — | — | — | — | — |
-| openai partialParse | — | 0.025 / 0.025 | 0.10 / 0.10 | — | — | — | — | — | — |
+| openai partialParse | — | 0.016 / 0.025 | 0.10 / 0.10 | — | — | — | — | — | — |
 | anthropic partialParse | — | — | 0.063 / 0.10 | — | — | — | — | — | — |
 | partial-json | — | 0.025 / 0.025 | 0.10 / 0.16 | — | — | — | — | — | — |
 <!-- /speed-table -->
@@ -475,10 +475,10 @@ Cells: native yyjson 0.13.0 rapidjson 1.1.0 simdjson 5.0.1.
 
 | Library | valid JSON | cut-off JSON | unquoted keys | unquoted keys, cut off | JSON Lines | JSONC | JSON5 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| yyjson | 4.0 | — | — | — | 1.0 | 2.5 | — |
+| yyjson | 4.0 | — | — | — | 1.0 | 4.0 | — |
 | yyjson raw numbers | 4.0 | — | — | — | — | — | — |
 | rapidjson | 1.0 | — | — | — | 0.16 | 1.0 | — |
-| simdjson | 2.5 | — | — | — | 2.5 | — | — |
+| simdjson | 4.0 | — | — | — | 2.5 | — | — |
 | simdjson ondemand | 1.6 | — | — | — | 1.6 | — | — |
 <!-- /speed-table -->
 
