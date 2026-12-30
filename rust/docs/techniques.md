@@ -47,7 +47,7 @@ These decide the remainder of step 3.
 | Decision | Ours | Others |
 |---|---|---|
 | Store a value | 16 bytes each, in input order, in one array | yyjson: the same. sonic-rs: nodes in an arena. simdjson: a tape. simd-json: a tape, or a tree built from it. jiter, serde_json: a tree of owned nodes. simdjson on demand, rsonpath: nothing |
-| Reuse memory between calls | one spare pair of buffers per thread | simdjson, simd-json: held by the caller. sonic-rs: per thread. yyjson: the caller's pool |
+| Reuse memory between calls | one spare pair of buffers per thread up to 1 MB. A longer value in a stream makes room once for as much as the last one took, on glibc with enough that is never touched for it to keep the memory | simdjson, simd-json: held by the caller. sonic-rs: per thread. yyjson: the caller's pool |
 | Read many records | one document per batch of lines | simdjson: one index per batch, optionally a second thread for the next |
 | Write an escaped string | copy and look in one step, 16 bytes (from sonic-rs) | simdjson: 16-byte flags. serde_json: a byte table |
 

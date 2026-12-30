@@ -632,6 +632,10 @@ impl Recovery<'_, '_> {
             return 0;
         }
         #[cfg(feature = "select")]
+        if prunes && !self.passed_what_leaves() {
+            return 0;
+        }
+        #[cfg(feature = "select")]
         let read = self.vals.len();
         let kept = match self.dropping {
             _ if prunes => Some(self.leave_closed(Doc::ROOT)),

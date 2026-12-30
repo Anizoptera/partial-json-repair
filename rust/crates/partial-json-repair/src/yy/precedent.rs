@@ -132,7 +132,12 @@ impl Precedents {
     #[inline]
     pub(crate) fn learn(&mut self, root: &Recovered, text: &[u8]) -> bool {
         self.damaged = self.damaged.saturating_add(1);
-        if let Some((nth, end)) = self.asked.take() {
+        let asked = self.asked.take();
+        // A stream that hands out matches early lets go of the text in front of them, and the line with it.
+        if text.get(root.extent.clone()).is_none() {
+            return false;
+        }
+        if let Some((nth, end)) = asked {
             let (extent, moved) = (&root.extent, &mut self.moved);
             let same = self.kept[nth].fits(&text[extent.start..], moved)
                 == Fit::Whole(extent.end - extent.start);

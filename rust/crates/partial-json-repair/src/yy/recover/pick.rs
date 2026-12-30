@@ -485,6 +485,7 @@ pub(super) struct HandsOut {
     text_leaves: fn(&Recovery<'_, '_>, usize) -> bool,
     leave_unselected: fn(&mut Recovery<'_, '_>) -> Vec<usize>,
     settle_left_keys: fn(&mut Recovery<'_, '_>, &[usize], usize),
+    passed_what_leaves: fn(&Recovery<'_, '_>) -> bool,
     awaits_part: fn(&Recovery<'_, '_>) -> bool,
     passes_string: fn(&Recovery<'_, '_>) -> bool,
     let_go: fn(&mut Recovery<'_, '_>, usize, &[usize], bool),
@@ -504,6 +505,7 @@ static HANDS_OUT: HandsOut = HandsOut {
     text_leaves: |read, at| read.text_leaves_picking(at),
     leave_unselected: |read| read.leave_unselected_picking(),
     settle_left_keys: |read, kept, open| read.settle_left_keys_picking(kept, open),
+    passed_what_leaves: |read| read.passed_what_leaves_picking(),
     awaits_part: |read| read.awaits_part_picking(),
     passes_string: |read| read.passes_string_picking(),
     let_go: |read, from, kept, within| read.picks_let_go_picking(from, kept, within),
@@ -590,6 +592,13 @@ impl Recovery<'_, '_> {
         }
     }
 
+    /// Whether every value that [`Self::let_go`] would drop was handed out or is known to be no part.
+    #[inline]
+    pub(super) fn passed_what_leaves(&self) -> bool {
+        self.hands_out()
+            .is_none_or(|does| (does.passed_what_leaves)(self))
+    }
+
     /// Whether what is settled ends in something selected or behind its key, or a part is held back.
     #[inline]
     pub(in crate::yy) fn awaits_part(&self) -> bool {
@@ -643,36 +652,10 @@ impl Recovery<'_, '_> {
         };
         picks.certain |= self.fenced || self.is_settled();
         let mut end = self.vals.len();
-        // The value written last may stand in a container that closed behind it.
-        let is_last_read = end.checked_sub(1).is_some_and(|at| {
-            let place = self.places.as_ref().and_then(|places| places.get(at));
-            place.is_none_or(|place| place.1 >= self.last_end)
-        });
-        if cut.is_none() {
-            if self.key_pending() {
-                end -= 1;
-            } else if self.want == Want::Comma
-                && !self.in_object()
-                && is_last_read
-                && kind_of(self.vals[end - 1].tag) == Kind::Str
-                && picks.begun.is_none()
-            {
-                // A colon after it would make it a key.
-                end -= 1;
-            }
+        if cut.is_none() && self.key_pending() {
+            end -= 1;
         }
         end = end.min(self.dropping.unwrap_or(end));
-        // The end of the input may have cut the scalar it stands behind: that is told with the root.
-        if cut.is_none()
-            && !self.arriving()
-            && end == self.vals.len()
-            && is_last_read
-            && end > picks.next
-            && self.last_end >= self.json.trim_ascii_end().len()
-            && !matches!(kind_of(self.vals[end - 1].tag), Kind::Array | Kind::Object)
-        {
-            end -= 1 + usize::from(self.in_object());
-        }
         // The end of a scalar the caller stopped in is no end of it.
         if cut.is_some_and(|cut| !cut.ended)
             && picks.what.delivery != Delivery::Values
@@ -708,6 +691,7 @@ impl Recovery<'_, '_> {
 
     fn walk_values(&mut self, picks: &mut Picks, end: usize, cut: Option<&Ending<'_>>) {
         let late = cut.is_some();
+        let waits = !late && self.last_scalar_waits(picks);
         // The open containers not walked yet, and the innermost one that is.
         let mut opened = Vec::new();
         let mut older = self.open;
@@ -750,6 +734,10 @@ impl Recovery<'_, '_> {
                     at -= usize::from(level.object);
                     break;
                 }
+                if waits && level.at == self.open && self.is_last_scalar(at) {
+                    at -= usize::from(level.object);
+                    break;
+                }
                 nth = level.walked;
                 dead = level.dead;
                 if let Some(key) = key
@@ -761,6 +749,9 @@ impl Recovery<'_, '_> {
                     level.dead |= self.options.on_dangerous_key == Dangerous::Reject;
                 }
             } else {
+                if waits && self.is_last_scalar(at) {
+                    break;
+                }
                 (state, skip) = picks.root();
             }
             if !dead && let Some(level) = picks.levels.last() {
@@ -810,6 +801,43 @@ impl Recovery<'_, '_> {
             at += 1;
         }
         picks.next = at;
+    }
+
+    /// Whether the last value waits for more text, if it is a scalar no container closed behind. Only the
+    /// walk can tell that, as it knows the container of each value it meets.
+    fn last_scalar_waits(&self, picks: &Picks) -> bool {
+        // A colon after it would make it a key.
+        let may_be_key = self.want == Want::Comma
+            && !self.in_object()
+            && picks.begun.is_none()
+            && self
+                .vals
+                .last()
+                .is_some_and(|val| kind_of(val.tag) == Kind::Str);
+        // The end of the input may have cut it: that is told with the root.
+        let may_be_cut = !self.arriving() && self.last_end >= self.json.trim_ascii_end().len();
+        may_be_key || may_be_cut && !self.key_pending()
+    }
+
+    fn is_last_scalar(&self, at: usize) -> bool {
+        at + 1 == self.vals.len()
+            && !matches!(kind_of(self.vals[at].tag), Kind::Array | Kind::Object)
+    }
+
+    /// Whether the walk passed every value that [`Recovery::let_go`] would drop. All that may be left is what
+    /// stays: a key without its value, the last scalar, and what the caller's policy drops. A value that
+    /// left before the walk met it would be missing from what the caller gets, and nothing would tell.
+    fn passed_what_leaves_picking(&self) -> bool {
+        let Some(picks) = &self.picks else {
+            return true;
+        };
+        let end = self.vals.len() - usize::from(self.key_pending());
+        let end = end.min(self.dropping.unwrap_or(end));
+        let object = self.in_object();
+        picks.next >= end
+            || self.is_last_scalar(end - 1)
+                && picks.next + usize::from(object) >= end - 1
+                && self.last_child(self.open, object) == Some(end - 1)
     }
 
     /// Finds the levels of the open containers up to `to`, which were walked before.

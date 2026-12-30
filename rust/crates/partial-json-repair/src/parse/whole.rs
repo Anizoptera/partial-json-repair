@@ -2800,12 +2800,22 @@ impl Arrival {
     }
 }
 
-/// How many bytes at the end start a character the next ones may complete.
+/// How many bytes at the end start a character the next ones may complete. Asked of each piece of a
+/// stream, and nearly every one ends in ASCII: a call for those was 2% of a live view fed 16 bytes at a time.
+#[inline]
+pub(crate) fn split_character(bytes: &[u8]) -> usize {
+    match bytes.last() {
+        Some(0x80..) => split_beyond_ascii(bytes),
+        _ => 0,
+    }
+}
+
+#[inline(never)]
 #[expect(
     clippy::disallowed_methods,
     reason = "three bytes at most, and only the error tells cut from wrong"
 )]
-pub(crate) fn split_character(bytes: &[u8]) -> usize {
+fn split_beyond_ascii(bytes: &[u8]) -> usize {
     let tail = &bytes[bytes.len().saturating_sub(3)..];
     let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else {
         return 0;

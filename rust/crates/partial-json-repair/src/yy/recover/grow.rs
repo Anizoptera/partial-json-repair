@@ -477,6 +477,9 @@ fn grow_by(text: &mut Vec<u8>, from: usize, new: &[u8]) {
     text.resize(text.capacity().min(end + room), 0);
 }
 
+/// A value of so many bytes may be too long for its buffers to be kept for the next one.
+const LONG: usize = 1 << 19;
+
 /// So many bytes are read by the loop that reads clean input first. To enter and leave it costs as
 /// much as a few tokens read one by one.
 const MANY: usize = 48;
@@ -511,7 +514,7 @@ impl Growing {
         let settles_last = !looked_at && asked.as_ref().is_some_and(|asked| asked.guards);
         let kind = [Kind::Array, Kind::Object][usize::from(object)];
         // Enough for most records, which so take one allocation.
-        let mut vals = Vec::with_capacity(16);
+        let (text, mut vals) = super::super::growing_buffers(16);
         vals.push(Val {
             tag: kind as u64,
             payload: NONE as u64,
@@ -545,13 +548,7 @@ impl Growing {
             asked: asked.filter(|_| !settles_last),
             settles_last,
         };
-        (
-            growing,
-            Doc {
-                text: Vec::new(),
-                vals,
-            },
-        )
+        (growing, Doc { text, vals })
     }
 
     /// Goes on where recovery stands between two tokens: at `at`, `open` innermost, with `want` to
@@ -983,6 +980,10 @@ impl Growing {
         #[cfg(test)]
         COPIED_BYTES.set(COPIED_BYTES.get() + new.len());
         if text.len() < to + PAD {
+            if to >= LONG && to + PAD > text.capacity() {
+                text.truncate(from);
+                super::super::reserve_as_last(text, vals, to);
+            }
             grow_by(text, from, new);
         } else if let Some(word) = partial_json_repair_kernels::short(new) {
             // A short word carries its own trailing zeros.

@@ -403,3 +403,69 @@ fn each_line_of_a_batch_is_told_as_a_whole_read_tells_it() {
         }
     }
 }
+
+/// A match leaves as soon as it ended, and what was read is let go behind it. Each has to leave exactly
+/// once wherever the chunks part, whatever damage stands before it: both were wrong only behind damage,
+/// and only where a chunk ended with a closer.
+#[test]
+fn every_match_leaves_once_behind_any_damage() {
+    let damage = [
+        "[40]",
+        "[40]]",
+        "[40,]",
+        "[40,,1]",
+        "{'a':1}",
+        "{a:1}",
+        r#"{"a":True}"#,
+        r#"{"a":1 "b":2}"#,
+        r#"{"a" 1}"#,
+        r#"{"a"=1}"#,
+        r#"{"a":1;"b":2}"#,
+        r#"{"a":[1}"#,
+        r#"{"a":1}}"#,
+        r#"{"a":two words}"#,
+        r#"{"a":/* c */1}"#,
+        "{\"a\":1 // c\n}",
+        r#"{"a":"b "c" d"}"#,
+        "(1, 2)",
+        r#"{{"a":1}}"#,
+        "[1, ...]",
+        r#""a" + "b""#,
+        "`a`",
+        r#""\ud83d""#,
+        "NaN",
+        "0x1f",
+        "1_000",
+        "[40]  2",
+    ];
+    let names = |from: usize, to: usize| {
+        let items = (from..to).map(|n| format!(r#"{{"id":{n},"name":"user {n}"}}"#));
+        items.collect::<Vec<_>>().join(",")
+    };
+    let path = vec![
+        AzaJsonPathSegment::AnyDepth,
+        AzaJsonPathSegment::Key("name".into()),
+    ];
+    let parser = AzaJsonParser::default().select(vec![path]).unwrap();
+    let early = parser.clone().occurrences();
+    for damage in damage {
+        let input = format!("[{},{damage},{}]", names(0, 40), names(41, 300));
+        let want: Vec<_> = (0..300)
+            .filter(|n| *n != 40)
+            .map(|n| format!(r#""user {n}""#))
+            .collect();
+        for (parser, early) in [(&parser, false), (&early, true)] {
+            for size in (1..60).chain((60..6000).step_by(97)) {
+                let mut stream = parser.stream_parser();
+                let mut got = Vec::new();
+                for chunk in input.as_bytes().chunks(size) {
+                    let items = stream.feed(chunk);
+                    got.extend(items.map(|item| canonical_of(&item.unwrap().value.value)));
+                }
+                let items = stream.end();
+                got.extend(items.map(|item| canonical_of(&item.unwrap().value.value)));
+                assert_eq!(got, want, "{damage} in chunks of {size}, early: {early}");
+            }
+        }
+    }
+}

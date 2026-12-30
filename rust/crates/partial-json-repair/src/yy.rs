@@ -1662,9 +1662,10 @@ std::thread_local! {
 }
 
 /// Buffers larger than this are freed, not kept: a default that bounds memory a thread pins after
-/// one large document, at no cost to the small ones the reuse is for.
+/// one large document, at no cost to the small ones the reuse is for. The text of a stream doubles, and
+/// its last step ends a little above a power of two.
 #[cfg(feature = "std")]
-const SPARE_MAX: usize = 1 << 20;
+const SPARE_MAX: usize = (1 << 20) + (1 << 10);
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -1749,6 +1750,58 @@ pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
     Some(Doc { text, vals })
 }
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// How much text and how many values the last document held whose buffers were too large to keep.
+    static LAST_LONG: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// Makes room for a long value that has reached `held` bytes and goes on. The next long value on a thread
+/// is mostly like the last, so room for that is made at once and not by doubling. Memory nobody writes to
+/// costs nothing, but where the last was far longer that says little.
+///
+/// glibc gives freed memory back to the system once more than twice its largest freed block lies free at
+/// the end of the heap, and every page of it then has to be fetched and zeroed again. A stream frees three
+/// long blocks together: the source it held, which doubled up to twice its length, the text and the values.
+/// So the values get room they never touch, enough to outweigh the other two, and glibc keeps all three.
+/// Without it a long text in 4 KB pieces took up to twice as long (`ours-stream:poet@4096`). To double the
+/// room is too little, and to give it to the text fails where the values take more (`ours-stream:canada`).
+#[cold]
+fn reserve_as_last(text: &mut Vec<u8>, vals: &mut Vec<Val>, held: usize) {
+    #[cfg(feature = "std")]
+    {
+        let (bytes, values) = LAST_LONG
+            .try_with(core::cell::Cell::get)
+            .unwrap_or_default();
+        if held < bytes && bytes / 8 <= held {
+            let room = |last: usize, len: usize| (last + last / 8 + 2 * PAD).saturating_sub(len);
+            text.reserve_exact(room(bytes, text.len()));
+            let outweighs = if cfg!(all(target_os = "linux", target_env = "gnu")) {
+                4 * bytes / size_of::<Val>()
+            } else {
+                0
+            };
+            vals.reserve_exact(room(values, vals.len()) + outweighs);
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (text, vals, held);
+}
+
+/// Buffers for a value whose length nobody knows yet, reused from [`SPARE`] when one is kept: a stream
+/// of long values otherwise fetches both of them anew for each, one doubling after the other, and
+/// glibc hands such memory back to the system in between.
+fn growing_buffers(values: usize) -> (Vec<u8>, Vec<Val>) {
+    #[cfg(feature = "std")]
+    if let Some((mut text, mut vals)) = SPARE.try_with(core::cell::Cell::take).ok().flatten() {
+        text.clear();
+        vals.clear();
+        vals.reserve(values);
+        return (text, vals);
+    }
+    (Vec::new(), Vec::with_capacity(values))
+}
+
 /// Empty buffers for an input of `n` bytes, reused from [`SPARE`] when one is kept.
 fn buffers(n: usize) -> (Vec<u8>, Vec<Val>) {
     reserve_document(n, n / BYTES_PER_VAL + 4)
@@ -1776,6 +1829,8 @@ impl Drop for Doc {
                 core::mem::take(&mut self.vals),
             );
             let _ = SPARE.try_with(|cell| cell.set(Some(spare)));
+        } else if self.text.capacity() != 0 {
+            let _ = LAST_LONG.try_with(|last| last.set((self.text.len(), self.vals.len())));
         }
     }
 }

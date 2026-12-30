@@ -162,14 +162,6 @@ const lastOther = () => {
   const now = cratesOf("HEAD");
   return before.find((commit) => cratesOf(commit) !== now) ?? "HEAD^";
 };
-/** The allocator of Linux hands a large buffer back after each call or keeps it, depending on what
- * small one happens to stand behind it. Fetching it anew costs a tenth of the time of a long text, so a
- * change of any other size would show as a loss of the reader. 32 MB is the most it takes. */
-const KEEPS_MEMORY = {
-  MALLOC_MMAP_THRESHOLD_: String(1 << 25),
-  MALLOC_TRIM_THRESHOLD_: String(1 << 30),
-};
-
 /** What the program prints for a call. */
 interface Measured {
   readonly nanos: number;
@@ -245,7 +237,9 @@ const time = async () => {
       }),
     ),
   );
-  const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: String(MS), ...KEEPS_MEMORY };
+  // The allocator keeps its default settings, as a caller has them: tuned ones hid that a long stream
+  // waited on Linux for memory it had just given back (`reserve_as_last` in `yy.rs`).
+  const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: String(MS) };
   compare(
     builds,
     plan(builds).map(({ build, call }) => ({

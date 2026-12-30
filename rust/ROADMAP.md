@@ -8,15 +8,15 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 **Done** means: the named input returns the stated result through every public call the entry names, a test holds it and was seen red first, and the entry is deleted.
 
-**THE QUEUE** holds the closing checks. They run once, behind the last change to shipped code: each is void after another edit.
+**THE QUEUE** holds the next work on the crate. The last batch passed its closing checks.
 
-1. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
-  - [ ] Pass `bun run check` on the settled tree.
-  - [ ] Push with `bun scripts/rust/cpus.ts push` and read `ours-stream:poet@4096` on the x86 Linux runners. It ran about 10% slower there than at `df38763a`, with level instruction counts. Near 1.0 now means the system allocator giving memory back caused it. Near 0.9 means our code did: find and fix it.
+1. **A list whose items each have one closer too many costs more a byte the longer it is.** For `[[1]],[2]],…` typed records take 221 instructions a byte in 24 KB and 454 in 192 KB, and a live view fed 64 bytes at a time takes 18 times what other damage costs (`damaged/extra-close` in `rust/bench/shapes.ts`). A caller with a long damaged reply waits for it.
+  - [ ] Name what is read again for each closer, and read it once. The sweep then lists `extra-close` under neither heading.
 
 ## Small oddities
 
-- [ ] Rust: `parse` of a few hundred bytes takes up to 4% more instructions than at `115259cd` (`ours:file/jiter-sentence`, `ours:file/jiter-true_array`), some tens on each call whatever its length. Find which step was added to every call and leave it to the calls that need it.
+- [ ] Rust: `parse` of a list of literals (`ours:jiter-true_array`) takes 2.3% more instructions and 5 to 6% more cycles on Arm than at `115259cd`, and about 10% fewer instructions on x86. `ac642af2` already gave back most of the cycles that reading ahead had lost.
+- [ ] Rust: `ours:jiter-string_array` takes about 11% longer on the AMD EPYC 9V45 than at `e9391052`, in two runs. Instructions and cycles are level on Arm and in the x86 translation, so where the code lies in memory is the likely cause, not a proven one.
 - [ ] TypeScript: a selection over values joined by commas without brackets (`[1],[2]`) sees only the first; a whole read returns the list of both.
 
 ## Rivals not counted yet
