@@ -65,7 +65,13 @@ const CALLS = [
   "ours-last:twitter",
   "ours-last-parse:twitter",
   "ours-write:twitter",
+  // The same text in another form took up to forty times as much, and no row showed it.
   "ours-utf16:poet",
+  "ours-lone:twitter",
+  "ours-utf16-stream:twitter@4096",
+  "ours-utf16-stream:twitter@16",
+  "ours-utf16-view:github_events@16",
+  "ours-lone-view:github_events@16",
 ];
 const ROUNDS = 7;
 const MS = 60;

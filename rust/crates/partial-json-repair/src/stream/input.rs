@@ -183,6 +183,37 @@ impl Buffer {
         Some(seen)
     }
 
+    /// [`Self::push_open`] for UTF-16 of no more than `N` units: what stands in the text it became, and
+    /// how long that is.
+    pub(super) fn push_units<const N: usize>(
+        &mut self,
+        chunk: AzaJsonChunk<'_>,
+        to: usize,
+    ) -> Option<(Seen, usize)> {
+        // A unit takes three bytes at most, and so does the half of a pair that waited for it.
+        let most = 3 * (chunk.len() + 1);
+        let from = self.buffer.bytes().len();
+        let fits = chunk.len() < N && self.start + from + most < to;
+        if !fits
+            || !matches!(
+                (&self.buffer, chunk),
+                (Storage::Wtf8(..), AzaJsonChunk::Utf16(_))
+            )
+        {
+            return None;
+        }
+        self.record(chunk, true);
+        self.buffer.append(chunk, self.start);
+        let new = &self.buffer.bytes()[from..];
+        let mut copied = [[0; 3]; N];
+        let seen = partial_json_repair_kernels::copy_seen(copied.as_flattened_mut(), new);
+        let (seen, len) = (seen.unwrap_or(Seen::UNKNOWN), new.len());
+        if !seen.is_ascii() || seen.breaks() {
+            self.level_from = self.received();
+        }
+        Some((seen, len))
+    }
+
     /// Notes one whole chunk of `len` bytes at `start` of the stream whose text is owed
     /// ([`Self::settle`]).
     #[inline(always)]

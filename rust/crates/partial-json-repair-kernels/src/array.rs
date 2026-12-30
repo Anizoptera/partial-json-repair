@@ -27,6 +27,11 @@ impl<const N: usize> Vector<N> for Arr<N> {
     }
 
     #[inline(always)]
+    fn beyond_ascii(self) -> Self {
+        Self(self.0.map(|lane| if lane.is_ascii() { 0 } else { 0xff }))
+    }
+
+    #[inline(always)]
     fn or(self, other: Self) -> Self {
         let mut out = self.0;
         for (lane, extra) in out.iter_mut().zip(other.0) {

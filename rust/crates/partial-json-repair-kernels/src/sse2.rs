@@ -44,6 +44,12 @@ impl Vector<16> for Sse2 {
     }
 
     #[inline(always)]
+    fn beyond_ascii(self) -> Self {
+        // `movemask` reads the top bit of a lane alone, which is what such a byte has.
+        self
+    }
+
+    #[inline(always)]
     fn or(self, other: Self) -> Self {
         // SAFETY: SSE2 is enabled for this build (module `cfg`).
         Self(unsafe { _mm_or_si128(self.0, other.0) })

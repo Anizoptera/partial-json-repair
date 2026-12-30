@@ -8,7 +8,7 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 **Done** means: the named input returns the stated result through every public call the entry names, a test holds it and was seen red first, and the entry is deleted.
 
-**THE QUEUE** holds the closing checks (1). They run once, behind the last change to shipped code: each is void after another edit.
+**THE QUEUE** holds the closing checks. They run once, behind the last change to shipped code: each is void after another edit.
 
 1. **Verify the committed batch.** Run each separately. The base is `115259cd`: compare equal deliveries, including the text read after a view and the pieces returned by fragments.
   - [ ] Count once with `bun rust/bench/insn.ts 115259cd`. Resolve regressions per delivery and keep missing evidence visible.
@@ -17,6 +17,7 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 ## Small oddities
 
+- [ ] Rust: `parse` of a few hundred bytes takes up to 4% more instructions than at `115259cd` (`ours:file/jiter-sentence`, `ours:file/jiter-true_array`), some tens on each call whatever its length. Find which step was added to every call and leave it to the calls that need it.
 - [ ] TypeScript: a selection over values joined by commas without brackets (`[1],[2]`) sees only the first; a whole read returns the list of both.
 
 ## Rivals not counted yet

@@ -54,6 +54,8 @@ pub(super) struct Live {
     forced: bool,
     /// What was read since the mark cannot be undone: the root is read from its start.
     again: bool,
+    /// The values as they stood before a list was put around them, which moved them all.
+    unwrapped: Option<alloc::boxed::Box<Unwrapped>>,
     tail: StringTail,
     /// What the wrong closers read so far rest on, and the same up to the mark.
     balance: Option<Balance>,
@@ -78,6 +80,19 @@ struct Untouched {
     /// closed behind them, so what is open later does not tell them. `None`: the read still has to go
     /// back to its mark, where they are the open ones ([`Recovery::undo`]).
     within: Option<Vec<usize>>,
+}
+
+/// What putting a list around the values read so far changes. Reading the root again instead costs
+/// each view the whole text when every item closes that list too early (`[[0]],[1]],[2]]`).
+struct Unwrapped {
+    vals: Vec<Val>,
+    places: Option<Vec<(usize, usize)>>,
+    /// Only what it says of values.
+    log: Log,
+    undo: Vec<(usize, Val)>,
+    kept: usize,
+    gone: Vec<Logged>,
+    owners: Vec<(usize, usize)>,
 }
 
 /// How often a root is read from its start because a wrong closer was read wrong. After that what
@@ -305,6 +320,7 @@ impl Recovery<'_, '_> {
             look: Look::Values,
             forced: false,
             again: false,
+            unwrapped: None,
             tail: StringTail::Reread,
             balance: None,
             settled_balance: None,
@@ -411,6 +427,7 @@ impl Recovery<'_, '_> {
     /// Whether the `left` closers are fewer than `than`, which decides how a wrong one is read.
     pub(super) fn fewer(&mut self, left: i64, than: i64) -> bool {
         let fewer = left < than;
+        self.log.closers.note(self.at, than, fewer);
         if !self.touched.get()
             && let Some(balance) = self.live.as_mut().and_then(|live| live.balance.as_mut())
         {
@@ -490,7 +507,9 @@ impl Recovery<'_, '_> {
             let force = touched
                 && live.look == Look::View
                 && !(self.let_go || handed)
-                && self.at - live.mark.at > FAR;
+                && self.at - live.mark.at > FAR
+                // A list put around the values for now is not to stay. Where it always is there, it does.
+                && (live.unwrapped.is_none() || self.at - live.mark.at > 2 * FAR);
             if !touched || force {
                 live.forced |= force;
                 live.mark = self.mark();
@@ -498,6 +517,7 @@ impl Recovery<'_, '_> {
                 live.undo.clear();
                 live.gone.clear();
                 (live.kept, live.again) = (self.vals.len(), false);
+                live.unwrapped = None;
                 self.touched.set(false);
                 if let Some(room) = &mut self.room {
                     room.settle();
@@ -572,11 +592,54 @@ impl Recovery<'_, '_> {
         }
     }
 
-    /// The values moved: undoing that means reading the root again.
-    pub(super) fn moved(&mut self) {
-        if let Some(live) = &mut self.live {
-            live.again = true;
+    /// A list or object is about to be put around the values. Undoing that restores them, or reads the
+    /// root again where more than them would have to be.
+    pub(super) fn wrapping(&mut self) {
+        #[cfg(feature = "select")]
+        let selects = self.picks.is_some();
+        #[cfg(not(feature = "select"))]
+        let selects = false;
+        let restores = !selects && self.room.is_none();
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        if live.unwrapped.is_some() {
+            return;
         }
+        if !live.open || live.again || !restores {
+            live.again = true;
+            return;
+        }
+        live.unwrapped = Some(alloc::boxed::Box::new(Unwrapped {
+            vals: self.vals.clone(),
+            places: self.places.clone(),
+            log: Log {
+                repairs: self.log.repairs.clone(),
+                refusals: self.log.refusals.clone(),
+                limited: self.log.limited.clone(),
+                ..Log::default()
+            },
+            undo: core::mem::take(&mut live.undo),
+            // Nothing that changes from here on has to be kept.
+            kept: core::mem::take(&mut live.kept),
+            gone: core::mem::take(&mut live.gone),
+            owners: core::mem::take(&mut live.mark.owners),
+        }));
+        live.untouched = Untouched::default();
+    }
+
+    /// Takes the list around the values away again.
+    fn unwrap(&mut self, live: &mut Live) {
+        let Some(before) = live.unwrapped.take() else {
+            return;
+        };
+        (self.vals, self.places) = (before.vals, before.places);
+        self.log.repairs = before.log.repairs;
+        self.log.refusals = before.log.refusals;
+        self.log.limited = before.log.limited;
+        (live.undo, live.kept) = (before.undo, before.kept);
+        (live.gone, live.mark.owners) = (before.gone, before.owners);
+        self.forget_kept_from(0);
     }
 
     /// Goes on over the text as it is now. `open`: more may follow. Whether that takes anything
@@ -613,7 +676,7 @@ impl Recovery<'_, '_> {
         #[cfg(feature = "select")]
         self.stop_flow();
         (live.seen, live.open) = (self.json.len(), open);
-        self.plain = self.source.is_plain();
+        self.unlisted = self.source.malformed.is_empty();
         if let Some(balance) = &mut live.settled_balance
             && !balance.stands(self.json)
         {
@@ -736,6 +799,7 @@ impl Recovery<'_, '_> {
             self.start_over(live);
             return;
         }
+        self.unwrap(live);
         self.vals.truncate(live.kept);
         for (at, val) in live.undo.drain(..).rev() {
             if at == self.vals.len() {
@@ -824,7 +888,7 @@ impl Recovery<'_, '_> {
         live.gone.clear();
         live.tail = StringTail::Reread;
         (live.balance, live.settled_balance) = (None, None);
-        live.again = false;
+        (live.again, live.unwrapped) = (false, None);
         (live.kept, live.untouched) = (0, Untouched::default());
         let origin = self.log.origin.cast_signed();
         let before = |at: usize| at.cast_signed() < origin;
@@ -872,6 +936,10 @@ impl Recovery<'_, '_> {
         if let Some(live) = &mut self.live {
             passed(&mut live.mark.passing);
             live.gone.iter_mut().for_each(|r| each(&mut r.at, false));
+            if let Some(before) = &mut live.unwrapped {
+                before.log.places(&mut each);
+                before.gone.iter_mut().for_each(|r| each(&mut r.at, false));
+            }
         }
         #[cfg(feature = "select")]
         if let Some(picks) = &mut self.picks {
@@ -1025,6 +1093,7 @@ impl Recovery<'_, '_> {
         let mark = &live.mark;
         live.lent.is_some()
             && !live.again
+            && live.unwrapped.is_none()
             && live.barred <= mark.at
             && mark.open != NONE
             && (mark.flagged, mark.doubled) == (0, 0)

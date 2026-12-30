@@ -16,6 +16,7 @@ struct Backend {
     name: &'static str,
     width: usize,
     string_stop: fn(&[u8]) -> usize,
+    ascii_stop: fn(&[u8]) -> usize,
     skip_ws: fn(&[u8]) -> usize,
     digit_run: fn(&[u8]) -> usize,
     classify64: fn(&[u8; 64]) -> Masks,
@@ -28,6 +29,7 @@ macro_rules! backend {
             name: $name,
             width: $width,
             string_stop: k::string_stop,
+            ascii_stop: k::ascii_stop,
             skip_ws: k::skip_ws,
             digit_run: k::digit_run,
             classify64: k::classify64,
@@ -48,6 +50,7 @@ fn backends() -> Vec<Backend> {
             name: "dispatch",
             width: 32,
             string_stop: crate::string_stop,
+            ascii_stop: |bytes| crate::ascii_run(bytes).len(),
             skip_ws: crate::skip_ws,
             digit_run: crate::digit_run,
             classify64: crate::classify64,
@@ -168,7 +171,14 @@ fn check_all(backends: &[Backend], bytes: &[u8]) {
     assert_eq!(s, naive_string_stop(bytes), "swar string_stop on {bytes:?}");
     assert_eq!(w, naive_skip_ws(bytes), "swar skip_ws on {bytes:?}");
     assert_eq!(d, naive_digit_run(bytes), "swar digit_run on {bytes:?}");
+    let ascii = bytes[..s].iter().position(|b| !b.is_ascii()).unwrap_or(s);
     for b in backends {
+        assert_eq!(
+            (b.ascii_stop)(bytes),
+            ascii,
+            "{} ascii_stop on {bytes:?}",
+            b.name
+        );
         assert_eq!(
             (b.string_stop)(bytes),
             s,

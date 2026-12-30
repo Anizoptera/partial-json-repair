@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratchDir } from "../../scripts/scratch";
 import { observations } from "./observations";
@@ -57,4 +57,27 @@ test("a stopped snapshot keeps completed batches, live work waits for its finger
     using after = open("read");
     expect(after.get("changed")).toBe(3);
   }
+});
+
+test("a damaged cache keeps its readable counts and takes new ones", () => {
+  using scratch = scratchDir("pjr-damaged-");
+  const file = join(scratch.path, "cache");
+  const open = () => observations<Record<string, string>>(file, "snapshot");
+  const keys = Array.from({ length: 3000 }, (_, at) => `key ${String(at).padStart(5, "0")}`);
+  {
+    using whole = open();
+    for (const key of keys) whole.put(key, key.repeat(10));
+    whole.publish();
+  }
+  const bytes = readFileSync(file + ".sqlite");
+  const middle = Math.floor(bytes.length / 2 / 4096) * 4096;
+  writeFileSync(file + ".sqlite", bytes.fill(0xff, middle, middle + 4096));
+  using mended = open();
+  const read = keys.filter((key) => mended.get(key) === key.repeat(10));
+  expect(read.length).toBeGreaterThan(1000);
+  expect(read.length).toBeLessThan(keys.length);
+  for (const key of keys) mended.put(key, "again");
+  mended.publish();
+  using after = open();
+  expect(keys.every((key) => after.get(key) === "again")).toBe(true);
 });

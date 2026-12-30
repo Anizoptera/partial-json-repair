@@ -176,6 +176,17 @@ impl Transcoder {
         self.runs[self.run(at)].raw
     }
 
+    /// Whether every byte of `bytes`, which begin at logical offset `from`, belongs to a character or a
+    /// lone surrogate, so that lead bytes alone tell how many units they are.
+    pub(crate) fn spells(&self, bytes: &[u8], from: usize) -> bool {
+        partial_json_repair_kernels::utf8_text(bytes).is_some()
+            || !bytes.contains(&INVALID)
+                && self.runs[self.run(from)..]
+                    .iter()
+                    .take_while(|run| run.at < from + bytes.len())
+                    .all(|run| !run.raw)
+    }
+
     /// One scalar or lone surrogate at the start of `bytes`, which begin at logical offset `at`.
     pub(crate) fn decode(&self, bytes: &[u8], at: usize) -> Option<Decoded> {
         match self.raw(at) {
@@ -234,6 +245,9 @@ impl Transcoder {
                     }
                     self.units(output, &units[..len]);
                     bytes = &bytes[2 * len..];
+                }
+                if self.size == 4 && self.partial_len == 0 {
+                    bytes = self.characters(output, bytes);
                 }
                 for &byte in bytes {
                     self.partial[self.partial_len] = byte;
@@ -358,6 +372,29 @@ impl Transcoder {
     fn lone(&mut self, output: &mut Vec<u8>, value: u32) {
         let (bytes, len) = encode(value);
         self.emit(output, &bytes[..len], self.per_unit);
+    }
+
+    /// The characters of a UTF-32 file up to a value that is none: what is left of it.
+    fn characters<'b>(&mut self, output: &mut Vec<u8>, mut bytes: &'b [u8]) -> &'b [u8] {
+        loop {
+            let (mut text, mut len, mut count) = ([0; PIECE], 0, 0);
+            for &unit in bytes.as_chunks::<4>().0.iter().take(PIECE / 4) {
+                let value = match self.little {
+                    true => u32::from_le_bytes(unit),
+                    false => u32::from_be_bytes(unit),
+                };
+                let Some(character) = char::from_u32(value) else {
+                    break;
+                };
+                len += character.encode_utf8(&mut text[len..]).len();
+                count += 1;
+            }
+            if count == 0 {
+                return bytes;
+            }
+            self.emit(output, &text[..len], 4 * count);
+            bytes = &bytes[4 * count..];
+        }
     }
 
     /// UTF-16 units, all but a half of a pair that stands alone taken in runs.

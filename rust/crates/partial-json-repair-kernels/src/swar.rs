@@ -46,6 +46,11 @@ impl Vector<8> for Swar {
     }
 
     #[inline(always)]
+    fn beyond_ascii(self) -> Self {
+        Self(self.0 & HIGH)
+    }
+
+    #[inline(always)]
     fn or(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }

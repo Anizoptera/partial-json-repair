@@ -14,6 +14,7 @@ import {
 import type { DeclarationRecord } from "./api-declarations";
 import { typeScriptCheckers } from "./typescript-compilers";
 import { comparableClasses, concreteCallAliases, oldTypeParameters } from "./api-type-parameters";
+import { LANE_DEADLINE_MS } from "./run-script";
 import { scratchDir } from "./scratch";
 
 // One configuration for the in-process program and every checker command. Default libraries ship
@@ -47,7 +48,7 @@ function compilerRun(
     }
     const child = spawn(executable, args, {
       cwd: directory,
-      timeout: 20_000,
+      timeout: LANE_DEADLINE_MS,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";

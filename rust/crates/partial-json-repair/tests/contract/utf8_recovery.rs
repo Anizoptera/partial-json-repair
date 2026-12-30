@@ -312,3 +312,42 @@ fn malformed_root_bytes_spend_the_decoder_budget_before_candidate_rejection() {
         format!("\"{}\"", "?".repeat(1024))
     );
 }
+
+/// An excerpt shows the same text whatever form the input came in, wherever its edges cut a character.
+#[test]
+fn an_excerpt_is_the_same_in_every_input_form() {
+    use partial_json_repair::AzaJsonUtf16;
+    let mut parser = AzaJsonParser::default();
+    parser.recover = parser
+        .recover
+        .without(AzaJsonSwitchableRepair::UnquotedString);
+    for around in ["a", "é", "日", "😀", "a😀é日"] {
+        for (before, after) in (0..50).flat_map(|n| [0, 7, 19, 20, 60].map(|m| (n, m))) {
+            let front = format!("[\"{}\",", around.repeat(before));
+            let text = format!("{front}x,\"{}\"]", around.repeat(after));
+            let units: Vec<u16> = text.encode_utf16().collect();
+            // A half pair in the text has the excerpt taken unit by unit.
+            let mut odd = units.clone();
+            odd.insert(2, 0xD83D);
+            let at = front.encode_utf16().count();
+            let (wide, odd_wide) = (AzaJsonUtf16::new(&units), AzaJsonUtf16::new(&odd));
+            for (read, units, at) in [
+                (parser.parse(text.as_str()), &units, at),
+                (parser.parse(text.as_bytes()), &units, at),
+                (parser.parse(&wide), &units, at),
+                (parser.parse(&odd_wide), &odd, at + 1),
+            ] {
+                let failure = read.expect_err("policy refusal").failure;
+                let AzaJsonParseFailure::PolicyRefused { issue, .. } = failure else {
+                    panic!("expected policy refusal");
+                };
+                let expected = &units[at.saturating_sub(20)..units.len().min(at + 20)];
+                assert_eq!(
+                    issue.context.code_units().collect::<Vec<_>>(),
+                    expected,
+                    "{text}"
+                );
+            }
+        }
+    }
+}

@@ -43,6 +43,8 @@ pub(crate) struct Allowed {
     pub(crate) raw_controls: bool,
     /// `[1,]` ends as `[1]` does.
     pub(crate) trailing_commas: bool,
+    /// Malformed UTF-8 in text no target takes refuses nothing, and is not looked for.
+    pub(crate) malformed_unread: bool,
 }
 
 /// Inputs up to this long are copied to the stack: allocating costs as much as reading a short one.
@@ -104,7 +106,9 @@ pub(crate) fn read_with<'i, T>(
     };
     let taken = take(&mut from)?;
     from.peek();
-    (from.cur == from.reader.end && !from.lost && from.checked()).then_some(taken)
+    // A string that was taken had all of the input checked: this is for what was passed.
+    let text = allowed.malformed_unread || from.checked();
+    (from.cur == from.reader.end && !from.lost && text).then_some(taken)
 }
 
 // SAFETY of every read through `cur` below: it stands inside the copied text or at its end, `PAD`

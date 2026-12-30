@@ -569,10 +569,10 @@ impl AzaJsonStreamParser<AzaJsonValues> {
     }
 
     /// Adds borrowed views of the value still being written. Ask for them before the first feed:
-    /// the stream then keeps its reading between views.
+    /// the stream then keeps its reading between views. Of the values delivered before, none is shown.
     #[must_use]
     pub fn viewed(self) -> AzaJsonStreamParser<AzaJsonViewed<AzaJsonValues>> {
-        AzaJsonStreamParser(self.0)
+        AzaJsonStreamParser(self.0.shown())
     }
 
     /// Yields the values this chunk completes. An object or list leaves with its closer, so

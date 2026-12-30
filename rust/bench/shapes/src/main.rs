@@ -209,14 +209,41 @@ fn text(group: Group, make: Make, size: usize) -> String {
 
 /// Feeds `text` in chunks of `size` bytes and drops what each feed gives.
 macro_rules! feed {
-    ($stream:expr, $text:expr, $size:expr) => {{
+    ($stream:expr, $text:expr, $size:expr) => {
+        feed_all!($stream, $text.as_bytes(), $size)
+    };
+}
+
+macro_rules! feed_all {
+    ($stream:expr, $all:expr, $size:expr) => {{
         let mut stream = $stream;
         let mut items = 0;
-        for chunk in $text.as_bytes().chunks($size) {
+        for chunk in $all.chunks($size) {
             items += stream.feed(chunk).count();
         }
         black_box(items + stream.end().count());
     }};
+}
+
+/// [`feed_all`] with a look at the open value after each chunk.
+macro_rules! view_all {
+    ($all:expr, $size:expr) => {{
+        let mut stream = AzaJsonStreamParser::new(plain()).viewed();
+        for chunk in $all.chunks($size) {
+            black_box(stream.feed(chunk).count());
+            black_box(stream.view().is_ok());
+        }
+        black_box(stream.end().count());
+    }};
+}
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+/// Behind the first quote of the text, where a string begins, or its start.
+fn in_a_string(text: &str) -> usize {
+    text.find('\"').map_or(0, |quote| quote + 1)
 }
 
 fn plain() -> AzaJsonParser {
@@ -388,15 +415,37 @@ fn calls() -> Vec<Call> {
             Box::new(move |t| feed!(AzaJsonStreamParser::new(parser.clone()), t, 4096)),
         ));
     }
+    calls.push(("view-64", Box::new(|t| view_all!(t.as_bytes(), 64))));
+    // The same text in another form, which must cost much the same.
+    for (name, size) in [("utf16-stream-4k", 4096), ("utf16-stream-16", 16)] {
+        let feed = move |t: &str| feed_all!(AzaJsonStreamParser::new(plain()), units(t), size);
+        calls.push((name, Box::new(feed)));
+    }
+    let parser = named();
     calls.push((
-        "view-64",
-        Box::new(move |t| {
-            let mut stream = AzaJsonStreamParser::new(plain()).viewed();
-            for chunk in t.as_bytes().chunks(64) {
-                black_box(stream.feed(chunk).count());
-                black_box(stream.view().is_ok());
-            }
-            black_box(stream.end().count());
+        "utf16-selected-16",
+        Box::new(move |t| feed_all!(parser.stream_parser(), units(t), 16)),
+    ));
+    let parser = named().fragments().expect("scalars");
+    calls.push((
+        "utf16-fragments-16",
+        Box::new(move |t| feed_all!(parser.stream_parser(), units(t), 16)),
+    ));
+    calls.push(("utf16-view-64", Box::new(|t| view_all!(units(t), 64))));
+    calls.push((
+        "lone-view-64",
+        Box::new(|t| {
+            let mut units = units(t);
+            units.insert(in_a_string(t), 0xD83D);
+            view_all!(units, 64);
+        }),
+    ));
+    calls.push((
+        "malformed-view-64",
+        Box::new(|t| {
+            let mut bytes = t.as_bytes().to_vec();
+            bytes.insert(in_a_string(t), 0xFF);
+            view_all!(bytes, 64);
         }),
     ));
     calls

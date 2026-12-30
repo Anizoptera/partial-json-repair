@@ -479,3 +479,37 @@ pub(crate) fn plain_to(source: &[u8]) -> usize {
     }
     source.len()
 }
+
+/// Whether structure or layout stands on both sides of each string in `records`, each within one of
+/// `quotes`, and nothing outside them `holds_text`, as a quote does. Where two strings lost a quote
+/// each, the text between them counts as one and hides the brackets in it. The last one may be open.
+pub(crate) fn strings_stand_apart(
+    records: &[u8],
+    quotes: &[u8],
+    holds_text: impl Fn(&u8) -> bool,
+) -> bool {
+    // A call around a value is damage that hides nothing.
+    let opens = |b: &u8| matches!(b, b'(' | b',' | b':' | b'[' | b'{' | ..=b' ');
+    let closes = |b: &u8| matches!(b, b')' | b',' | b':' | b']' | b'}' | ..=b' ');
+    let mut at = 0;
+    while let Some(next) = records[at..].iter().position(&holds_text) {
+        let from = at + next;
+        let quote = records[from];
+        if !quotes.contains(&quote) {
+            return false;
+        }
+        at = from + 1;
+        while let Some(stop) = records[at..].iter().position(|&b| b == quote || b == b'\\') {
+            at += stop + 1;
+            if records[at - 1] == quote {
+                break;
+            }
+            at = records.len().min(at + 1);
+        }
+        let before = from.checked_sub(1).and_then(|before| records.get(before));
+        if !(before.is_none_or(opens) && records.get(at).is_none_or(closes)) {
+            return false;
+        }
+    }
+    true
+}

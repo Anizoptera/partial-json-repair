@@ -1027,6 +1027,7 @@ mod tests {
             },
             &mut roots,
             None,
+            None,
         );
         let batch = batch.expect("clean lines");
         assert_eq!(roots.len(), inputs.len());

@@ -19,6 +19,7 @@ const fn lane_bits<const N: usize>() -> u64 {
 #[derive(Clone, Copy)]
 enum Run {
     String,
+    AsciiString,
     Whitespace,
     Digits,
 }
@@ -27,7 +28,8 @@ impl Run {
     #[inline(always)]
     fn stops<V: Vector<N>, const N: usize>(self, v: V) -> u64 {
         match self {
-            Self::String => quote_escape_control(v),
+            Self::String => quote_escape_control(v).movemask(),
+            Self::AsciiString => quote_escape_control(v).or(v.beyond_ascii()).movemask(),
             Self::Whitespace => non_space(v),
             Self::Digits => non_digit(v),
         }
@@ -37,6 +39,7 @@ impl Run {
     const fn stops_at(self, byte: u8) -> bool {
         match self {
             Self::String => matches!(byte, b'"' | b'\'' | b'\\' | ..0x20),
+            Self::AsciiString => Self::String.stops_at(byte) || !byte.is_ascii(),
             Self::Whitespace => !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'),
             Self::Digits => !byte.is_ascii_digit(),
         }
@@ -103,6 +106,11 @@ fn both_ends<const N: usize>(bytes: &[u8]) -> Option<([u8; N], usize)> {
 #[inline(always)]
 pub(crate) fn string_stop<V: Vector<N>, const N: usize>(bytes: &[u8]) -> usize {
     first_hit::<V, N>(bytes, Run::String)
+}
+
+#[inline(always)]
+pub(crate) fn ascii_stop<V: Vector<N>, const N: usize>(bytes: &[u8]) -> usize {
+    first_hit::<V, N>(bytes, Run::AsciiString)
 }
 
 /// Index of the first backslash or the first start of `label` in `bytes`, whichever comes first,
@@ -236,12 +244,8 @@ pub(crate) fn lacks_all<V: Vector<N>, const N: usize, const K: usize>(
 
 /// Either quote, a backslash, or a control byte: the bytes every string body stops on.
 #[inline(always)]
-fn quote_escape_control<V: Vector<N>, const N: usize>(v: V) -> u64 {
-    v.eq(b'"')
-        .or(v.eq(b'\''))
-        .or(v.eq(b'\\'))
-        .or(v.lt(0x20))
-        .movemask()
+fn quote_escape_control<V: Vector<N>, const N: usize>(v: V) -> V {
+    v.eq(b'"').or(v.eq(b'\'')).or(v.eq(b'\\')).or(v.lt(0x20))
 }
 
 #[inline(always)]
@@ -339,6 +343,12 @@ macro_rules! entry_points {
         #[inline]
         pub fn string_stop(bytes: &[u8]) -> usize {
             $crate::kernels::string_stop::<$vector, $n>(bytes)
+        }
+        /// Where [`crate::ascii_run`] ends.
+        #[must_use]
+        #[inline]
+        pub fn ascii_stop(bytes: &[u8]) -> usize {
+            $crate::kernels::ascii_stop::<$vector, $n>(bytes)
         }
         /// See [`crate::skip_ws`].
         #[must_use]

@@ -229,7 +229,7 @@ fn whole_root<'c>(
         _ => partial_json_repair_kernels::text_lines_and_units(bytes)
             .map(|(text, place)| (text, Some(place)))?,
     };
-    let success = crate::parse::StreamValues::whole(parser, text)?;
+    let success = crate::parse::StreamValues::whole(parser, text, false)?;
     let place = place.unwrap_or_else(|| partial_json_repair_kernels::lines_and_units(bytes));
     Some((Ok(success), text, place))
 }
@@ -310,7 +310,11 @@ enum ViewState<T> {
 pub struct ViewedStream {
     stream: ValueStream,
     state: Option<ViewState<AzaJsonDocument<'static>>>,
+    /// The value delivered last, while a view shows what may only be prose behind it.
+    delivered: Option<AzaJsonSnapshot<AzaJsonDocument<'static>>>,
     next_index: usize,
+    /// A view may be asked for, so the value delivered last is kept for it.
+    shows: bool,
     /// What the last view told of its end, where the caller asked.
     told: core::cell::OnceCell<Told>,
     /// A chunk that was one whole value, until the caller takes it. Not in the drain, which every token
@@ -325,6 +329,8 @@ pub struct ViewedStream {
 pub struct ViewedSelectedStream {
     stream: SelectedStream,
     state: Option<ViewState<alloc::vec::Vec<AzaJsonMatch<'static, AzaJsonDocument<'static>>>>>,
+    /// As [`ViewedStream::delivered`].
+    delivered: Option<AzaJsonSelectedSnapshot>,
     matches: alloc::vec::Vec<AzaJsonMatch<'static, AzaJsonDocument<'static>>>,
     value_index: usize,
 }
@@ -335,7 +341,9 @@ impl ViewedStream {
         Self {
             stream,
             state: None,
+            delivered: None,
             next_index: 0,
+            shows: true,
             told: core::cell::OnceCell::new(),
             whole: None,
             told_whole: None,
@@ -345,7 +353,10 @@ impl ViewedStream {
     /// A stream of whole values: an object or list arrives with its closer, however the text is cut
     /// into chunks.
     pub(super) fn of_values(stream: ValueStream) -> Self {
-        let mut viewed = Self::new(stream);
+        let mut viewed = Self {
+            shows: false,
+            ..Self::new(stream)
+        };
         viewed.stream.hold();
         if settles_at_its_closer(&viewed.stream.parser)
             && let Some(held) = &mut viewed.stream.held
@@ -355,9 +366,26 @@ impl ViewedStream {
         viewed
     }
 
+    /// The same stream for a caller who asks for views.
+    pub(super) fn shown(mut self) -> Self {
+        self.shows = true;
+        self
+    }
+
+    /// Counts a value handed out, and keeps it for a view.
+    #[inline]
+    fn deliver(&mut self, item: &AzaJsonStreamItem<'static>) {
+        if !self.shows && item.is_ok() {
+            self.next_index += 1;
+        } else {
+            remember(item, &mut self.state, &mut self.next_index);
+        }
+    }
+
     /// Remembers the value a caller took last of many read at once and not all taken.
     fn remember_run(&mut self) {
-        if let Some(held) = &self.stream.held
+        if self.shows
+            && let Some(held) = &self.stream.held
             && let Some(last) = held.last_of_run(&self.stream.parser)
         {
             let index = self.next_index - 1;
@@ -594,7 +622,12 @@ impl ViewedStream {
             // read copy the document.
             // Nearly every view finds neither, and dropping nothing still costs a call.
             if self.state.is_some() || arrived.standing.is_some() {
-                self.state = (arrived.standing.is_some()).then_some(ViewState::Standing(None));
+                let standing = arrived.standing.is_some();
+                let before = self.state.take();
+                if let Some(ViewState::Held(delivered)) = before {
+                    self.delivered = Some(delivered);
+                }
+                self.state = standing.then_some(ViewState::Standing(None));
             }
             if let Some(held) = &self.stream.held
                 && let Some(arrived) = held.arrived()
@@ -621,8 +654,8 @@ impl ViewedStream {
                     }),
                 };
             }
-        } else if matches!(self.state, Some(ViewState::Standing(_))) {
-            self.state = None;
+        } else if matches!(self.state, None | Some(ViewState::Standing(_))) {
+            self.state = self.delivered.take().map(ViewState::Held);
         }
         match self.state.as_ref() {
             None | Some(ViewState::Standing(_)) => Ok(None),
@@ -637,7 +670,7 @@ impl ViewedStream {
     /// Stops parsing and releases retained source and snapshot state.
     pub fn close(&mut self) {
         self.stream.close();
-        self.state = None;
+        (self.state, self.delivered) = (None, None);
     }
 
     #[inline]
@@ -777,7 +810,7 @@ impl ViewedDrain<'_> {
                 {
                     stream.stream.delivered += 1;
                     // No view can be taken between two of them: the drain remembers the last one.
-                    if held.none_waits() {
+                    if stream.shows && held.none_waits() {
                         remember(&item, &mut stream.state, &mut stream.next_index);
                     } else {
                         stream.next_index += 1;
@@ -787,7 +820,7 @@ impl ViewedDrain<'_> {
                 cursor.advance(&mut stream.stream, values::Capture::Value)?
             }
         };
-        remember(&item, &mut stream.state, &mut stream.next_index);
+        stream.deliver(&item);
         Some(item)
     }
 }
@@ -853,6 +886,7 @@ impl ViewedSelectedStream {
         Self {
             stream,
             state: None,
+            delivered: None,
             matches: alloc::vec::Vec::new(),
             value_index: 0,
         }
@@ -896,20 +930,23 @@ impl ViewedSelectedStream {
     /// Keeps the matches of the value still arriving as the view, or drops one that is over.
     fn show(&mut self, shown: Option<AzaJsonSelectedSnapshot>) {
         if let Some(snapshot) = shown {
+            if let Some(ViewState::Held(delivered)) = self.state.take() {
+                self.delivered = Some(delivered);
+            }
             self.state = Some(match self.stream.stream.standing() {
                 Some(_) => ViewState::Standing(Some(snapshot)),
                 None => ViewState::Live(snapshot),
             });
         } else if matches!(
             self.state,
-            Some(
+            None | Some(
                 ViewState::Live(AzaJsonSnapshot {
                     completion: AzaJsonCompletion { cut: Some(_), .. },
                     ..
                 }) | ViewState::Standing(_)
             )
         ) {
-            self.state = None;
+            self.state = self.delivered.take().map(ViewState::Held);
         }
     }
 
@@ -934,7 +971,7 @@ impl ViewedSelectedStream {
     /// Stops parsing and releases retained input, matches, and snapshot state.
     pub fn close(&mut self) {
         self.stream.stream.close();
-        self.state = None;
+        (self.state, self.delivered) = (None, None);
         self.matches.clear();
     }
 

@@ -3,7 +3,7 @@
 
 /**
  * Git's commit-msg hook: refuses a message that names something private, a `perf` message citing no
- * numeric B/A ratio (`scripts/perf-claim.ts`), and a commit changing crate
+ * numeric B/A ratio (`scripts/perf-claim.ts`), the message of an earlier commit, and a commit changing crate
  * code (a `.rs` file under `rust/crates/`, the conformance runner excepted) whose message names no live item of THE QUEUE (`Queue-Item: <n>` or
  * `Queue-Item: defect`; `scripts/queue.ts` says why).
  *
@@ -37,6 +37,26 @@ if (leaks.length > 0) {
   process.exit(1);
 }
 
+// A message file left from the last commit describes work this one does not carry. An amend, whose
+// author date Git takes from HEAD, keeps its message on purpose.
+const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" });
+const earlier = git("log", "-100", "--format=%at%x01%h%x01%B%x00")
+  .split("\0")
+  .map((entry) => entry.trim().split("\u0001"));
+const authored = /\d{9,}/u.exec(process.env.GIT_AUTHOR_DATE ?? "")?.[0];
+const amends = authored !== undefined && authored === earlier[0]?.[0];
+const same = earlier.find(([, , text]) => text !== undefined && text.trim() === message.trim());
+if (same !== undefined && !amends) {
+  console.error(
+    [
+      `commit-msg: this is the whole message of ${same[1] ?? "an earlier commit"}, so it does not describe this commit.`,
+      "  The step that writes the message file failed or did not run. Write the message for THIS diff,",
+      "  read that the write succeeded, and send the commit in a later call.",
+    ].join("\n"),
+  );
+  process.exit(1);
+}
+
 // Report only what the hook checks. The author may already have the counts.
 if (uncitedPerfClaim(message)) {
   console.error(
@@ -53,9 +73,7 @@ if (uncitedPerfClaim(message)) {
 
 // Only crate changes need a work label. The conformance runner measures results
 // and ships no recovery code.
-const staged = execFileSync("git", ["diff", "--cached", "--name-only", "-z"], {
-  encoding: "utf8",
-}).split("\0");
+const staged = git("diff", "--cached", "--name-only", "-z").split("\0");
 const crateCode = staged.some(
   (path) =>
     path.startsWith("rust/crates/") &&

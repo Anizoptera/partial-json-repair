@@ -4,6 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { LANE_DEADLINE_MS } from "../scripts/run-script";
 import { scratchDir } from "../scripts/scratch";
 
 it.each([undefined, "--build"])("preserves retained release archives during cleanup %j", (mode) => {
@@ -30,7 +31,7 @@ it.each([undefined, "--build"])("preserves retained release archives during clea
     const child = spawnSync("bash", [script, ...(mode === undefined ? [] : [mode])], {
       env,
       encoding: "utf8",
-      timeout: 2000,
+      timeout: LANE_DEADLINE_MS,
     });
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).toBe(0);
@@ -54,7 +55,7 @@ it("refuses output deletion when tracked-file discovery fails", () => {
     const child = spawnSync("bash", [script, "--build"], {
       encoding: "utf8",
       env: { ...process.env, GIT_DIR: join(scratch, "missing-git"), GIT_WORK_TREE: scratch },
-      timeout: 2000,
+      timeout: LANE_DEADLINE_MS,
     });
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).not.toBe(0);
@@ -84,7 +85,11 @@ it("preserves every output when another cleanup target contains tracked files", 
     writeFileSync(generated, "keep until ownership is resolved");
     writeFileSync(protectedFile, "tracked source");
     execFileSync("git", ["-C", scratch, "add", "--", protectedFile], { env });
-    const child = spawnSync("bash", [script, "--build"], { env, encoding: "utf8", timeout: 2000 });
+    const child = spawnSync("bash", [script, "--build"], {
+      env,
+      encoding: "utf8",
+      timeout: LANE_DEADLINE_MS,
+    });
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).not.toBe(0);
     expect(existsSync(generated), "earlier output was deleted before preflight finished").toBe(

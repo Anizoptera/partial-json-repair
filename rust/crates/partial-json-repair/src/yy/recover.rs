@@ -77,7 +77,7 @@ const OTHER_CLOSER: u64 = 0x40;
 /// On an open container's kind byte: it stands where a key belongs, so closing it removes it.
 const KEYLESS: u64 = 0x80;
 /// On a finished root's kind byte: the source holds its items or members without brackets.
-const UNBRACED: u64 = 0x40;
+pub(super) const UNBRACED: u64 = 0x40;
 /// On a number's kind byte: its text is not how the source spells it, so its offset does not tell where
 /// it stands there. The offset alone cannot say so.
 const BESIDE: u64 = 0x40;
@@ -174,14 +174,75 @@ pub(crate) struct Log {
     /// Dangerous keys met, by their place among the parser's names, and how often.
     pub(crate) blocked: Vec<(usize, usize)>,
     /// How many repairs of each kind left with parts of the value handed out before.
-    #[cfg_attr(
-        not(any(feature = "report", feature = "select")),
-        expect(dead_code, reason = "reports read it")
-    )]
     pub(crate) earlier: Vec<(AzaJsonRepairKind, usize)>,
+    /// What wrong closers were read by, for the lines behind (`precedent`).
+    pub(super) closers: ClosersAsked,
+    /// Something else in it was read by where the text ends.
+    pub(super) rests_on_the_end: bool,
+}
+
+/// By which counts of the closers left in the text wrong ones were read. A count further on that
+/// leads to the same answers has a line like this one read the same way.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ClosersAsked {
+    /// Where, whether fewer than how many are left, and the answer.
+    asked: [(usize, i64, bool); 2],
+    /// More than two: which ones is not kept.
+    count: u8,
+}
+
+impl ClosersAsked {
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[cold]
+    pub(super) fn note(&mut self, at: usize, than: i64, fewer: bool) {
+        let known = usize::from(self.count).min(self.asked.len());
+        // A stream asks again once more text arrived.
+        let again = self.asked[..known]
+            .iter()
+            .position(|asked| (asked.0, asked.1) == (at, than));
+        if let Some(asked) = self.asked.get_mut(again.unwrap_or(known)) {
+            *asked = (at, than, fewer);
+        }
+        if again.is_none() {
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    /// The least and the most closers left behind `end` for which each answer stays. `text`: what the
+    /// places count from.
+    pub(super) fn hold(&self, text: &[u8], end: usize) -> Option<(i64, i64)> {
+        let (mut least, mut most) = (i64::MIN, i64::MAX);
+        for &(at, than, fewer) in self.asked.get(..usize::from(self.count))? {
+            // So many closers behind the end are as many as asked for behind the place.
+            let edge = than - Closers::between(text, at, end)?;
+            if fewer {
+                most = most.min(edge - 1);
+            } else {
+                least = least.max(edge);
+            }
+        }
+        Some((least, most))
+    }
 }
 
 impl Log {
+    /// Whether it holds nothing a caller is told, and nothing in the value rests on where the text ends
+    /// but how wrong closers were read.
+    pub(super) fn is_silent(&self) -> bool {
+        !(self.rests_on_the_end || self.stopped)
+            && self.refused == 0
+            && self.malformed == 0
+            && self.repairs.is_empty()
+            && self.refusals.is_empty()
+            && self.limited.is_empty()
+            && self.limit.is_none()
+            && self.blocked.is_empty()
+            && self.earlier.is_empty()
+    }
+
     /// Every place it holds but its own start, and whether it is told as a refusal.
     pub(super) fn places(&mut self, mut each: impl FnMut(&mut usize, bool)) {
         self.repairs.iter_mut().for_each(|r| each(&mut r.at, false));
@@ -448,13 +509,27 @@ struct RowWalk {
 
 /// Closers minus openers in a stretch of text, strings left out.
 #[derive(Clone, Copy)]
-struct Closers {
+pub(super) struct Closers {
     to: usize,
     in_string: bool,
     net: i64,
 }
 
 impl Closers {
+    /// Behind `at`, which stands in no string, to the end of `json`.
+    pub(super) fn behind(json: &[u8], at: usize) -> i64 {
+        let mut closers = Self::from(at);
+        closers.count_on(json);
+        closers.net
+    }
+
+    /// Between two places outside strings; `None`: the second stands in one.
+    pub(super) fn between(json: &[u8], from: usize, to: usize) -> Option<i64> {
+        let mut closers = Self::from(from);
+        closers.count_on(&json[..to]);
+        (!closers.in_string).then_some(closers.net)
+    }
+
     fn from(from: usize) -> Self {
         Self {
             to: from,
@@ -465,6 +540,25 @@ impl Closers {
 
     /// Counts on up to the end of `json`, which starts with the text counted before.
     fn count_on(&mut self, json: &[u8]) {
+        while let Some(block) = json.get(self.to..).and_then(<[u8]>::first_chunk::<64>) {
+            let found = partial_json_repair_kernels::nesting(block);
+            let mut carry = crate::index::Carry::at(self.in_string);
+            let (_, _, inside) = carry.strings(found.quote, found.backslash);
+            // Outside a string a backslash is a byte like any other, and one at the end reaches past it.
+            if found.backslash & !inside != 0 || block[63] == b'\\' {
+                self.count_bytes(&json[..self.to + 64]);
+                continue;
+            }
+            self.net += i64::from((found.closes & !inside).count_ones());
+            self.net -= i64::from((found.opens & !inside).count_ones());
+            self.in_string = carry.inside_string();
+            self.to += 64;
+        }
+        self.count_bytes(json);
+    }
+
+    /// The same byte by byte.
+    fn count_bytes(&mut self, json: &[u8]) {
         while let Some(rest) = json.get(self.to..).filter(|rest| !rest.is_empty()) {
             if self.in_string {
                 self.to += partial_json_repair_kernels::string_stop(rest);
@@ -598,8 +692,8 @@ pub(super) struct Recovery<'t, 'p> {
     /// The input from the root's first byte on.
     json: &'t [u8],
     source: Text<'t>,
-    /// [`Text::is_plain`].
-    plain: bool,
+    /// The clean loop may read what stands undamaged: nothing in the text is to be listed.
+    unlisted: bool,
     /// Where the next malformed place to list stands.
     malformed_at: usize,
     options: &'p AzaJsonParser,
@@ -786,7 +880,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         Self {
             json,
             source,
-            plain: source.is_plain(),
+            unlisted: source.malformed.is_empty(),
             malformed_at: usize::MAX,
             options,
             text,
@@ -877,7 +971,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         let Self {
             json: _,
             source: _,
-            plain,
+            unlisted,
             malformed_at,
             options: _,
             text,
@@ -944,7 +1038,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         Recovery {
             json: source.bytes,
             source,
-            plain,
+            unlisted,
             malformed_at,
             options,
             text,
@@ -1144,6 +1238,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         };
         self.note_places();
         self.count_what_stayed();
+        self.log.rests_on_the_end = self.at_the_end && self.log.closers.is_empty();
         #[cfg(feature = "select")]
         if let Some(picks) = &picks {
             picks.spell_out_left(self);
@@ -1825,6 +1920,7 @@ impl Recovery<'_, '_> {
             self.last_end = self.at;
             return true;
         }
+        self.wrapping();
         self.brackets = if list && !self.marked() {
             Brackets::MissingAroundWords
         } else {
@@ -1859,7 +1955,6 @@ impl Recovery<'_, '_> {
             path.insert(0, Step::Index(0));
         }
         // Closed containers hold their size, not positions, so the values may move together.
-        self.moved();
         #[cfg(feature = "select")]
         if let Some(picks) = &mut self.picks {
             picks.start_over();
@@ -2216,7 +2311,7 @@ impl Recovery<'_, '_> {
                 // distinguish data from prose. A clean run could consume
                 // an arbitrary number of extra items up to the chunk edge.
                 && !self.log.stopped
-                && self.plain
+                && self.unlisted
                 && self.options.repair_broken
                 && (!extra || self.room.is_none() && !within)
                 && self.clean_from(self.json[at])
@@ -2230,6 +2325,9 @@ impl Recovery<'_, '_> {
                 } else {
                     self.clean(None)
                 };
+                if !self.source.utf8 {
+                    self.mark_lone(written);
+                }
                 if self.decoded_to.is_some() {
                     return End::Paused;
                 }
@@ -3375,6 +3473,20 @@ impl Recovery<'_, '_> {
             return self.held.min(self.plain_within.end);
         }
         self.held
+    }
+
+    /// Marks the strings from value `from` on that hold a lone surrogate. The clean loop takes every
+    /// string for text, and one such string must not have recovery read all the others.
+    #[cold]
+    fn mark_lone(&mut self, from: usize) {
+        for val in &mut self.vals[from..] {
+            let (at, len) = (val.payload as usize, (val.tag >> 8) as usize);
+            if kind_of(val.tag) == Kind::Str
+                && partial_json_repair_kernels::utf8_text(&self.text[at..at + len]).is_none()
+            {
+                val.tag |= u64::from(LONE);
+            }
+        }
     }
 
     /// Text exactly as the source spells it, but for [`Self::clean_text`].

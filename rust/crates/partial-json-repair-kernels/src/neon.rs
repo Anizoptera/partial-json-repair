@@ -50,6 +50,11 @@ impl Vector<16> for Neon {
     }
 
     #[inline(always)]
+    fn beyond_ascii(self) -> Self {
+        Self(below(self.0, 0))
+    }
+
+    #[inline(always)]
     fn or(self, other: Self) -> Self {
         // SAFETY: NEON is enabled for this build (module `cfg`).
         Self(unsafe { vorrq_u8(self.0, other.0) })

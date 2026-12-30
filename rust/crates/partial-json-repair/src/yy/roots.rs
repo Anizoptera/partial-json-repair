@@ -690,6 +690,11 @@ impl<'t, 'p> Roots<'t, 'p> {
             && (begins || self.follows_a_value())
     }
 
+    /// The same where this one began to read that line: what it read is dropped ([`Self::go_on`]).
+    pub(crate) fn gives_line(&self) -> bool {
+        !(self.done || self.prose) && self.between.is_empty() && self.starts_a_line()
+    }
+
     /// Whether only white space stands between the last value and where the next one may start, which
     /// is known already where that told that the last one is data ([`Self::stands_alone`]).
     fn follows_a_value(&self) -> bool {
@@ -841,13 +846,14 @@ impl<'t, 'p> Roots<'t, 'p> {
                         || reading.reader.text_arrives()) =>
                 {
                     self.at = reading.start;
-                    let len = self.json.len() - reading.start;
-                    let bound = self.max_carry().min(self.options.max_scalar.get());
-                    if len <= bound {
+                    let rest = &self.json[reading.start..];
+                    // The layout behind it is no part of it.
+                    let word = rest.iter().position(ends_word).unwrap_or(rest.len());
+                    let scalar = word > self.options.max_scalar.get();
+                    if !scalar && rest.len() <= self.max_carry() {
                         return Step::Waits;
                     }
                     if self.options.fail_fast {
-                        let scalar = len > self.options.max_scalar.get();
                         self.done = true;
                         let resource = if scalar {
                             AzaJsonResource::Scalar

@@ -108,14 +108,46 @@ fn search<const LAST: bool>(input: &[u8]) -> usize {
     })
 }
 
-/// Parses the text as a JavaScript host holds it.
+/// The text as a JavaScript host holds it. `LONE`: half a surrogate pair stands in its first string.
 #[cfg(feature = "jobs")]
-fn utf16(input: &[u8]) -> usize {
+fn units<const LONE: bool>(input: &[u8]) -> &'static [u16] {
     static UNITS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
-    let text = || std::str::from_utf8(input).expect("text");
-    let units = UNITS.get_or_init(|| text().encode_utf16().collect());
-    let input = partial_json_repair::AzaJsonUtf16::new(black_box(units));
+    black_box(UNITS.get_or_init(|| {
+        let text = std::str::from_utf8(input).expect("text");
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        if LONE {
+            let quote = units.iter().position(|&unit| unit == u16::from(b'"'));
+            units.insert(quote.expect("a string") + 1, 0xD83D);
+        }
+        units
+    }))
+}
+
+#[cfg(feature = "jobs")]
+fn utf16<const LONE: bool>(input: &[u8]) -> usize {
+    let input = partial_json_repair::AzaJsonUtf16::new(units::<LONE>(input));
     usize::from(AzaJsonParser::default().parse(&input).is_ok())
+}
+
+#[cfg(feature = "jobs")]
+fn utf16_stream(input: &[u8]) -> usize {
+    let mut stream = AzaJsonStreamParser::new(AzaJsonParser::default());
+    let mut values = 0;
+    for chunk in units::<false>(input).chunks(*CHUNK) {
+        values += stream.feed(chunk).filter(Result::is_ok).count();
+    }
+    values + stream.end().filter(Result::is_ok).count()
+}
+
+#[cfg(feature = "jobs")]
+fn utf16_view<const LONE: bool>(input: &[u8]) -> usize {
+    let mut stream = AzaJsonStreamParser::new(AzaJsonParser::default()).viewed();
+    let mut seen = 0;
+    for chunk in units::<LONE>(input).chunks(*CHUNK) {
+        seen += stream.feed(chunk).count();
+        seen += usize::from(matches!(stream.view(), Ok(Some(_))));
+    }
+    seen + stream.end().count()
 }
 
 /// Writes a document read once, whichever `input` came first.
@@ -166,7 +198,15 @@ fn main() {
         #[cfg(feature = "jobs")]
         "ours-last" => (search::<true> as fn(&[u8]) -> usize, "search"),
         #[cfg(feature = "jobs")]
-        "ours-utf16" => bind!(utf16),
+        "ours-utf16" => (utf16::<false> as fn(&[u8]) -> usize, "utf16"),
+        #[cfg(feature = "jobs")]
+        "ours-lone" => (utf16::<true> as fn(&[u8]) -> usize, "utf16"),
+        #[cfg(feature = "jobs")]
+        "ours-utf16-stream" => bind!(utf16_stream),
+        #[cfg(feature = "jobs")]
+        "ours-utf16-view" => (utf16_view::<false> as fn(&[u8]) -> usize, "utf16_view"),
+        #[cfg(feature = "jobs")]
+        "ours-lone-view" => (utf16_view::<true> as fn(&[u8]) -> usize, "utf16_view"),
         // Wide vectors can lower the clock of the core for what runs next.
         #[cfg(feature = "jobs")]
         "ours-last-parse" => (

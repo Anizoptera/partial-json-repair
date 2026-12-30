@@ -161,7 +161,7 @@ impl SelectedStream {
             #[cfg(feature = "select")]
             Some(held) if held.picks_undamaged() => {
                 let (input, last) = (chunk.as_input(), chunk.final_slice());
-                let pushed = held.push_rested(input, last);
+                let pushed = held.push_rested(&stream.parser, input, last);
                 Some(pushed == Some(true) || super::held::feed_values(stream, input, last, pushed))
             }
             Some(held) if chunk.final_slice() && !held.takes_text() => held
@@ -500,12 +500,20 @@ mod tests {
         let reading = AzaJsonParser::default()
             .select(vec![named(), vec![Index(700)]])
             .unwrap();
-        let mut wrong = Vec::new();
-        for value in [
-            r#"{"id": 1, "of": [1, "a, b", {"k": "v"}], "s": "it's"}"#,
-            r#"[["a", 'b'], {"x": {}, "y": [true, null]}, "[1]"]"#,
-            r#"{"s": "say \"hi\" {a}\n", "p": ["C:\\new", "\/"]}"#,
-        ] {
+        // Matches at the end of their value and as they end, in whole pieces and in tokens.
+        let ways = [
+            (false, usize::MAX),
+            (false, 16),
+            (true, usize::MAX),
+            (true, 16),
+        ];
+        let check = |value: &str, (early, size): (bool, usize)| {
+            let kind = |parser: &crate::AzaJsonSelectedParser| match early {
+                true => parser.clone().occurrences(),
+                false => parser.clone(),
+            };
+            let (passing, reading) = (kind(&passing), kind(&reading));
+            let mut wrong = Vec::new();
             for at in 0..value.len() {
                 let (before, after) = (&value[..at], &value[at + 1..]);
                 let kept = &value[at..=at];
@@ -532,8 +540,9 @@ mod tests {
                         let [passed, read] = [&passing, &reading].map(|parser| {
                             let mut stream = parser.stream_parser();
                             let mut got: Vec<(String, _)> = Vec::new();
-                            for part in parts {
-                                got.extend(stream.feed(part).flatten().map(told));
+                            let bytes = parts.iter().map(|part| part.as_bytes());
+                            for chunk in bytes.flat_map(|part| part.chunks(size)) {
+                                got.extend(stream.feed(chunk).flatten().map(told));
                             }
                             got.extend(stream.end().flatten().map(told));
                             got
@@ -544,7 +553,30 @@ mod tests {
                     }
                 }
             }
-        }
+            wrong
+        };
+        let values = [
+            r#"{"id": 1, "of": [1, "a, b", {"k": "v"}], "s": "it's"}"#,
+            r#"[["a", 'b'], {"x": {}, "y": [true, null]}, "[1]"]"#,
+            r#"{"s": "say \"hi\" {a}\n", "p": ["C:\\new", "\/"]}"#,
+        ];
+        let wrong: Vec<String> = std::thread::scope(|threads| {
+            let runs = values
+                .iter()
+                .flat_map(|&value| ways.map(|way| (value, way)));
+            let runs: Vec<_> = runs
+                .map(|(value, way)| {
+                    let check = &check;
+                    threads.spawn(move || {
+                        let wrong = check(value, way);
+                        let told = wrong.into_iter().map(|one| format!("{way:?} {one}"));
+                        told.collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let wrong = runs.into_iter().map(|run| run.join().expect("no panic"));
+            wrong.flatten().collect()
+        });
         assert!(
             wrong.is_empty(),
             "{} wrong:\n{}",

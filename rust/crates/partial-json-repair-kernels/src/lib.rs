@@ -114,6 +114,8 @@ pub(crate) trait Vector<const N: usize>: Copy {
     /// Lanes strictly below `bound`, compared unsigned. `bound` is in `1..=0x80`: the kernels need
     /// only 0x20, b'0' and b'9' + 1, and the SWAR form is exact only in that range.
     fn lt(self, bound: u8) -> Self;
+    /// Lanes beyond ASCII: 0x80 and up.
+    fn beyond_ascii(self) -> Self;
     /// Lane-wise union of two masks.
     fn or(self, other: Self) -> Self;
     /// Lane-wise intersection of two masks.
@@ -512,28 +514,23 @@ pub fn string_stop(bytes: &[u8]) -> usize {
 #[inline]
 pub fn ascii_run(bytes: &[u8]) -> &str {
     #[cfg(all(
-        feature = "simd-index",
+        any(feature = "simd", feature = "simd-index"),
         target_arch = "aarch64",
         target_feature = "neon"
     ))]
-    {
-        let run = &bytes[..crate::neon::text_stop::<true>(bytes)];
-        debug_assert!(run.is_ascii());
-        // SAFETY: the scan stops at the first byte beyond ASCII, so none stands in `run`.
-        #[allow(unsafe_code)]
-        unsafe {
-            core::str::from_utf8_unchecked(run)
-        }
-    }
+    let stop = crate::neon::text_stop::<true>(bytes);
     #[cfg(not(all(
-        feature = "simd-index",
+        any(feature = "simd", feature = "simd-index"),
         target_arch = "aarch64",
         target_feature = "neon"
     )))]
-    {
-        let run = &bytes[..string_stop(bytes)];
-        let ascii = run.iter().position(|byte| !byte.is_ascii());
-        core::str::from_utf8(&run[..ascii.unwrap_or(run.len())]).unwrap_or_default()
+    let stop = dispatch::ascii_stop(bytes);
+    let run = &bytes[..stop];
+    debug_assert!(run.is_ascii());
+    // SAFETY: the scan stops at the first byte beyond ASCII, so none stands in `run`.
+    #[allow(unsafe_code)]
+    unsafe {
+        core::str::from_utf8_unchecked(run)
     }
 }
 
@@ -760,8 +757,8 @@ mod dispatch {
     // Every x86_64 CPU has SSE2. Wider vectors serve single kernels that ask the CPU themselves.
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     pub(crate) use crate::sse2::{
-        classify64, digit_run, equal_to, find, label_or_backslash, lacks_all, nesting, seen,
-        skip_ws, string_stop,
+        ascii_stop, classify64, digit_run, equal_to, find, label_or_backslash, lacks_all, nesting,
+        seen, skip_ws, string_stop,
     };
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
@@ -799,7 +796,7 @@ mod dispatch {
         target_arch = "aarch64",
         target_feature = "neon"
     )))]
-    pub(crate) use crate::array::a16::string_stop;
+    pub(crate) use crate::array::a16::{ascii_stop, string_stop};
     #[cfg(not(all(
         feature = "simd",
         any(

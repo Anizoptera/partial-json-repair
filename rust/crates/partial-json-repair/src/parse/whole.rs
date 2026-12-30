@@ -160,8 +160,62 @@ enum Spelling {
     Malformed(alloc::string::String),
     /// Bytes a mark declares to be UTF-16 or UTF-32.
     Wide(super::AzaJsonUtf16),
-    /// What a stream converted, malformed bytes overwritten; whether no lone surrogate is left.
-    Held(alloc::vec::Vec<u8>, bool),
+}
+
+/// The text a stream holds with each malformed byte in it overwritten by one other, so every offset
+/// stays. It is kept until the last of those leaves and only takes in what arrives: decoded anew for
+/// each read, one bad byte made live views cost the square of the text.
+#[derive(Default)]
+struct Mended {
+    bytes: alloc::vec::Vec<u8>,
+    /// Where malformed ones stood, when the caller lists or counts them.
+    malformed: alloc::vec::Vec<Range<usize>>,
+    /// Behind the last of them.
+    to: usize,
+}
+
+impl Mended {
+    /// Takes in `new`, and says whether a lone surrogate stands in it. In what a stream kept as
+    /// received (`map`) one is malformed too; in what it converted only the byte that stands for a unit
+    /// that is no character is.
+    fn take(&mut self, new: &[u8], map: Option<&crate::units::Transcoder>, counts: bool) -> bool {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(new);
+        let (mut to, mut lone) = (start, false);
+        for chunk in new.utf8_chunks() {
+            let from = to + chunk.valid().len();
+            to = from + chunk.invalid().len();
+            if from == to {
+                continue;
+            }
+            let stands = |map: &crate::units::Transcoder| {
+                !map.raw(map.start() + from)
+                    && new[from - start] != crate::units::Transcoder::INVALID
+            };
+            if map.is_some_and(stands) {
+                lone = true;
+                continue;
+            }
+            self.bytes[from..to].fill(partial_json_repair_kernels::MALFORMED_BYTE);
+            self.to = to;
+            if counts {
+                self.malformed.push(from..to);
+            }
+        }
+        lone
+    }
+
+    /// Lets go of the first `gone` bytes. `false`: nothing malformed is left.
+    fn release(&mut self, gone: usize) -> bool {
+        self.to = self.to.saturating_sub(gone);
+        self.bytes.drain(..gone.min(self.bytes.len()));
+        let past = self.malformed.partition_point(|bad| bad.end <= gone);
+        self.malformed.drain(..past);
+        for bad in &mut self.malformed {
+            *bad = bad.start.saturating_sub(gone)..bad.end - gone;
+        }
+        self.to > 0
+    }
 }
 
 impl Decoded {
@@ -186,34 +240,8 @@ impl Decoded {
         }
     }
 
-    /// Text a stream converted. In what it kept as received a surrogate is malformed too; in what
-    /// it converted only the byte that stands for a unit that is no character is.
-    fn converted(text: &[u8], map: &crate::units::Transcoder, counts: bool) -> Self {
-        let mut bytes = text.to_vec();
-        let mut malformed = alloc::vec::Vec::new();
-        let mut to = 0;
-        for chunk in text.utf8_chunks() {
-            let from = to + chunk.valid().len();
-            to = from + chunk.invalid().len();
-            if from < to
-                && (map.raw(map.start() + from) || text[from] == crate::units::Transcoder::INVALID)
-            {
-                bytes[from..to].fill(partial_json_repair_kernels::MALFORMED_BYTE);
-                if counts {
-                    malformed.push(from..to);
-                }
-            }
-        }
-        let utf8 = partial_json_repair_kernels::utf8_text(&bytes).is_some();
-        Self {
-            spelling: Spelling::Held(bytes, utf8),
-            malformed,
-        }
-    }
-
     fn whole<'t>(&'t self, input: AzaJsonInput<'t>) -> WholeText<'t> {
         let (bytes, utf8, input) = match &self.spelling {
-            Spelling::Held(bytes, utf8) => (&bytes[..], *utf8, input),
             Spelling::Malformed(text) => (text.as_bytes(), true, input),
             Spelling::Wide(units) => (units.bytes(), units.text().is_some(), units.into()),
         };
@@ -626,6 +654,8 @@ struct CleanLines {
     /// How long a line has to be to meet the caller's `max_retained`, which only streams keep to. No batch
     /// is meant to hold more either.
     pressed: Option<usize>,
+    /// How damaged lines were read, for others damaged the same way.
+    damaged: crate::yy::precedent::Precedents,
 }
 
 /// How much of `text` a batch of about `budget` bytes gets, which it copies: whole lines, since a
@@ -812,58 +842,98 @@ impl CleanLines {
                 None => Behind::Arrives,
                 _ => Behind::Unknown,
             };
-            #[cfg_attr(
-                not(feature = "safe-text"),
-                expect(unused_mut, reason = "nothing is cleaned")
-            )]
-            let (mut batch, used) = crate::yy::read_lines(
+            let lacking = !answered && roots.lacking.is_none();
+            let first = parted || roots.starts_a_line();
+            // Where the bound is near, recovery charges each value from the first one on.
+            let left = (from == 0 && to == text.len() && roots.read == 0)
+                .then_some(&mut roots.left)
+                .filter(|_| self.pressed.is_none_or(|most| to < most));
+            let (read, used) = self.read(
+                options,
                 &text[from..to],
                 crate::yy::Lines {
-                    first: parted || roots.starts_a_line(),
+                    first,
                     behind,
                     apart: roots.apart,
                     bare: (!options.filters_roots()).then_some(options.max_scalar.get()),
                     max_depth: options.max_depth.get(),
                     budget,
                 },
-                &mut self.waiting,
-                // Where the bound is near, recovery charges each value from the first one on.
-                (from == 0 && to == text.len() && roots.read == 0)
-                    .then_some(&mut roots.left)
-                    .filter(|_| self.pressed.is_none_or(|most| to < most)),
+                left,
+                (from, lacking),
+                Some(text),
             );
             self.near |= to - from > 2 * used.max(budget);
-            let lacking = !answered && roots.lacking.is_none();
-            // Before any setting reads a key.
-            #[cfg(feature = "safe-text")]
-            let cleaned =
-                options.safe_text && batch.as_mut().is_some_and(crate::yy::Doc::clean_strings);
-            #[cfg(not(feature = "safe-text"))]
-            let cleaned = false;
-            let used = batch.as_ref().map_or(used, |batch| {
-                self.keep_suiting(options, batch, (&text[from..to], used), (lacking, cleaned))
-            });
-            #[cfg_attr(
-                not(feature = "select"),
-                expect(unused_mut, reason = "nothing is skipped")
-            )]
-            let Some(mut batch) = batch.filter(|_| !self.waiting.is_empty()) else {
+            if !read {
                 self.backoff = (self.backoff * 2 + 1).min(63);
                 self.wait = self.backoff;
                 return None;
-            };
-            self.backoff = 0;
-            if from > 0 {
-                for (_, start, end) in &mut self.waiting {
-                    (*start, *end) = (*start + from, *end + from);
-                }
             }
+            self.backoff = 0;
             roots.go_on(from + used, roots.read + self.waiting.len());
-            #[cfg(feature = "select")]
-            self.drop_skipped(options, &mut batch);
-            self.batch = Some(crate::yy::shared(batch));
         }
         Some(())
+    }
+
+    /// Recovery read `root`, so lines damaged like it can be read again.
+    #[inline]
+    fn learn(&mut self, root: &Recovered, text: &[u8]) {
+        if self.damaged.learn(root, text) {
+            (self.wait, self.backoff) = (0, 0);
+        }
+    }
+
+    /// Reads `text`, which starts at `from`, into a batch. Whether any line waits now, and how much of the
+    /// text those take. `lacking`: see [`Self::keep_suiting`].
+    #[inline]
+    fn read(
+        &mut self,
+        options: &AzaJsonParser,
+        text: &[u8],
+        lines: crate::yy::Lines,
+        left: Option<&mut Option<crate::yy::Unfinished>>,
+        (from, lacking): (usize, bool),
+        whole: Option<&[u8]>,
+    ) -> (bool, usize) {
+        #[cfg_attr(
+            not(feature = "safe-text"),
+            expect(unused_mut, reason = "nothing is cleaned")
+        )]
+        let (mut batch, used) = {
+            let known = &mut self.damaged;
+            let mut damaged = whole
+                .filter(|_| !known.is_empty())
+                .map(|text| crate::yy::DamagedLines { known, text, from });
+            if let Some(damaged) = &mut damaged {
+                damaged.known.lines_begin();
+            }
+            crate::yy::read_lines(text, lines, &mut self.waiting, left, damaged)
+        };
+        // Before any setting reads a key.
+        #[cfg(feature = "safe-text")]
+        let cleaned =
+            options.safe_text && batch.as_mut().is_some_and(crate::yy::Doc::clean_strings);
+        #[cfg(not(feature = "safe-text"))]
+        let cleaned = false;
+        let used = batch.as_ref().map_or(used, |batch| {
+            self.keep_suiting(options, batch, (text, used), (lacking, cleaned))
+        });
+        #[cfg_attr(
+            not(feature = "select"),
+            expect(unused_mut, reason = "nothing is skipped")
+        )]
+        let Some(mut batch) = batch.filter(|_| !self.waiting.is_empty()) else {
+            return (false, used);
+        };
+        if from > 0 {
+            for (_, start, end) in &mut self.waiting {
+                (*start, *end) = (*start + from, *end + from);
+            }
+        }
+        #[cfg(feature = "select")]
+        self.drop_skipped(options, &mut batch);
+        self.batch = Some(crate::yy::shared(batch));
+        (true, used)
     }
 
     /// [`EveryValue::take_batch`], where `read` values of the input are read, these among them.
@@ -1117,7 +1187,7 @@ impl<'a, 'p> EveryValue<'a, 'p> {
                     reached: *reached,
                     ..*whole
                 };
-                let item = next_value(options, &mut roots, lines, answered, whole, bytes);
+                let item = next_value(options, &mut roots, lines, true, answered, whole, bytes);
                 reach_on(&item, whole, roots.at(), reached);
                 (item, roots)
             }
@@ -1127,7 +1197,7 @@ impl<'a, 'p> EveryValue<'a, 'p> {
                     ..text.whole(*input)
                 };
                 let mut roots = roots.over(whole.text, options);
-                let item = next_value(options, &mut roots, lines, answered, whole, bytes);
+                let item = next_value(options, &mut roots, lines, true, answered, whole, bytes);
                 reach_on(&item, whole, roots.at(), reached);
                 let item = item.map(|item| {
                     item.map(|item| match item {
@@ -1249,13 +1319,16 @@ fn next_value<'a>(
     options: &AzaJsonParser,
     roots: &mut Roots<'_, '_>,
     lines: &mut Option<CleanLines>,
+    // Whether they are to be read first, or were by the caller.
+    asks: bool,
     answered: &mut bool,
     whole: WholeText<'a>,
     bytes: usize,
 ) -> Poll<Option<Outcome<'a, AzaJsonDocument<'a>>>> {
     roots.allow(bytes);
     let step = loop {
-        if let Some(lines) = lines
+        if asks
+            && let Some(lines) = lines
             && let Some(line) = lines.next(whole.text.bytes, roots, options, *answered)
         {
             *answered = true;
@@ -1266,6 +1339,11 @@ fn next_value<'a>(
             step => break step,
         }
     };
+    if let (Step::Root(root), Some(lines)) = (&step, lines)
+        && !options.diagnostics.reporting()
+    {
+        lines.learn(root, whole.text.bytes);
+    }
     let outcome = match step {
         Step::Paused => return Poll::Pending,
         Step::Root(root) => options
@@ -1349,12 +1427,13 @@ pub(crate) struct StreamValues {
     /// end itself. Keys a setting acts on it leaves to recovery.
     alone: bool,
     answered: bool,
-    /// The held text decoded, while a read over it is paused.
-    decoded: Option<Decoded>,
+    /// The held text while something malformed stands in it.
+    mended: Option<Mended>,
     /// The last byte of the held text closes its outermost bracket.
     pub(crate) closes: bool,
-    /// How much of the held text is known to be UTF-8.
+    /// How much of the held text is known to be UTF-8, but for lone surrogates up to `lone_to`.
     checked: usize,
+    lone_to: usize,
     /// Where its malformed places start, when the caller counts them.
     malformed: alloc::vec::Vec<usize>,
     /// The value still arriving, as the last read for a view left it.
@@ -1499,11 +1578,12 @@ impl StreamValues {
             }),
             alone,
             answered: false,
-            decoded: None,
+            mended: None,
             apart: false,
             looked_at: false,
             closes: false,
             checked: 0,
+            lone_to: 0,
             malformed: alloc::vec::Vec::new(),
             arrived: None,
             growing: None,
@@ -1653,8 +1733,8 @@ impl StreamValues {
         held: &StreamInput<'_>,
     ) -> Option<usize> {
         use crate::units::Units;
-        // A place in converted text is none in the text that is held.
-        if self.decoded.is_some() || !self.malformed.is_empty() {
+        // The text that is held still has the malformed bytes.
+        if self.mended.is_some() || !self.malformed.is_empty() {
             return None;
         }
         let text = match held.input {
@@ -1709,13 +1789,82 @@ impl StreamValues {
     }
 
     /// The next value of a stream, read from `text` as whole input is. `None`: that takes the reader of
-    /// streams, for damage or for a root that shows no sign of data.
+    /// streams, for damage or for a root that shows no sign of data; `told`: what follows does.
     pub(crate) fn whole(
         options: &AzaJsonParser,
         text: &str,
+        told: bool,
     ) -> Option<AzaJsonSuccess<'static, AzaJsonDocument<'static>>> {
         let success = options.yy_whole(text.as_bytes(), true, &mut None)?;
-        success.value.yy_doc()?.shows_data().then_some(success)
+        (told || success.value.yy_doc()?.shows_data()).then_some(success)
+    }
+
+    /// Whether undamaged values may be read many at a time ([`Self::whole_lines`]).
+    pub(crate) const fn takes_lines(&self) -> bool {
+        self.lines.is_some()
+    }
+
+    /// Has `run` hand out the undamaged values in `from..to` of the held text, of which a value on a
+    /// line that follows tells the last to be data, if `told`. How many those are and where the last one
+    /// ends; `None`: the first is damaged, or a setting acts on it.
+    pub(crate) fn whole_lines(
+        &mut self,
+        options: &AzaJsonParser,
+        held: &StreamInput<'_>,
+        (from, to, told): (usize, usize, bool),
+        run: &mut Run,
+    ) -> Option<(usize, usize)> {
+        use crate::yy::{Behind, Lines};
+        let bytes = held.input.bytes_from(0)?;
+        let text = bytes.get(from..to)?;
+        partial_json_repair_kernels::utf8_text(text)?;
+        let lines = self.lines.as_mut()?;
+        let settings = Lines {
+            first: true,
+            behind: if told { Behind::Value } else { Behind::Nothing },
+            apart: true,
+            bare: Some(options.max_scalar.get()),
+            max_depth: options.max_depth.get(),
+            budget: text.len(),
+        };
+        lines.damaged.text_changed();
+        lines.read(options, text, settings, None, (from, false), Some(bytes));
+        let read = (lines.waiting.len(), lines.waiting.back()?.2);
+        let whole = WholeText {
+            text: Text {
+                bytes,
+                ..Text::EMPTY
+            },
+            input: AzaJsonInput::Bytes(bytes),
+            stream: Some(held),
+            reached: None,
+        };
+        run.take_from(lines, options, whole);
+        Some(read)
+    }
+
+    /// Whether another reader may take the next line though this one began to read it: nobody was shown
+    /// any of it.
+    #[inline]
+    pub(crate) fn gives_line(&self) -> bool {
+        self.arrived.is_none()
+            && self.growing.is_none()
+            && self.roots.as_ref().is_some_and(|roots| roots.gives_line())
+    }
+
+    /// Whether damaged lines were read that others may be like.
+    #[inline]
+    pub(crate) fn knows_damage(&self) -> bool {
+        let known = self.lines.as_ref().map(|lines| &lines.damaged);
+        known.is_some_and(|known| !known.is_empty())
+    }
+
+    /// See [`crate::yy::precedent::Precedents::follows`].
+    pub(crate) fn follows(&mut self, text: &[u8], at: usize) -> crate::yy::precedent::Fit {
+        let known = self.lines.as_mut().map(|lines| &mut lines.damaged);
+        known.map_or(crate::yy::precedent::Fit::No, |known| {
+            known.follows(text, at)
+        })
     }
 
     /// How many values of the stream were read.
@@ -1769,6 +1918,13 @@ impl StreamValues {
     /// The stream dropped the first `bytes` of the held text.
     pub(crate) fn release(&mut self, bytes: usize) {
         self.checked = self.checked.saturating_sub(bytes);
+        self.lone_to = self.lone_to.saturating_sub(bytes);
+        if let Some(mended) = &mut self.mended
+            && !mended.release(bytes)
+        {
+            self.checked = mended.bytes.len();
+            self.mended = None;
+        }
         #[cfg(feature = "select")]
         {
             self.seen = self.seen.saturating_sub(bytes);
@@ -1792,9 +1948,15 @@ impl StreamValues {
         let bytes = &held.input.bytes_from(0).unwrap_or_default()[..held.ready];
         // The rest of a split character has yet to arrive.
         let bytes = &bytes[..bytes.len() - split_character(bytes)];
+        // What grows is read as plain text. A lone surrogate may stand only in front of it.
+        let lone = self.lone_to > 0
+            && self.growing.is_none()
+            && (self.arrived.is_none() || self.lone_to > self.settled_to());
+        if lone || self.mended.is_some() {
+            return false;
+        }
         let utf8 = match held.input {
             Units::Text(_) => true,
-            Units::Wtf8(..) => false,
             _ => {
                 let new = &bytes[self.checked.min(bytes.len())..];
                 new.is_ascii() || partial_json_repair_kernels::utf8_text(new).is_some()
@@ -1811,9 +1973,6 @@ impl StreamValues {
         };
         #[cfg(feature = "select")]
         if self.picking.is_some() {
-            return false;
-        }
-        if self.decoded.is_some() {
             return false;
         }
         if self.arrived.is_none() {
@@ -2179,27 +2338,42 @@ impl StreamValues {
         // The rest of a split character has yet to arrive.
         let split = if ended { 0 } else { split_character(bytes) };
         let bytes = &bytes[..bytes.len() - split];
-        let mut decoded = self.decoded.take();
+        let mut mended = self.mended.take();
         let text = if let Units::Text(text) = held.input {
             Text::from(&text[..bytes.len()])
-        } else if decoded.is_none()
-            && partial_json_repair_kernels::utf8_text(&bytes[self.checked.min(bytes.len())..])
-                .is_some()
-        {
-            self.checked = bytes.len();
-            Text {
-                bytes,
-                ..Text::EMPTY
-            }
         } else {
-            let counts = options.counts_malformed();
-            decoded
-                .get_or_insert_with(|| match held.input {
-                    Units::Wtf8(_, map, _) => Decoded::converted(bytes, map, counts),
-                    _ => Decoded::malformed(bytes, counts),
-                })
-                .whole(AzaJsonInput::Bytes(bytes))
-                .text
+            let known = mended
+                .as_ref()
+                .map_or(self.checked, |held| held.bytes.len());
+            let known = known.min(bytes.len());
+            let new = &bytes[known..];
+            let map = match held.input {
+                Units::Wtf8(_, map, _) => Some(map),
+                _ => None,
+            };
+            if mended.is_none() && partial_json_repair_kernels::utf8_text(new).is_none() {
+                if map.is_some_and(|map| map.spells(new, map.start() + known)) {
+                    self.lone_to = bytes.len();
+                } else {
+                    mended = Some(Mended {
+                        bytes: bytes[..known].to_vec(),
+                        ..Mended::default()
+                    });
+                }
+            }
+            match &mut mended {
+                None => self.checked = bytes.len(),
+                Some(held) => {
+                    if held.take(new, map, options.counts_malformed()) {
+                        self.lone_to = bytes.len();
+                    }
+                }
+            }
+            Text {
+                bytes: mended.as_ref().map_or(bytes, |held| &held.bytes),
+                utf8: self.lone_to == 0,
+                malformed: mended.as_ref().map_or(&[], |held| &held.malformed),
+            }
         };
         if text.bytes.is_empty() && !ended {
             return true;
@@ -2264,6 +2438,9 @@ impl StreamValues {
         } else {
             None
         };
+        if let Some(lines) = &mut lines {
+            lines.damaged.text_changed();
+        }
         #[cfg(feature = "select")]
         let mut parked = None;
         // Lines that arrived whole are read together, and each match looked up in them: one that ended
@@ -2324,7 +2501,6 @@ impl StreamValues {
                     }
                     work = if work == usize::MAX { work } else { 0 };
                 }
-                let mut none = None;
                 #[cfg(feature = "select")]
                 let asked = by_lines.is_some();
                 #[cfg(not(feature = "select"))]
@@ -2332,12 +2508,8 @@ impl StreamValues {
                 let next = next_value(
                     options,
                     &mut roots,
-                    // They were asked just now.
-                    if run.is_some() || asked {
-                        &mut none
-                    } else {
-                        &mut lines
-                    },
+                    &mut lines,
+                    !(run.is_some() || asked),
                     &mut self.answered,
                     whole,
                     work,
@@ -2453,9 +2625,7 @@ impl StreamValues {
         }
         self.roots = Some(roots.parked());
         let finished = finished && !more;
-        if !finished {
-            self.decoded = decoded;
-        }
+        self.mended = mended;
         finished
     }
 

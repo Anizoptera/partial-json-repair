@@ -139,7 +139,7 @@
     "webpack": "5.113.0"
   },
   "overrides": {
-    "minimatch": "^11.0.1",
+    "minimatch": "^11.0.25",
     "semver": "^7.8.6",
     "sharp": "^0.35.5",
     "undici": "^7.30.1",

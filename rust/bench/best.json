@@ -2017,9 +2017,9 @@
     "answer": 2824
   },
   "ours-stream:records-comma/32768@tokens": {
-    "perByte": 1011.8271362184313,
+    "perByte": 195.0170033827394,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "ed5dbf63",
     "answer": 2824
   },
   "ours-stream:records-list/32768@4096": {
@@ -2029,9 +2029,9 @@
     "answer": 4840
   },
   "ours-stream:records-list/32768@tokens": {
-    "perByte": 1893.0072393449293,
+    "perByte": 271.91942640977345,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "ed5dbf63",
     "answer": 4840
   },
   "ours-stream:records-number/32768@4096": {
@@ -2041,9 +2041,9 @@
     "answer": 6776
   },
   "ours-stream:records-number/32768@tokens": {
-    "perByte": 968.8177744199553,
+    "perByte": 271.5972678777672,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "ed5dbf63",
     "answer": 6776
   },
   "ours-stream:roots/4096@4096": {
@@ -2053,9 +2053,9 @@
     "answer": 4096
   },
   "ours-stream:roots/4096@tokens": {
-    "perByte": 231.60874082942237,
+    "perByte": 206.69615006757303,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "ed5dbf63",
     "answer": 4096
   },
   "ours-stream:string/1048576@tokens": {

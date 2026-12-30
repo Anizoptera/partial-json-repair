@@ -422,6 +422,7 @@ mod tests {
         utf8: true,
         raw_controls: false,
         trailing_commas: false,
+        malformed_unread: false,
     };
 
     fn strict<'de, T: serde::Deserialize<'de>>(input: &'de str) -> Option<T> {
@@ -594,6 +595,43 @@ mod tests {
             ..STRICT
         };
         assert!(fill::<serde::de::IgnoredAny>(deep.as_bytes(), shallow).is_none());
+    }
+
+    /// Bytes that are no text cost a lenient read nothing where no field takes them. Whoever counts errors,
+    /// asks for a report or is strict hears of them.
+    #[test]
+    fn malformed_text_nobody_takes_is_an_error_only_where_errors_count() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Wanted {
+            n: u8,
+            name: Option<String>,
+        }
+        let read = |malformed_unread, input: &'static [u8]| {
+            let allowed = Allowed {
+                utf8: false,
+                malformed_unread,
+                ..STRICT
+            };
+            fill::<Wanted>(input, allowed)
+        };
+        let left = b"{\"x\":\"twelve bytes \xff\",\"n\":7}";
+        assert_eq!(read(true, left), Some(Wanted { n: 7, name: None }));
+        assert_eq!(read(false, left), None);
+        let taken = b"{\"name\":\"twelve bytes \xff\",\"n\":7}";
+        let name = Some(format!(
+            "twelve bytes {}",
+            partial_json_repair_kernels::MALFORMED_CHAR
+        ));
+        assert_eq!(read(true, taken), None, "recovery replaces the byte");
+        let mended = crate::parse_typed::<Wanted>(&taken[..]).unwrap();
+        assert_eq!(mended.value.value, Wanted { n: 7, name });
+        assert!(crate::AzaJsonParser::default().mends_malformed_untold());
+        let counting = crate::AzaJsonParser {
+            max_errors: core::num::NonZeroUsize::MIN,
+            ..Default::default()
+        };
+        assert!(!counting.mends_malformed_untold());
+        assert!(crate::from_slice::<Wanted>(left).is_err());
     }
 
     #[test]

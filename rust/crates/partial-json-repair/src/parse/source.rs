@@ -936,6 +936,7 @@ impl<'a> Source<'a> {
         let (bytes, valid) = match input {
             Units::Text(text) => (text.as_bytes(), true),
             Units::Bytes(bytes) => (bytes, checked),
+            Units::Wtf8(bytes, map, from) if map.spells(&bytes[..at], from) => (bytes, true),
             Units::Wide(_) | Units::Wtf8(..) => {
                 let (mut line, mut column, mut offset) = (1, 1, 0);
                 while offset < at
@@ -981,6 +982,11 @@ impl<'a> Source<'a> {
     }
 
     fn context_until(&self, at: usize, end: usize) -> AzaJsonString<'a> {
+        if let Some((before, after)) = self.text_around(at, end) {
+            let (before, first) = context_edge(before, CONTEXT_RADIUS, true);
+            let (after, last) = context_edge(after, CONTEXT_RADIUS, false);
+            return context_text(before, after, first, last);
+        }
         let bytes = match self.input {
             Units::Text(text) => text.as_bytes(),
             Units::Bytes(bytes) => bytes,
@@ -999,23 +1005,34 @@ impl<'a> Source<'a> {
         };
         let left = at.saturating_sub(CONTEXT_RADIUS * 4);
         let right = (at + CONTEXT_RADIUS * 4).min(end);
-        // Text storage is valid already: slice at the nearest character boundaries inside the
-        // window instead of re-validating it. Equal to the lossy reading, whose replacement at a
-        // cut edge lies beyond the radius (four bytes always hold at least one UTF-16 unit).
-        if let Units::Text(text) = self.input
-            && text.is_char_boundary(at)
-        {
-            let before = &text[text.ceil_char_boundary(left)..at];
-            let after = &text[at..text.floor_char_boundary(right)];
-            let (before, first) = context_edge(before, CONTEXT_RADIUS, true);
-            let (after, last) = context_edge(after, CONTEXT_RADIUS, false);
-            return context_text(before, after, first, last);
-        }
         let before = partial_json_repair_kernels::utf8_lossy(&bytes[left..at]);
         let after = partial_json_repair_kernels::utf8_lossy(&bytes[at..right]);
         let (before, first) = context_edge(&before, CONTEXT_RADIUS, true);
         let (after, last) = context_edge(&after, CONTEXT_RADIUS, false);
         context_text(before, after, first, last)
+    }
+
+    /// More than the excerpt around `at` takes on each side, where that is valid text: nearly always,
+    /// and an excerpt taken unit by unit costs a stream of refused values several times their read.
+    fn text_around(&self, at: usize, end: usize) -> Option<(&str, &str)> {
+        let bytes = self.input.bytes_from(0)?;
+        let inside = |place: &usize| bytes.get(*place).is_some_and(|byte| byte & 0xc0 == 0x80);
+        // A character the edge of the window cuts lies beyond the radius, as four bytes always hold
+        // at least one UTF-16 unit.
+        let (left, right) = (
+            at.saturating_sub(CONTEXT_RADIUS * 4),
+            (at + CONTEXT_RADIUS * 4).min(end),
+        );
+        let left = (left..=at).take(4).find(|place| !inside(place))?;
+        let right = (at..=right).rev().take(4).find(|place| !inside(place))?;
+        let (before, after) = (left..at, at..right);
+        match self.input {
+            Units::Text(text) => Some((text.get(before)?, text.get(after)?)),
+            _ => {
+                let text = partial_json_repair_kernels::utf8_text;
+                Some((text(&bytes[before])?, text(&bytes[after])?))
+            }
+        }
     }
 
     fn joined_text(&self, text: Vec<u16>) -> AzaJsonString<'a> {

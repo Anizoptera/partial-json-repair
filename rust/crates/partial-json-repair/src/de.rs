@@ -1101,6 +1101,7 @@ assert_eq!((read.value.value.port, repaired), (8080, true));
                         && self
                             .recover
                             .allows(crate::AzaJsonSwitchableRepair::TrailingComma),
+                    malformed_unread: self.mends_malformed_untold(),
                 },
             )
             && self.leaves_json(bytes)
@@ -1257,6 +1258,7 @@ const fn strict_json(utf8: bool) -> crate::yy::on_demand::Allowed {
         utf8,
         raw_controls: false,
         trailing_commas: false,
+        malformed_unread: false,
     }
 }
 

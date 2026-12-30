@@ -114,6 +114,12 @@ impl AzaJsonParser {
         self.keeps_keys_of_json(json) && !self.may_change_text(json)
     }
 
+    /// Whether malformed UTF-8 is replaced without anyone being told. Each replacement is one error, which
+    /// a budget counts and a report lists.
+    pub(crate) fn mends_malformed_untold(&self) -> bool {
+        self.max_errors == core::num::NonZeroUsize::MAX && !self.diagnostics.reporting()
+    }
+
     fn yy_read<'a>(
         &self,
         text: &[u8],
@@ -137,8 +143,7 @@ impl AzaJsonParser {
             text,
             self.max_depth.get(),
             utf8,
-            // Each replacement is one error: a budget leaves them to the recovering read.
-            self.max_errors == core::num::NonZeroUsize::MAX && !self.diagnostics.reporting(),
+            self.mends_malformed_untold(),
             // A trailing comma reads as recovery repairs it, with the same outcome, only while the
             // caller allows that repair and wants no report of it.
             !self.diagnostics.reporting()

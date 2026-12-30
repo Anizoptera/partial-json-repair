@@ -35,6 +35,8 @@ pub(super) struct HeldText {
     outline: Outline,
     /// What arrives between two values. While it stands the outline waits behind the last of them.
     record: CleanRecord,
+    /// Who reads one. Told once after each read, since every record of the stream asks.
+    records: Records,
     /// Values read and not handed out yet.
     queued: VecDeque<Arrival>,
     /// Undamaged ones, behind those. No more is read before they are handed out.
@@ -44,6 +46,10 @@ pub(super) struct HeldText {
     /// The keys a part begins after; `None`: a part may begin anywhere.
     #[cfg(feature = "select")]
     awaited: Option<AwaitedKeys>,
+    /// The keys a match ends in, for a caller who gets each at the end of its value: a record without one
+    /// goes by unread.
+    #[cfg(feature = "select")]
+    wanted: Option<Box<AwaitedKeys>>,
     /// What a selected stream picks from each value.
     #[cfg(feature = "select")]
     selected: Option<Box<crate::parse::MatchLookup>>,
@@ -125,6 +131,7 @@ struct Selects {
     feed: fn(&mut ValueStream, AzaJsonChunk<'_>, bool) -> bool,
     arrives: fn(&mut AwaitedKeys, &[u8]) -> bool,
     passes_unmatched: fn(&mut HeldText, &AzaJsonParser) -> bool,
+    passes_unwanted: fn(&mut HeldText, &AzaJsonParser, (usize, usize, usize)) -> bool,
     end: fn(&mut HeldText, &AzaJsonParser),
     recover: fn(&mut HeldText, &AzaJsonParser),
 }
@@ -133,11 +140,12 @@ struct Selects {
 static SELECTS: Selects = Selects {
     feed: |stream, chunk, final_slice| {
         let held = stream.held.as_mut();
-        let pushed = held.and_then(|held| held.push_rested(chunk, final_slice));
+        let pushed = held.and_then(|held| held.push_rested(&stream.parser, chunk, final_slice));
         pushed == Some(true) || feed_values(stream, chunk, final_slice, pushed)
     },
     arrives: AwaitedKeys::arrive,
     passes_unmatched: HeldText::passes_unmatched,
+    passes_unwanted: HeldText::passes_unwanted,
     end: HeldText::end_undamaged,
     recover: HeldText::recover_undamaged,
 };
@@ -710,24 +718,78 @@ impl Outline {
     }
 }
 
+/// Up to the layout behind the word `text` starts with.
+fn word_len(text: &[u8]) -> usize {
+    let ends = text.iter().position(u8::is_ascii_whitespace);
+    ends.unwrap_or(text.len())
+}
+
+/// Whether `text` starts with a negative number or a literal; `None`: what tells has yet to arrive.
+fn is_bare_value(text: &[u8]) -> Option<bool> {
+    if text[0] == b'-' {
+        return text.get(1).map(u8::is_ascii_digit);
+    }
+    let (word, behind) = text.split_at(word_len(text));
+    let arrived = !behind.is_empty();
+    let is = |literal: &&[u8]| *literal == word || !arrived && literal.starts_with(word);
+    let fits = [&b"true"[..], b"false", b"null"].iter().any(is);
+    if fits && !arrived { None } else { Some(fits) }
+}
+
 /// A record that arrives between two values, as long as nothing about it is in doubt: the brackets it
 /// opened and whether a string is open say where it ends, and its text then goes to the reader of
 /// whole input. [`Outline`] finds the end of damaged values too, which costs a short record several
 /// times what reading it does. In doubt that one counts from the record's first byte, so nothing here
 /// has to be handed over to it.
+///
+/// `7`, `"s"`, `[1]` and `{}` may as well be words of a sentence. One with its line to itself is data once
+/// a value begins the next line, as `yy::read_lines` has it, and stands here until that arrives.
 struct CleanRecord {
     /// Nothing is in doubt.
     stands: bool,
-    /// Where it starts, layout before it included.
+    /// Where it starts, what parts it from the last value included.
     from: usize,
+    /// Its first byte, once that arrived.
+    start: usize,
+    /// Where it ended, when it waits for the one that tells it is data; else zero.
+    ended: usize,
+    /// A comma right behind the last value parts it from the next.
+    parts: bool,
     /// Where the block starts that is looked at next. Each look takes the last one again, as far as it
     /// arrived, so nothing is kept of a place inside a block.
     seen: usize,
     /// The brackets open there, the innermost lowest and a list as one, below a bit that is always set.
+    /// Within a string or number that is no part of one: [`Self::BARE`].
     open: u64,
     strings: Carry,
     /// Something other than layout stands on its last line.
     line_begun: bool,
+    /// It ends with its line only: behind it a comma would make it the first item of a list.
+    lined: bool,
+    /// It is damaged as one before it was, as far as it arrived (`StreamValues::follows`).
+    follows: bool,
+}
+
+/// How the records a [`CleanRecord`] finds are read.
+#[derive(Clone, Copy, PartialEq)]
+enum Records {
+    Alone,
+    /// Those of a feed at once.
+    Together,
+    /// So, and one that is damaged as one before it was is read as that one was.
+    Following,
+}
+
+impl Records {
+    fn of(parser: &AzaJsonParser, values: &StreamValues) -> Self {
+        if !(Run::serves(parser) && values.takes_lines()) {
+            Self::Alone
+        } else if values.knows_damage() {
+            Self::Following
+        } else {
+            Self::Together
+        }
+    }
 }
 
 /// What a [`CleanRecord`] came to.
@@ -736,11 +798,14 @@ enum Record {
     GoesOn,
     /// It ends before this place in the held text, and nothing else stands on its line.
     Whole(usize),
+    /// So does this one, and what follows tells that it is data.
+    Told(usize),
     Doubtful,
 }
 
 impl CleanRecord {
     const BETWEEN: u64 = 1;
+    const BARE: u64 = 0;
     /// How long it may grow. [`Outline`] counts long text faster.
     const MOST: usize = 1 << 8;
 
@@ -750,38 +815,184 @@ impl CleanRecord {
         Self {
             stands: true,
             from,
+            start: from,
+            ended: 0,
+            parts: false,
             seen: from,
             open: Self::BETWEEN,
             strings: Carry::CLEAN,
             line_begun,
+            lined: false,
+            follows: false,
         }
     }
 
-    /// Whether none of it arrived.
+    /// Behind a value that ended before `end`, of which the next one `told` that it is data.
+    const fn behind(end: usize, told: bool) -> Self {
+        Self {
+            parts: !told,
+            ..Self::at(end, true)
+        }
+    }
+
+    /// Whether what arrives next belongs to no record that began.
     const fn is_between(&self) -> bool {
         self.open == Self::BETWEEN
     }
 
-    /// Looks at what arrived.
+    /// Whether nothing but layout is held behind the last value.
+    const fn is_empty(&self) -> bool {
+        self.is_between() && self.ended == 0 && (self.parts || self.start == self.from)
+    }
+
+    /// Steps over what stands between two values; `None`: a value begins at `start`.
+    fn begin(&mut self, text: &[u8]) -> Option<Record> {
+        let mut at = self.seen;
+        if self.parts && text.get(at) == Some(&b',') {
+            at += 1;
+            (self.start, self.parts, self.line_begun) = (at, false, false);
+        }
+        while text.get(at).is_some_and(u8::is_ascii_whitespace) {
+            self.line_begun &= text[at] != b'\n';
+            self.parts = false;
+            at += 1;
+        }
+        self.seen = at;
+        let &byte = match text.get(at) {
+            None => return Some(Record::GoesOn),
+            // Two values on one line may be a list without brackets.
+            Some(_) if self.line_begun => return Some(Record::Doubtful),
+            Some(byte) => byte,
+        };
+        let begins = matches!(byte, b'{' | b'[' | b'"' | b'0'..=b'9');
+        if self.ended > 0 {
+            let tells = if begins {
+                Some(true)
+            } else {
+                is_bare_value(&text[at..])
+            };
+            return Some(match tells {
+                Some(true) => Record::Told(self.ended),
+                Some(false) => Record::Doubtful,
+                None => Record::GoesOn,
+            });
+        }
+        self.start = at;
+        // All else is prose, or words that recovery tells from it.
+        (!begins && is_bare_value(&text[at..]) == Some(false)).then_some(Record::Doubtful)
+    }
+
+    /// It ended before `end`, and only the next value can tell that it is data.
+    const fn wait(&mut self, end: usize) {
+        (self.ended, self.open, self.seen, self.line_begun) = (end, Self::BETWEEN, end, true);
+    }
+
+    /// Looks for the end of a string or number. `None`: it waits.
+    fn look_bare(&mut self, text: &[u8], most: usize) -> Option<Record> {
+        let end = if text[self.start] == b'"' {
+            loop {
+                let new = text.get(self.seen..).unwrap_or_default();
+                let stops = |b: &u8| matches!(b, b'"' | b'\\' | b'\n');
+                self.seen += new.iter().position(stops).unwrap_or(new.len());
+                match text.get(self.seen) {
+                    Some(b'"') => break self.seen + 1,
+                    Some(b'\\') if self.seen + 1 < text.len() => self.seen += 2,
+                    Some(b'\n') => return Some(Record::Doubtful),
+                    Some(_) => return Some(Record::GoesOn),
+                    // One that lost its quote may be prose around a value, which ends here.
+                    None if matches!(text.trim_ascii_end().last(), Some(b'}' | b']')) => {
+                        return Some(Record::Doubtful);
+                    }
+                    None => return Some(Record::GoesOn),
+                }
+            }
+        } else if text[self.start].is_ascii_alphabetic() {
+            match is_bare_value(&text[self.start..]) {
+                None => return Some(Record::GoesOn),
+                Some(false) => return Some(Record::Doubtful),
+                Some(true) => self.start + word_len(&text[self.start..]),
+            }
+        } else {
+            let digits = |b: &u8| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E');
+            let ends = text[self.seen..].iter().position(|b| !digits(b));
+            let Some(ends) = ends else {
+                self.seen = text.len();
+                return Some(Record::GoesOn);
+            };
+            self.seen + ends
+        };
+        if end - self.start > most {
+            return Some(Record::Doubtful);
+        }
+        self.wait(end);
+        None
+    }
+
+    /// What a list or object that ended before `end` came to. `None`: it waits.
+    fn close(&mut self, text: &[u8], end: usize) -> Option<Record> {
+        // With a member, a string or a second item it is data wherever it stands.
+        let sure = text[self.start..end]
+            .iter()
+            .any(|b| matches!(b, b':' | b',' | b'"'));
+        let layout = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r');
+        match text[end..].iter().find(|b| !layout(b)) {
+            Some(b'\n') if sure => Some(Record::Whole(end)),
+            None if sure && !self.lined => Some(Record::Whole(end)),
+            None | Some(b'\n') => {
+                self.wait(end);
+                None
+            }
+            Some(b',') if sure && text[end] == b',' && !self.lined => {
+                let next = text[end + 1..].trim_ascii_start().first();
+                let parted = matches!(next, None | Some(b'{' | b'['));
+                Some(if parted {
+                    Record::Whole(end)
+                } else {
+                    Record::Doubtful
+                })
+            }
+            Some(_) => Some(Record::Doubtful),
+        }
+    }
+
+    /// Looks at what arrived. `bare`: how long a number may be; `None`: only what is data wherever it
+    /// stands is taken.
     #[inline(never)]
-    fn look(&mut self, text: &[u8]) -> Record {
+    fn look(&mut self, text: &[u8], bare: Option<usize>) -> Record {
         if text.len() - self.from > Self::MOST {
             return Record::Doubtful;
         }
-        if self.is_between() {
-            let mut at = self.seen;
-            while text.get(at).is_some_and(u8::is_ascii_whitespace) {
-                self.line_begun &= text[at] != b'\n';
-                at += 1;
-            }
-            self.seen = at;
-            let Some(&byte) = text.get(at) else {
-                return Record::GoesOn;
+        loop {
+            let found = if self.is_between() {
+                match self.begin(text) {
+                    Some(found) => Some(found),
+                    None if matches!(text[self.start], b'{' | b'[') => self.look_within(text),
+                    None => {
+                        (self.open, self.line_begun) = (Self::BARE, true);
+                        self.seen += 1;
+                        None
+                    }
+                }
+            } else if self.open == Self::BARE {
+                match bare {
+                    Some(most) => self.look_bare(text, most),
+                    None => Some(Record::Doubtful),
+                }
+            } else {
+                self.look_within(text)
             };
-            // Two values on one line may be a list without brackets, and all else is prose.
-            if self.line_begun || !matches!(byte, b'{' | b'[') {
-                return Record::Doubtful;
+            match found {
+                Some(found) => return found,
+                None if self.ended > 0 && bare.is_none() => return Record::Doubtful,
+                None => {}
             }
+        }
+    }
+
+    /// Looks for the end of a list or object. `None`: it ended and waits.
+    fn look_within(&mut self, text: &[u8]) -> Option<Record> {
+        if self.is_between() {
+            let (at, byte) = (self.start, text[self.start]);
             self.open = Self::BETWEEN << 1 | u64::from(byte == b'[');
             self.seen = at + 1;
             if !text[self.seen..]
@@ -789,7 +1000,7 @@ impl CleanRecord {
                 .any(|b| matches!(b, b'}' | b']' | ..b' '))
             {
                 self.line_begun = true;
-                return Record::GoesOn;
+                return Some(Record::GoesOn);
             }
         }
         loop {
@@ -814,7 +1025,7 @@ impl CleanRecord {
             let opens = kept(found.opens);
             // No JSON, or a line break in a string that may have lost its quote.
             if backslash & !inside | kept(found.breaks) & inside != 0 {
-                return Record::Doubtful;
+                return Some(Record::Doubtful);
             }
             let mut open = self.open;
             let mut brackets = (opens | kept(found.closes)) & !inside;
@@ -824,22 +1035,18 @@ impl CleanRecord {
                 let (byte, end) = (new[at], self.seen + at + 1);
                 let list = u64::from(byte & 0x20 == 0);
                 if opens >> at & 1 != 0 {
-                    if open.leading_zeros() == 0 || begins_line(&text[self.from..end], open) {
-                        return Record::Doubtful;
+                    if open.leading_zeros() == 0 || begins_line(&text[self.start..end], open) {
+                        return Some(Record::Doubtful);
                     }
                     open = open << 1 | list;
                     continue;
                 }
                 if open & 1 != list {
-                    return Record::Doubtful;
+                    return Some(Record::Doubtful);
                 }
                 open >>= 1;
                 if open == Self::BETWEEN {
-                    let layout = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r');
-                    return match text[end..].iter().find(|b| !layout(b)) {
-                        None | Some(b'\n') => Record::Whole(end),
-                        Some(_) => Record::Doubtful,
-                    };
+                    return self.close(text, end);
                 }
             }
             if arrived {
@@ -851,13 +1058,22 @@ impl CleanRecord {
             self.line_begun = quoted || ends_in_line(text, true);
             // A lost quote, or one that is text between apostrophes, has the end of the record count as
             // text of a string.
-            return if quoted && matches!(text.trim_ascii_end().last(), Some(b'}' | b']')) {
+            let lost = quoted && matches!(text.trim_ascii_end().last(), Some(b'}' | b']'));
+            return Some(if lost {
                 Record::Doubtful
             } else {
                 Record::GoesOn
-            };
+            });
         }
     }
+}
+
+/// Whether the brackets that were counted in `records` are all there are: one in a comment or behind a
+/// quote of another kind is text.
+#[cfg(feature = "select")]
+fn brackets_are_told(records: &[u8]) -> bool {
+    let holds_text = |b: &u8| matches!(b, b'"' | b'\'' | b'`' | b'/' | b'#' | 0x80..);
+    crate::chars::strings_stand_apart(records, b"\"", holds_text)
 }
 
 /// Whether the bracket `text` ends with begins a line where no value of the innermost of the `open`
@@ -900,11 +1116,17 @@ struct AwaitedKeys {
     /// Plain text goes on in an open fragment without a read (`StreamValues::flow`): no setting asks
     /// more of it than its bytes.
     flows: bool,
+    /// A value that holds none of them may go by unread, as a [`CleanRecord`]: no setting asks more of it.
+    passes: bool,
     searched: usize,
     /// How long the text was that was last searched.
     known: usize,
     /// One arrived, and the text up to here is not read for good yet.
     met: Option<usize>,
+    /// A bit for each time in a row that records were asked for a key and held one. A log often has it in
+    /// all of them, and there the next ones are read `unasked`.
+    hits: u8,
+    unasked: u8,
 }
 
 /// The string being handed out while a token of plain text leaves as it arrives, as nearly every one
@@ -1022,9 +1244,14 @@ impl AwaitedKeys {
                 && !options.counts_malformed()
                 && options.max_scalar == defaults.max_scalar
                 && options.max_buffer == defaults.max_buffer,
+            passes: !options.stops_at_errors()
+                && crate::get::raw_limit(options)
+                    .is_some_and(|most| most.get() >= CleanRecord::MOST),
             searched: 0,
             known: 0,
             met: None,
+            hits: 0,
+            unasked: 0,
         })
     }
 
@@ -1111,6 +1338,9 @@ pub(super) fn hold_selected(stream: &mut ValueStream, selected: &AzaJsonSelected
         let parser = &stream.parser;
         if !(parser.locations || parser.diagnostics.reporting()) && parser.skips_nothing() {
             held.passes = parser.max_buffer.get().min(parser.unpressed());
+            held.wanted = AwaitedKeys::of(&selected.selection, parser)
+                .filter(|keys| keys.passes)
+                .map(Box::new);
         }
         if parser.max_retained != core::num::NonZeroUsize::MAX {
             // Only what is selected counts, so nothing else is kept up to the end of a value that may
@@ -1147,7 +1377,7 @@ fn ends_in_line(text: &[u8], begun: bool) -> bool {
 
 /// Where the held text ends, by its quotes and brackets alone.
 #[cfg(feature = "select")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Stands {
     quoted: bool,
     /// Behind a backslash in that string.
@@ -1204,6 +1434,7 @@ impl HeldText {
                 parser.max_buffer.get().min(parser.unpressed())
             },
             buffer: Buffer::default(),
+            records: Records::of(parser, &values),
             values,
             outline: Outline::default(),
             record: CleanRecord {
@@ -1215,6 +1446,8 @@ impl HeldText {
             parts: false,
             #[cfg(feature = "select")]
             awaited: None,
+            #[cfg(feature = "select")]
+            wanted: None,
             #[cfg(feature = "select")]
             selected: None,
             #[cfg(feature = "select")]
@@ -1376,12 +1609,38 @@ impl HeldText {
         // Between values and where a line begins every byte may decide.
         let record = &self.record;
         let watched = record.stands && (record.is_between() || !record.line_begun);
-        if watched && record.is_between() && is_whole(chunk) {
+        if watched && record.is_empty() && is_whole(chunk) {
             return false;
         }
         let Some(seen) = self.buffer.push_open(chunk, self.calm_to) else {
-            return false;
+            return self.push_units(parser, chunk);
         };
+        self.look_in(parser, chunk, chunk.len(), seen, watched);
+        true
+    }
+
+    /// [`Self::push_open`] for a chunk of UTF-16, which is held as the text it spells.
+    #[inline(never)]
+    fn push_units(&mut self, parser: &AzaJsonParser, chunk: AzaJsonChunk<'_>) -> bool {
+        let watched = self.record.stands && (self.record.is_between() || !self.record.line_begun);
+        let pushed = self.buffer.push_units::<QUIET_MOST>(chunk, self.calm_to);
+        if let Some((seen, len)) = pushed {
+            self.look_in(parser, chunk, len, seen, watched);
+        }
+        pushed.is_some()
+    }
+
+    /// Looks at `chunk`, now the last `len` bytes of the held text, where it can decide something.
+    /// `watched`: every byte may.
+    #[inline(always)]
+    fn look_in(
+        &mut self,
+        parser: &AzaJsonParser,
+        chunk: AzaJsonChunk<'_>,
+        len: usize,
+        seen: Seen,
+        watched: bool,
+    ) {
         self.shown = false;
         self.unseen |= seen;
         if self.grows {
@@ -1393,7 +1652,7 @@ impl HeldText {
             let harmless = seen.is_text()
                 && (seen.is_ascii() || self.buffer.holds_text())
                 && self.values.in_string().is_some();
-            if self.eager && !harmless || looks && self.may_end(chunk, seen) {
+            if self.eager && !harmless || looks && self.may_end(chunk, len, seen) {
                 self.grow(parser);
             }
         } else if self.brackets_rest && !seen.quotes() && !seen.breaks() {
@@ -1402,7 +1661,7 @@ impl HeldText {
             // A quote ends the value of no caller, but the string an awaited key may stand behind.
             self.brackets_rest = false;
             if self.record.stands {
-                self.read_records(parser, chunk.len());
+                self.read_records(parser, len);
             } else {
                 self.look_at_all();
                 self.decide(parser);
@@ -1410,16 +1669,18 @@ impl HeldText {
         } else if seen.quotes() {
             self.brackets_rest = false;
         }
-        true
     }
 
     /// Whether the value that grows may end in `chunk`, or a bracket in it begin the next one: any other
     /// text waits, so that many tokens are read at once.
-    fn may_end(&mut self, chunk: AzaJsonChunk<'_>, seen: Seen) -> bool {
+    fn may_end(&mut self, chunk: AzaJsonChunk<'_>, len: usize, seen: Seen) -> bool {
         let bytes = match chunk {
             AzaJsonChunk::Text(text) => text.as_bytes(),
             AzaJsonChunk::Bytes(bytes) => bytes,
-            AzaJsonChunk::Utf16(_) => return true,
+            AzaJsonChunk::Utf16(_) => {
+                let held = self.buffer.bytes();
+                &held[held.len() - len..]
+            }
         };
         if bytes.len() > QUIET_MOST {
             return true;
@@ -1458,44 +1719,172 @@ impl HeldText {
             && self.values.apart
             && !(self.eager || self.parts || self.ended)
             && self.buffer.takes_open()
-            && self.values.takes_line()
     }
 
     /// Queues each record that ended in the last `new` bytes. In doubt all since the last one is looked
     /// at as any other text.
     fn read_records(&mut self, parser: &AzaJsonParser, new: usize) {
         let queued = self.queued.len();
-        loop {
-            match self.record.look(self.buffer.bytes()) {
-                Record::GoesOn => return,
-                Record::Whole(end) if self.read_record(parser, end) => {}
-                _ => {
-                    self.look_at_all();
-                    // The reader that would have read those goes on behind them.
-                    self.due |= self.queued.len() > queued;
-                    let held = self.buffer.bytes();
-                    self.due |= self.outline.count(&held[..held.len() - new]);
-                    return self.decide(parser);
-                }
+        // A filter of roots judges such a value on its own, and where it stands is told in the chunks
+        // that had arrived when it ended.
+        let waits = !parser.filters_roots() && !parser.locations;
+        let bare = waits.then_some(parser.max_scalar.get());
+        // Those of a feed are read together, once the last of them is found.
+        let mut found = None;
+        let records = self.records;
+        let clean = loop {
+            let looked = if records == Records::Following {
+                self.look_for_precedent(bare)
+            } else {
+                self.record.look(self.buffer.bytes(), bare)
+            };
+            let (end, told) = match looked {
+                Record::GoesOn => break true,
+                Record::Whole(end) => (end, false),
+                Record::Told(end) => (end, true),
+                Record::Doubtful => break false,
+            };
+            let start = self.record.start;
+            self.record = CleanRecord::behind(end, told);
+            if records != Records::Alone {
+                let (from, before) = found.map_or((start, 0), |(from, _, _, n)| (from, n));
+                found = Some((from, end, told, before + 1));
+            } else if !self.read_record(parser, (start, end, told)) {
+                break false;
             }
+        };
+        let clean = found.is_none_or(|found| self.read_run(parser, found)) && clean;
+        if !clean {
+            self.look_at_all();
+            // The reader that would have read those goes on behind them.
+            self.due |= self.queued.len() > queued || !self.run.is_empty();
+            let held = self.buffer.bytes();
+            self.due |= self.outline.count(&held[..held.len() - new]);
+            self.decide(parser);
         }
     }
 
-    /// Queues the record that ended before `end`. `false`: it holds damage.
-    fn read_record(&mut self, parser: &AzaJsonParser, end: usize) -> bool {
-        let held = self.buffer.bytes();
-        let Some(text) = partial_json_repair_kernels::utf8_text(&held[self.record.from..end])
-        else {
+    /// [`CleanRecord::look`] where one that is damaged as one before it was is taken too.
+    #[inline(never)]
+    fn look_for_precedent(&mut self, bare: Option<usize>) -> Record {
+        use crate::yy::precedent::Fit;
+        let looked = if self.record.follows {
+            Record::Doubtful
+        } else {
+            self.record.look(self.buffer.bytes(), bare)
+        };
+        if !matches!(looked, Record::Whole(_) | Record::Doubtful) {
+            return looked;
+        }
+        let (text, start) = (self.buffer.bytes(), self.record.start);
+        let begun = self.record.follows || !self.record.is_between() || looked != Record::Doubtful;
+        if !begun || !matches!(text.get(start), Some(b'{' | b'[')) {
+            return looked;
+        }
+        let fit = self.values.follows(text, start);
+        self.record.follows = fit != Fit::No;
+        // Any byte of the next line may end it.
+        self.record.line_begun &= !matches!(fit, Fit::Ended { .. });
+        match fit {
+            Fit::No => looked,
+            Fit::Arriving | Fit::Ended { .. } => Record::GoesOn,
+            Fit::Whole(end) => Record::Told(end),
+        }
+    }
+
+    /// Has the run hand out the `n` records in `from..to`, of which some may be damaged as others were.
+    /// `false`: one of them holds other damage, and it is the first that is left.
+    fn read_run(
+        &mut self,
+        parser: &AzaJsonParser,
+        (from, to, told, n): (usize, usize, bool, usize),
+    ) -> bool {
+        #[cfg(feature = "select")]
+        if let Some(does) = self.selects
+            && (does.passes_unwanted)(self, parser, (from, to, n))
+        {
+            return true;
+        }
+        if n == 1 && self.records != Records::Following {
+            return self.read_record(parser, (from, to, told));
+        }
+        let held = self.buffer.source(false);
+        let read = self
+            .values
+            .whole_lines(parser, &held, (from, to, told), &mut self.run);
+        let Some((values, end)) = read else {
             return false;
         };
-        let Some(mut success) = StreamValues::whole(parser, text) else {
+        #[cfg(feature = "select")]
+        if let Some(selected) = &self.selected {
+            let first = self.values.read_values();
+            let read = core::iter::from_fn(|| self.run.next(parser));
+            self.queued
+                .extend(read.enumerate().map(|(nth, item)| Arrival {
+                    matches: item.as_ref().map_or_else(
+                        |_| Default::default(),
+                        |success| selected.alone(first + nth, success.value.clone()),
+                    ),
+                    ..Arrival::whole(item)
+                }));
+        }
+        self.pass_records(parser, end, values);
+        values == n
+    }
+
+    /// Takes the `n` records in `from..to` for read, if none of them holds a key that a match ends in.
+    #[cfg(feature = "select")]
+    fn passes_unwanted(
+        &mut self,
+        parser: &AzaJsonParser,
+        (from, to, n): (usize, usize, usize),
+    ) -> bool {
+        let held = &self.buffer.bytes()[..to];
+        let unwanted = self.wanted.as_mut().is_some_and(|keys| {
+            if keys.unasked > 0 {
+                keys.unasked -= 1;
+                return false;
+            }
+            (keys.searched, keys.known, keys.met) = (from, from, None);
+            let wanted = keys.arrive(held);
+            keys.hits = if wanted { keys.hits << 1 | 1 } else { 0 };
+            keys.unasked = (keys.hits >> 1).min(7);
+            !wanted && brackets_are_told(&held[from..])
+        });
+        if unwanted {
+            self.queued.push_back(Self::nothing_left(parser, n));
+            self.pass_records(parser, to, n);
+        }
+        unwanted
+    }
+
+    /// Goes on behind the last of `values` that were read, which ended before `end`.
+    fn pass_records(&mut self, parser: &AzaJsonParser, end: usize, values: usize) {
+        let held = self.buffer.bytes();
+        let asked = held.last().is_none_or(u8::is_ascii_whitespace);
+        self.values.pass(parser, end, false, values);
+        self.go_on_behind(end, asked);
+        self.release(parser, end);
+        self.rest_for(parser.max_buffer.get().min(parser.unpressed()));
+    }
+
+    /// Queues the record that ended before `end`; `told`: it is data. `false`: it holds damage.
+    fn read_record(
+        &mut self,
+        parser: &AzaJsonParser,
+        (from, end, told): (usize, usize, bool),
+    ) -> bool {
+        let held = self.buffer.bytes();
+        let Some(text) = partial_json_repair_kernels::utf8_text(&held[from..end]) else {
+            return false;
+        };
+        let Some(mut success) = StreamValues::whole(parser, text, told) else {
             return false;
         };
         if let Some(span) = &mut success.span {
             let from = end - text.trim_ascii_start().len();
             **span = self.buffer.source(false).span(from, end);
         }
-        let asked = held.last().is_none_or(u8::is_ascii_whitespace);
         #[cfg(feature = "select")]
         let matches = self
             .selected
@@ -1508,11 +1897,7 @@ impl HeldText {
             matches,
             ..Arrival::whole(Ok(success))
         });
-        self.values.pass(parser, end, false, 1);
-        self.go_on_behind(end, asked);
-        self.record = CleanRecord::at(end, true);
-        self.release(parser, end);
-        self.rest_for(parser.max_buffer.get().min(parser.unpressed()));
+        self.pass_records(parser, end, 1);
         true
     }
 
@@ -1862,7 +2247,9 @@ impl HeldText {
             nested: self.judges(),
             ..Outline::default()
         };
-        self.due = self.outline.count_to_first(self.buffer.bytes());
+        // The next one may have ended too.
+        self.due = self.outline.count_to_first(self.buffer.bytes())
+            || self.values.apart && self.outline.closed;
         self.reading = core::mem::take(&mut self.due);
         self.release_after_read(parser, end);
     }
@@ -1878,16 +2265,24 @@ impl HeldText {
         self.queued.is_empty() && self.run.is_empty()
     }
 
-    /// The next undamaged value read among many.
+    /// The next undamaged value that needed no recovery, read alone or among many.
     #[inline]
     pub(super) fn next_of_run(
         &mut self,
         parser: &AzaJsonParser,
     ) -> Option<super::AzaJsonStreamItem<'static>> {
         if !self.queued.is_empty() {
-            return None;
+            return self.next_alone();
         }
         self.run.next(parser)
+    }
+
+    /// The next one read alone. Out of line, or each value of a run pays for it.
+    #[inline(never)]
+    fn next_alone(&mut self) -> Option<super::AzaJsonStreamItem<'static>> {
+        // Behind a record in doubt what is queued may be an error, which can end the stream.
+        let clean = self.record.stands.then(|| self.queued.pop_front());
+        clean.flatten()?.item
     }
 
     /// The one handed out last, while more of its run wait.
@@ -1910,6 +2305,18 @@ impl HeldText {
             && self.none_waits()
             && !self.outline.pending
             && self.buffer.stands_between(read)
+    }
+
+    /// Whether the start of a line that no one read yet is held, and damaged lines were read before: one
+    /// that is told to be over by the next leaves some of that behind.
+    fn may_follow(&self) -> bool {
+        let held = self.buffer.bytes().len();
+        self.values.gives_line()
+            && self.passes > 0
+            && !(self.reading || self.due || self.ended)
+            && self.none_waits()
+            && self.buffer.stands_between(held)
+            && held - self.values.progress().1 < CleanRecord::MOST
     }
 
     /// Goes on behind a chunk that was one whole value and that another reader read.
@@ -1990,7 +2397,9 @@ impl HeldText {
             self.release(parser, held);
         }
         let short = chunk.len() <= QUIET_MOST;
-        let between = short && self.passes_whole(chunk.len());
+        let stands = short
+            && (self.passes_whole(chunk.len()) && self.values.takes_line()
+                || self.records == Records::Following && self.may_follow());
         let plain = match chunk {
             AzaJsonChunk::Text(text) => self.buffer.append_plain_text(text, final_slice),
             _ => false,
@@ -2000,7 +2409,7 @@ impl HeldText {
         }
         (self.shown, self.unseen) = (false, Seen::UNKNOWN);
         self.look_at_all();
-        if between && self.takes_records() {
+        if stands && self.takes_records() {
             self.record = CleanRecord::at(self.values.progress().1, self.values.line_begun());
             self.rest_for(parser.max_buffer.get().min(parser.unpressed()));
             return self.read_records(parser, chunk.len());
@@ -2192,11 +2601,12 @@ impl HeldText {
     #[inline(always)]
     pub(super) fn push_rested(
         &mut self,
+        parser: &AzaJsonParser,
         chunk: AzaJsonChunk<'_>,
         final_slice: bool,
     ) -> Option<bool> {
         if self.unread && self.calm_to > 0 && final_slice {
-            self.push_unread(chunk)
+            self.push_unread(parser, chunk)
         } else {
             None
         }
@@ -2206,8 +2616,11 @@ impl HeldText {
     /// value can end or begin in it. `None`: nothing was appended.
     #[cfg(feature = "select")]
     #[inline(never)]
-    fn push_unread(&mut self, chunk: AzaJsonChunk<'_>) -> Option<bool> {
-        if self.grows || self.record.stands || chunk.is_empty() || chunk.len() > QUIET_MOST {
+    fn push_unread(&mut self, parser: &AzaJsonParser, chunk: AzaJsonChunk<'_>) -> Option<bool> {
+        if self.record.stands {
+            return self.push_unawaited(parser, chunk);
+        }
+        if self.grows || chunk.is_empty() || chunk.len() > QUIET_MOST {
             return None;
         }
         let seen = self.buffer.push_open(chunk, self.calm_to)?;
@@ -2239,6 +2652,100 @@ impl HeldText {
             self.look_at_all();
         }
         Some(waits)
+    }
+
+    /// Takes the text behind the last value for records that hold no awaited key, as long as it is that.
+    /// `false`: whoever judges any other text has to look at it.
+    #[cfg(feature = "select")]
+    fn begin_unawaited(&mut self, parser: &AzaJsonParser) -> bool {
+        let at = self.values.progress().1;
+        let unmet = |keys: &AwaitedKeys| keys.passes && keys.met.is_none();
+        let begins = self.awaited.as_ref().is_some_and(unmet)
+            && self.buffer.bytes().len() - at < CleanRecord::MOST
+            // The comma that has the next value go on a list may be read already.
+            && !self.values.line_begun()
+            && self.values.takes_line()
+            && self.buffer.takes_open();
+        if !begins {
+            return false;
+        }
+        self.record = CleanRecord {
+            lined: true,
+            ..CleanRecord::at(at, false)
+        };
+        self.rest_for(parser.max_buffer.get().min(parser.unpressed()));
+        self.pass_unawaited(parser)
+    }
+
+    /// [`Self::push_unread`] where a [`CleanRecord`] stands. Once an awaited key arrives the text is as it
+    /// was, and whoever reads it begins at the first value that did not go by.
+    #[cfg(feature = "select")]
+    fn push_unawaited(&mut self, parser: &AzaJsonParser, chunk: AzaJsonChunk<'_>) -> Option<bool> {
+        let watched = self.record.is_between() || !self.record.line_begun;
+        let short = !chunk.is_empty() && chunk.len() <= QUIET_MOST;
+        let seen = short.then(|| self.buffer.push_open(chunk, self.calm_to));
+        let Some(seen) = seen.flatten() else {
+            self.look_at_all();
+            return None;
+        };
+        self.shown = false;
+        self.unseen |= seen;
+        let held = self.buffer.bytes();
+        if self.awaited.as_mut().is_some_and(|keys| keys.arrive(held)) {
+            self.look_at_all();
+            return Some(false);
+        }
+        // Mere text makes a long string longer without a look, and there a feed is to cost less than this.
+        let long = held.len() - self.record.from > CleanRecord::MOST;
+        let rests = !(watched || long || seen.decides()) || self.pass_unawaited(parser);
+        Some(rests && self.none_waits())
+    }
+
+    /// Counts each record that ended and lets go of it: with no awaited key in it, nothing in it is the
+    /// caller's. In doubt the [`CleanRecord`] stands no more. `false`: what follows has to be looked at.
+    #[cfg(feature = "select")]
+    fn pass_unawaited(&mut self, parser: &AzaJsonParser) -> bool {
+        let held = self.buffer.bytes();
+        let (mut passed, mut to) = (0, 0);
+        let clean = loop {
+            match self.record.look(held, Some(parser.max_scalar.get())) {
+                Record::GoesOn => break true,
+                Record::Doubtful => break false,
+                Record::Whole(end) | Record::Told(end) => {
+                    if !brackets_are_told(&held[self.record.start..end]) {
+                        break false;
+                    }
+                    (passed, to) = (passed + 1, end);
+                    self.record = CleanRecord {
+                        lined: true,
+                        ..CleanRecord::at(end, false)
+                    };
+                }
+            }
+        };
+        if passed > 0 {
+            self.queued.push_back(Self::nothing_left(parser, passed));
+            self.values.pass(parser, to, true, passed);
+            self.go_on_behind(to, false);
+            self.release(parser, to);
+            self.rest_for(parser.max_buffer.get().min(parser.unpressed()));
+        }
+        if clean {
+            return true;
+        }
+        self.look_at_all();
+        self.outline.count(self.buffer.bytes());
+        // On its first line an open value waits for its end or for a key, whatever else it holds.
+        let begun = &self.buffer.bytes()[self.record.from..];
+        self.stands = Stands::default()
+            .behind(begun)
+            .filter(|stands| stands.depth > 0 && !begun.trim_ascii_start().contains(&b'\n'));
+        if self.stands.is_none() {
+            return false;
+        }
+        let most = parser.max_buffer.get().min(parser.unpressed());
+        self.rest_for(most.min(self.unread_to(parser)));
+        self.calm_to > 0
     }
 
     /// Whether `more` bytes may be only more of an open fragment ([`StreamValues::flow`]). They are
@@ -2728,7 +3235,11 @@ impl HeldText {
                 && crate::yy::search::holds_none(value, &names, whole, max_depth)
         };
         let from = self.values.progress().1.min(end);
-        let whole = closes && self.outline.is_one_value(max_depth);
+        // A short clean one went by before (`Self::passes_unwanted`), so this is asked of few.
+        let whole = closes
+            && self.outline.is_one_value(max_depth)
+            && (end - from > CleanRecord::MOST
+                || crate::chars::strings_stand_apart(&text[from..], b"\"", |&b| b == b'"'));
         let (passed, to) = if closes && unmatched(text[from..].trim_ascii(), whole) {
             (1, end)
         } else if !self.outline.broken {
@@ -2802,6 +3313,7 @@ impl HeldText {
             |arrival| queued.push_back(arrival),
         );
         self.reading = !finished;
+        self.records = Records::of(parser, &self.values);
         self.looked = held.ready;
         let (read, at) = self.values.progress();
         let text = self.buffer.bytes();
@@ -2866,6 +3378,8 @@ impl HeldText {
         self.outline.counted -= to.min(self.outline.counted);
         self.record.from -= to.min(self.record.from);
         self.record.seen -= to.min(self.record.seen);
+        self.record.start -= to.min(self.record.start);
+        self.record.ended -= to.min(self.record.ended);
         #[cfg(feature = "select")]
         if let Some(parts) = self.undamaged.as_mut().filter(|parts| parts.reads()) {
             parts.release(to);
@@ -2928,7 +3442,7 @@ pub(super) fn feed_selected(
     final_slice: bool,
 ) -> Fed {
     let held = stream.held.as_mut();
-    let pushed = held.and_then(|held| held.push_rested(chunk, final_slice));
+    let pushed = held.and_then(|held| held.push_rested(&stream.parser, chunk, final_slice));
     if pushed == Some(true) {
         return Fed::Read { idle: true };
     }
@@ -2949,7 +3463,10 @@ pub(super) fn feed_values(
         && let Some(held) = &mut stream.held
         && held.awaited.as_ref().is_some_and(|keys| keys.met.is_none())
     {
-        held.decide(&stream.parser);
+        // What stands behind records that went by may rest.
+        if held.calm_to == 0 {
+            held.decide(&stream.parser);
+        }
         return held.gives_nothing(&stream.parser);
     }
     let fed = feed_on(stream, chunk, final_slice, pushed);
@@ -2970,6 +3487,11 @@ fn feed_on(
             idle: feed_read(stream, chunk, final_slice),
         };
     };
+    if pushed.is_some() && held.calm_to > 0 {
+        return Fed::Read {
+            idle: held.gives_nothing(&stream.parser),
+        };
+    }
     let rested = pushed.is_some() || held.unread && held.calm_to > 0;
     let mut plain = None;
     let undamaged = held.undamaged.as_ref();
@@ -2997,7 +3519,7 @@ fn feed_on(
     held.settle();
     if reads || begins {
         if begins && !rested && final_slice {
-            pushed = held.push_unread(chunk);
+            pushed = held.push_unread(&stream.parser, chunk);
             if pushed == Some(true) {
                 return Fed::Read { idle: true };
             }
@@ -3008,7 +3530,9 @@ fn feed_on(
         if reads || held.begin_undamaged() {
             return held.read_undamaged(&stream.parser, plain.unwrap_or(0));
         }
-        held.decide(&stream.parser);
+        if chunk.len() > QUIET_MOST || !held.begin_unawaited(&stream.parser) {
+            held.decide(&stream.parser);
+        }
         return Fed::Read {
             idle: held.gives_nothing(&stream.parser),
         };
@@ -3076,7 +3600,11 @@ pub(super) fn next(stream: &mut ValueStream, ending: bool, work: usize) -> Next 
         return Next::Nothing;
     };
     if held.record.stands && !ending {
-        return held.queued.pop_front().map_or(Next::Nothing, Next::Item);
+        if let Some(read) = held.queued.pop_front() {
+            return Next::Item(read);
+        }
+        let read = held.run.next(&stream.parser).map(Arrival::whole);
+        return read.map_or(Next::Nothing, Next::Item);
     }
     held.look_at_all();
     if ending && !held.ended {
@@ -4511,6 +5039,242 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Records read without the reader that looks for damage are the values that reader gives, and none
+    /// arrives with a later chunk, whatever stands between them. Behind damage both read on alike, but what
+    /// a damaged value comes to may rest on where the chunks end, so there is none here.
+    #[test]
+    fn records_arrive_as_soon_as_from_the_reader_of_damage() {
+        const RECORDS: &[&str] = &[
+            "7",
+            "-0.5",
+            "1e3",
+            "\"s\"",
+            "\"a\\\"b\"",
+            "\"\"",
+            "[1]",
+            "[]",
+            "{}",
+            "[1,2]",
+            "[\"é\"]",
+            "{\"a\":1}",
+            "{\"b\":[{}]}",
+            "true",
+            "false",
+            "null",
+            "-12",
+        ];
+        const BETWEEN: &[&str] = &[
+            "\n", "\n", "\n", "\n", "\r\n", "\n\n", ",", ",\n", " ", "", " \n ",
+        ];
+        let settings = [
+            AzaJsonParser::default(),
+            AzaJsonParser {
+                object_only: true,
+                ..AzaJsonParser::default()
+            },
+            AzaJsonParser {
+                max_scalar: core::num::NonZeroUsize::new(5).expect("positive"),
+                ..AzaJsonParser::default()
+            },
+            AzaJsonParser {
+                locations: true,
+                on_dangerous_key: crate::AzaJsonDangerousKeyPolicy::Drop,
+                ..AzaJsonParser::default()
+            },
+        ];
+        let mut seed = 11_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).expect("small")
+        };
+        let mut early = 0;
+        for round in 0..std::env::var("ROUNDS").map_or(12_000, |n| n.parse().expect("a number")) {
+            let mut text = String::new();
+            for _ in 0..2 + below(6) {
+                text += RECORDS[below(RECORDS.len())];
+                text += BETWEEN[below(BETWEEN.len())];
+            }
+            let options = &settings[below(settings.len())];
+            let stream = || {
+                let mut stream = ValueStream::new(options.clone());
+                stream.held.as_mut().expect("held").keep_apart();
+                stream
+            };
+            let (mut records, mut all) = (stream(), stream());
+            // No text is a record, nor a whole value on its own, for a stream that passes none.
+            all.held.as_mut().expect("held").passes = 0;
+            let show = |item: crate::AzaJsonStreamItem<'static>| match item {
+                Ok(success) => {
+                    alloc::format!("{} {:?}", canonical_of(&success.value), success.span)
+                }
+                Err(failed) => alloc::format!("{:?}", core::mem::discriminant(&failed.failure)),
+            };
+            let (mut got, mut expected) = (Vec::new(), Vec::new());
+            let most = 1 + below(12);
+            let (mut rest, mut cuts) = (text.as_str(), Vec::new());
+            while !rest.is_empty() {
+                let mut to = (1 + below(most)).min(rest.len());
+                while !rest.is_char_boundary(to) {
+                    to += 1;
+                }
+                let (piece, behind) = rest.split_at(to);
+                rest = behind;
+                if round % 5 == 0 {
+                    let units: Vec<u16> = piece.encode_utf16().collect();
+                    got.extend(records.feed(units.as_slice()).map(show));
+                    expected.extend(all.feed(units.as_slice()).map(show));
+                } else {
+                    got.extend(records.feed(piece).map(show));
+                    expected.extend(all.feed(piece).map(show));
+                }
+                cuts.push(piece);
+                assert!(
+                    got.len() >= expected.len(),
+                    "{text:?} cut {cuts:?} late: {got:?} for {expected:?} {options:?}"
+                );
+                early += usize::from(records.held.as_ref().is_some_and(|held| held.record.stands));
+            }
+            got.extend(records.end().map(show));
+            expected.extend(all.end().map(show));
+            assert_eq!(got, expected, "{cuts:?} {options:?}");
+        }
+        assert!(early > 1000, "chunks read as records {early}");
+    }
+
+    /// Records without the awaited key go by unread, and what is behind them leaves no later and is
+    /// from the same value, as when they are read.
+    #[cfg(feature = "select")]
+    #[test]
+    fn records_nobody_awaits_go_by_and_delay_no_part() {
+        use crate::AzaJsonPathSegment as Segment;
+        const RECORDS: &[&str] = &[
+            "7",
+            "true",
+            "-12",
+            "\"s\"",
+            "\"a\"",
+            "[]",
+            "[1]",
+            "[1,2]",
+            "{}",
+            "{\"b\":[{}]}",
+            "{\"b\":\"\\n\"}",
+            "{\"b\":\"\\u0061\"}",
+            "{\"a\":1}",
+            "{\"b\":{\"a\":\"x\"}}",
+            "{\"\\u0061\":2}",
+            "{\"b\":1,}",
+            "{\"b\":[1}",
+            "and",
+            "{\"b\":\"x}",
+        ];
+        const BETWEEN: &[&str] = &[
+            "\n", "\n", "\n", "\n", "\n", "\r\n", "\n\n", " \n ", ",", ",\n", "\n,", " ",
+        ];
+        let parser = AzaJsonParser::default()
+            .select(alloc::vec![alloc::vec![
+                Segment::AnyDepth,
+                Segment::Key("a".into())
+            ]])
+            .expect("a key");
+        let fragments = parser.clone().fragments().expect("scalars");
+        let matches = parser.occurrences();
+        let mut seed = 29_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).expect("small")
+        };
+        let mut passed = 0;
+        for _ in 0..std::env::var("ROUNDS").map_or(12_000, |n| n.parse().expect("a number")) {
+            let mut text = String::new();
+            // Damage is rare, or it hides what follows it.
+            let damaged = below(3) == 0;
+            let kinds = if damaged { RECORDS.len() } else { 15 };
+            for _ in 0..2 + below(6) {
+                text += RECORDS[below(kinds)];
+                text += BETWEEN[below(if damaged { BETWEEN.len() } else { 8 })];
+            }
+            let (mut cuts, mut at, most) = (Vec::new(), 0, 1 + below(20));
+            while at < text.len() {
+                let to = text.len().min(at + 1 + below(most));
+                cuts.push(&text[at..to]);
+                at = to;
+            }
+            // Which brackets are values among damage rests on how much of them came at once.
+            let told = |mut item: crate::stream::AzaJsonFragmentStreamItem<'_>| {
+                if let Ok(piece) = &mut item
+                    && let crate::AzaJsonFragment::Start { value_index, .. } = &mut piece.value
+                    && damaged
+                {
+                    *value_index = 0;
+                }
+                alloc::format!("{item:?}")
+            };
+            let mut read = |passes: bool| {
+                let (mut parts, mut whole) = (fragments.stream_parser(), matches.stream_parser());
+                for stream in [&mut parts.0.stream, &mut whole.0.stream] {
+                    let held = stream.held.as_mut().expect("held");
+                    held.awaited.as_mut().expect("a key").passes &= passes;
+                }
+                let mut given = Vec::new();
+                for cut in &cuts {
+                    let left: Vec<_> = parts.feed(*cut).map(told).collect();
+                    given.push(left);
+                    if let Some(held) = &parts.0.stream.held {
+                        passed += usize::from(held.record.stands && held.values.progress().0 > 0);
+                    }
+                }
+                given.push(parts.end().map(told).collect());
+                let show = |item: crate::AzaJsonSelectedStreamItem<'_>| match item {
+                    Ok(found) => alloc::format!(
+                        "{} {:?} {}",
+                        found.value.value_index,
+                        found.value.path,
+                        canonical_of(&found.value.value)
+                    ),
+                    Err(failed) => alloc::format!("{failed:?}"),
+                };
+                let mut found: Vec<_> = cuts
+                    .iter()
+                    .flat_map(|cut| whole.feed(*cut).map(show).collect::<Vec<_>>())
+                    .collect();
+                found.extend(whole.end().map(show));
+                // A match may leave before the comma that makes its record the first of a list.
+                let ended = parts.0.stream.delivered;
+                (given, (!damaged).then_some((found, ended)))
+            };
+            let ((got, got_whole), (want, want_whole)) = (read(true), read(false));
+            if damaged && got.concat() != want.concat() {
+                // What those read may have taken a value for the end of damage in front of it.
+                let paths = |told: &str| told.split("path: ").nth(1).map(String::from);
+                let all = matches.parse_many(&*text).flatten();
+                let all: Vec<_> = all
+                    .map(|found| alloc::format!("{:?}, ", found.value.path))
+                    .collect();
+                let starts: Vec<_> = got.concat().iter().filter_map(|told| paths(told)).collect();
+                assert_eq!(starts.len(), all.len(), "{cuts:?}: {got:?} for {want:?}");
+                let same = |(start, path): (&String, &String)| start.starts_with(path.as_str());
+                assert!(
+                    starts.iter().zip(&all).all(same),
+                    "{cuts:?}: {starts:?} for {all:?}"
+                );
+                continue;
+            }
+            assert_eq!(got.concat(), want.concat(), "{cuts:?}");
+            assert_eq!(got_whole, want_whole, "{cuts:?}");
+            let (mut given, mut due) = (0, 0);
+            for (feed, (got, want)) in got.iter().zip(&want).enumerate() {
+                (given, due) = (given + got.len(), due + want.len());
+                assert!(given >= due, "late at feed {feed}: {cuts:?}");
+            }
+        }
+        assert!(passed > 1000, "feeds behind records that went by: {passed}");
     }
 
     #[test]

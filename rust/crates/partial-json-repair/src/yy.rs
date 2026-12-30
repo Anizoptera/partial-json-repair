@@ -44,6 +44,7 @@ pub(crate) mod names;
 pub(crate) mod on_demand;
 #[cfg(feature = "select")]
 mod once;
+pub(crate) mod precedent;
 /// Damaged and cut input, read into the same document.
 pub(crate) mod recover;
 pub(crate) mod roots;
@@ -1488,6 +1489,23 @@ pub(crate) struct Lines {
     pub(crate) budget: usize,
 }
 
+/// What tells [`read_lines`] how to read a damaged line.
+pub(crate) struct DamagedLines<'a> {
+    pub(crate) known: &'a mut precedent::Precedents,
+    /// All of the text, whose part from `from` on is read.
+    pub(crate) text: &'a [u8],
+    pub(crate) from: usize,
+}
+
+impl DamagedLines<'_> {
+    #[cold]
+    fn read(&mut self, start: usize, vals: &mut Vec<Val>) -> Option<usize> {
+        let at = self.from + start;
+        let end = self.known.read(self.text, (at, self.from), vals)?;
+        Some(end - self.from)
+    }
+}
+
 /// Clean values of `input` (UTF-8 text: the caller holds it as `&str`, so no UTF-8 pass runs), one
 /// after another, read into ONE document until about `Lines::budget` bytes are read or something stands there
 /// it cannot place (all of `input` is copied, so the caller passes no more than one batch may need):
@@ -1511,6 +1529,7 @@ pub(crate) fn read_lines(
     lines: Lines,
     roots: &mut alloc::collections::VecDeque<(usize, usize, usize)>,
     left: Option<&mut Option<Unfinished>>,
+    mut damaged: Option<DamagedLines<'_>>,
 ) -> (Option<Doc>, usize) {
     let Lines {
         first,
@@ -1556,6 +1575,17 @@ pub(crate) fn read_lines(
             } else {
                 break;
             };
+            let read = read.or_else(|| {
+                let damaged = damaged.as_mut().filter(|_| container)?;
+                r.vals.truncate(mark);
+                r.depth_left = max_depth;
+                let start = p.offset_from(base) as usize;
+                let end = damaged.read(start, r.vals)?;
+                // The read that failed may have moved text of the line.
+                let line = input.get(start..end)?;
+                p.copy_from_nonoverlapping(line.as_ptr(), line.len());
+                Some(base.add(end))
+            });
             let Some(close) = read else {
                 if let Some(left) = left
                     && container
@@ -3402,7 +3432,7 @@ unsafe fn short_digit_run(p: *mut u8) -> (*mut u8, bool) {
             )*};
         }
         digits!(0 1 2 3 4);
-        let end = digit_run(p.add(5));
+        let end = digit_run_wide(p.add(5));
         (end, end.offset_from(p) <= 24)
     }
 }
@@ -3682,6 +3712,7 @@ mod tests {
                     budget: 1 << 16,
                 },
                 &mut roots,
+                None,
                 None,
             );
             (roots.len(), used)
