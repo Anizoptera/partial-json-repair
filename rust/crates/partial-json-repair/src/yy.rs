@@ -44,6 +44,8 @@ pub(crate) mod members;
 pub(crate) mod names;
 #[cfg(any(feature = "serde", feature = "record-shape"))]
 pub(crate) mod on_demand;
+#[cfg(feature = "std")]
+pub(crate) mod on_threads;
 #[cfg(feature = "select")]
 mod once;
 mod places;
@@ -1633,7 +1635,7 @@ pub(crate) fn read_lines(
         max_depth,
         budget,
     } = lines;
-    let (mut text, mut vals) = buffers(input.len());
+    let (mut text, mut vals) = buffers(input);
     text.extend_from_slice(input);
     text.resize(input.len() + PAD, 0);
     let base = text.as_mut_ptr();
@@ -1919,32 +1921,44 @@ fn growing_buffers(values: usize) -> (Vec<u8>, Vec<Val>) {
     (Vec::new(), Vec::with_capacity(values))
 }
 
-/// Empty buffers for an input of `n` bytes, reused from [`SPARE`] when one is kept.
-fn buffers(n: usize) -> (Vec<u8>, Vec<Val>) {
-    let values = n / BYTES_PER_VAL + 4;
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
-    let values = if n > SPARE_MAX {
-        values.max(values_as_last(n))
+/// Empty buffers for the document of `input`, reused from [`SPARE`] when one is kept.
+fn buffers(input: &[u8]) -> (Vec<u8>, Vec<Val>) {
+    let n = input.len();
+    let values = if n > LONG {
+        values_about(input)
     } else {
-        values
+        n / BYTES_PER_VAL + 4
     };
     reserve_document(n, values)
 }
 
-/// How many values a long input of `n` bytes holds if they stand as close as in the last long one.
+/// From this length on an input is looked at before room is made for its values: too little room for a
+/// short one costs less than the look.
+const LONG: usize = 1 << 20;
+
+/// About how many values `text` has, by how close they stand in a few places, and a quarter more.
 ///
-/// Values that outgrow their room move to another, and then the system hands out fresh pages for each
-/// document that is read: a sixth of the time a large file of small numbers took. Room nobody writes to
-/// costs nothing, except in WASM, whose memory never shrinks.
-#[cfg(all(feature = "std", not(target_family = "wasm")))]
+/// Values that outgrow their room are copied to another, and the system has to hand out fresh pages for
+/// both: a quarter of the time the first read of a large file of small numbers took. Room nobody writes
+/// to costs next to nothing.
 #[cold]
-fn values_as_last(n: usize) -> usize {
-    let (bytes, values) = LAST_LONG
-        .try_with(core::cell::Cell::get)
-        .unwrap_or_default();
-    // In 1024 bytes, and a sixteenth more. A value and what parts it from the next take two bytes at least.
-    let close = (values.saturating_mul(1024 + 64) / bytes.max(1)).min(512);
-    (n / 1024 + 1).saturating_mul(close)
+fn values_about(text: &[u8]) -> usize {
+    const PLACES: usize = 16;
+    const LOOK: usize = 1 << 10;
+    let (mut seen, mut looked) = (0, 0);
+    for part in text.chunks(LOOK.max(text.len() / PLACES)) {
+        let look = &part[..part.len().min(LOOK)];
+        // Beside every value stands one of these: the comma or colon behind it, or its own bracket.
+        let beside = |&byte: &u8| u8::from(matches!(byte, b',' | b':' | b'{' | b'['));
+        // Added up in bytes, which the compiler does for sixteen of them at once.
+        let counts = look
+            .chunks(128)
+            .map(|few| few.iter().map(beside).sum::<u8>());
+        seen += counts.map(usize::from).sum::<usize>();
+        looked += look.len();
+    }
+    let close = (seen * 1024).div_ceil(looked.max(1));
+    (text.len() / 1024 + 1).saturating_mul(close + close / 4 + 16)
 }
 
 fn reserve_document(n: usize, values: usize) -> (Vec<u8>, Vec<Val>) {
@@ -1991,7 +2005,7 @@ fn read<const CONVERT: bool, const TAG: bool>(
 ) -> Option<Doc> {
     // Validate the original bytes once below if a string could contain non-ASCII.
     let n = input.len();
-    let (mut text, mut vals) = buffers(n);
+    let (mut text, mut vals) = buffers(input);
     text.extend_from_slice(input);
     // Of a fixed length, so it takes a few stores and no call, which a small input would feel.
     text.extend_from_slice(&[0; PAD]);

@@ -1,5 +1,6 @@
-//! `parse_many` over several threads: the text is cut where a value starts a line, each thread reads
-//! the values from one cut on, and what they read is put together in the order of the text.
+//! `parse` and `parse_many` over several threads. How one value is shared out stands in
+//! `yy/on_threads.rs`. For many values the text is cut where one starts a line, each thread reads those
+//! from one cut on, and what they read is put together in the order of the text.
 //!
 //! Where a line starts a value is certain for JSON: within a value the byte before it is a comma, a
 //! colon or an opening bracket, and a string holds no line break. Damaged text can mislead, so a cut
@@ -9,6 +10,7 @@
 
 use super::AzaJsonInput;
 use super::operation::AzaJsonManyOperation;
+use super::verbs::clean_bytes;
 use super::whole::{CallText, EveryValue, WholeText};
 use crate::AzaJsonDocument;
 use crate::options::AzaJsonParser;
@@ -239,6 +241,56 @@ impl AzaJsonParser {
             }
         }
         alone(AzaJsonManyOperation::over(self, text))
+    }
+
+    /// [`Self::parse`] on up to `threads` threads, the calling one among them. The answer is the same.
+    ///
+    /// The text is cut into pieces at commas, wherever they stand, so its shape does not matter: one long
+    /// list, one long object or many of both inside each other. It takes the memory of [`Self::parse`] and
+    /// about 1 MB for each thread while they read.
+    ///
+    /// Much of the time of a program that reads one large text goes to the memory the system hands out, which
+    /// more threads do not get faster: beyond about eight they gain little, and can lose some of it.
+    ///
+    /// The calling thread alone reads input of less than half a megabyte, UTF-16, and any input where
+    /// `repair_broken` is off. It also reads damaged input, once the threads have found the damage: where
+    /// that stands near the end, their time comes on top of that of [`Self::parse`]. For a log use
+    /// [`Self::parse_many_on_threads`].
+    ///
+    /// ```
+    /// # use partial_json_repair::AzaJsonParser;
+    /// # use std::num::NonZeroUsize;
+    /// let points = format!("[{}[0,0]]", "[3.5,4],".repeat(200_000));
+    /// let threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    /// let read = AzaJsonParser::default().parse_on_threads(&*points, threads);
+    /// assert_eq!(read, AzaJsonParser::default().parse(&*points));
+    /// ```
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn parse_on_threads<'a>(
+        &self,
+        input: impl Into<AzaJsonInput<'a>>,
+        threads: NonZeroUsize,
+    ) -> AzaJsonOutcome<'a, AzaJsonDocument<'a>, AzaJsonParseFailure<'a>> {
+        let input = input.into();
+        if let Some((text, utf8)) = clean_bytes(input)
+            && !matches!(input, AzaJsonInput::Utf16(_))
+            && text.len() >= 2 * RUN
+            // Raw control characters are looked up by their place, which the pieces do not keep.
+            && self.repair_broken
+            && self.may_read_clean(text)
+            && let Some(doc) = crate::yy::on_threads::parse_on_threads(
+                text,
+                self.max_depth.get(),
+                utf8.is_some(),
+                threads,
+            )
+            && let Some(read) = self.delivered(text, doc)
+        {
+            return Ok(read);
+        }
+        self.parse(input)
     }
 
     fn read_runs<'a, R: Send>(

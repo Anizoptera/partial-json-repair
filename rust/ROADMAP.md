@@ -14,7 +14,6 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
   - [ ] Text read with its numbers converted (`ours-converted`): 1.2 times the cycles of simdjson on `apache_builds` and of yyjson on `marine_ik` and `jiter-big`, 1.03 to 1.08 on `canada`, `poet`, `instruments`, `jiter-pass1` and `random`, with fewer instructions on all. The time goes to wrong guesses of where a string or a number ends. `rust/docs/rejected-designs.md` lists what lost already, so this needs a new premise.
   - [ ] Small nested input (`jiter-pass2`, 52 bytes): `parse` 1.1 times yyjson, `ours-iter` 1.2 times the instructions of jiter, `ours-skip` 1.5 times its cycles.
   - [ ] `ours-many:records-string`, records of one string each: the instructions of simdjson and 1.2 times its cycles. Ours leave as an outcome each, simdjson's as a cursor.
-  - [ ] `get-stop:transcript`, one field at the start of a text: 0.94 of the instructions of sonic-rs and 1.25 times its cycles, 40 more a call.
   - [ ] Looking up an item in a parsed value (`ours-edit-items`): 1.4 times the instructions of simd-json, cycles 1.06. Making a list item by item (`ours-edit-push`): 1.2 times the instructions of serde_json, fewer cycles.
   - [ ] `ours-rs-canada-second`, the second number of each point: 1.1 times the instructions of simdjson, cycles 1.03. `ours-rs-google-steps` and `ours-search-rare`: 1.1 times the instructions, fewer cycles.
   - [ ] Passing over one string of 261 bytes that mixes Cyrillic, Chinese and Latin (`ours-skip:file/jiter-unicode_dense`): 1.07 times the instructions of sonic-rs, which checks its UTF-8 too, and 5 cycles more a call. Both check it by `simdutf8`; ours looks for the end of the string at 16 bytes a step, sonic-rs at 32.
@@ -23,8 +22,10 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 ## Small oddities
 
 - [ ] Rust: `parse` of a list of literals (`ours:jiter-true_array`) takes 2.3% more instructions and 5 to 6% more cycles on Arm than at `115259cd`, and about 10% fewer instructions on x86. `ac642af2` already gave back most of the cycles that reading ahead had lost.
+- [ ] Rust: `$..entities.user_mentions[1]` in `twitter` (`ours-rs-user-mention`) takes 1.05 times the instructions and 1.08 times the cycles on Arm of `5081264b`, and 0.86 of the cycles on x86. About half came with `5ecb46dd`, the list of places a scan writes ahead, the rest by `bd886184`. `rust/docs/rejected-designs.md` has what was tried at its start.
+- [ ] Rust: a list of long integers read with its numbers converted (`ours-converted:jiter-massive_ints_array`) takes 1.06 times the cycles on Arm and 1.02 on x86 of `5081264b`. It came with `b5ff0d5f`, which made the plain `parse` of that file take 0.76 to 0.85 of the cycles on Arm.
 - [ ] Rust: a live view of `[[1]],[2]],…`, a list whose items each close it once too often, copies all values at each feed (`damaged/extra-close` in `rust/bench/shapes.ts`): 3,200 instructions a byte in 192 KB, 980 in 24 KB. Every view tries a list around the root and takes it away again.
-- [ ] TypeScript: reading a long log on several workers, as `parse_many_on_threads` does in Rust, is missing.
+- [ ] TypeScript: reading a long log or one large document on several workers, as `parse_many_on_threads` and `parse_on_threads` do in Rust, is missing.
 - [ ] TypeScript: a selection over values joined by commas without brackets (`[1],[2]`) sees only the first; a whole read returns the list of both.
 
 ## Rivals not counted yet

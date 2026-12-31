@@ -195,6 +195,52 @@ fn long_input_is_shared_out_in_order_whatever_the_caller_takes() {
 }
 
 #[test]
+fn one_value_on_threads_is_the_answer_of_one_reader() {
+    let item = "{\"b\":[1,{\"é\":\"x,\\\"y\\\"\"}],\"a\":-1.5e3},";
+    let items = item.repeat(2 * super::RUN / item.len() + 1);
+    let whole = format!("[{items}{{}}]");
+    let near_the_end = whole.len() - 20;
+    let mut texts = alloc::vec![
+        whole.clone(),
+        format!(" {{\"a\":[[{items}1]],\"b\":{{\"a\":1,\"a\":2}}}}\n"),
+        format!("{whole} {whole}"),
+        format!("{whole}]"),
+        whole[..near_the_end].into(),
+        whole.replacen("{\"b\"", "{b", 1),
+        format!("[{items}]"),
+        "\"a,\"".repeat(200_000),
+    ];
+    texts.push(whole.replace("[1,", "[1 , "));
+    let by_pieces =
+        |text: &str| crate::yy::on_threads::parse_on_threads(text.as_bytes(), 512, true, THREADS);
+    assert!(texts[..2].iter().all(|text| by_pieces(text).is_some()));
+    for text in &texts {
+        for options in settings() {
+            let one = options.parse(&**text);
+            assert_eq!(
+                options.parse_on_threads(&**text, THREADS),
+                one,
+                "{options:?}"
+            );
+            let bytes = options.parse_on_threads(text.as_bytes(), THREADS);
+            assert_eq!(bytes, options.parse(text.as_bytes()), "{options:?}");
+        }
+    }
+    let mut malformed = whole.into_bytes();
+    malformed[near_the_end - 16] = 0xff;
+    let units = crate::AzaJsonUtf16::new(&texts[0].encode_utf16().collect::<Vec<_>>());
+    let options = AzaJsonParser::default();
+    assert_eq!(
+        options.parse_on_threads(&*malformed, THREADS),
+        options.parse(&*malformed)
+    );
+    assert_eq!(
+        options.parse_on_threads(&units, THREADS),
+        options.parse(&units)
+    );
+}
+
+#[test]
 fn a_refusal_is_numbered_within_its_run() {
     let text = "{\"a\":1}\n{\"a\":2}\n{'a':3}\n";
     let strict = AzaJsonParser {

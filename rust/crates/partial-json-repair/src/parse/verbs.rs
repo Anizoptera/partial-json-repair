@@ -28,7 +28,7 @@ macro_rules! attempt {
 }
 
 /// The bytes of `input` the clean reader takes, and whether they are known to be UTF-8.
-fn clean_bytes(input: AzaJsonInput<'_>) -> Option<(&[u8], Option<&str>)> {
+pub(super) fn clean_bytes(input: AzaJsonInput<'_>) -> Option<(&[u8], Option<&str>)> {
     match input {
         AzaJsonInput::Text(text) => Some((text.as_bytes(), Some(text))),
         AzaJsonInput::Utf16(units) => units.text().map(|text| (text.as_bytes(), Some(text))),
@@ -80,14 +80,19 @@ impl AzaJsonParser {
         utf8: bool,
         left: &mut Option<Unfinished>,
     ) -> Option<crate::outcome::AzaJsonSuccess<'a, AzaJsonDocument<'a>>> {
-        // A report lists what an option left out of the document, so recovery makes it.
-        if self.diagnostics.reporting() && !self.skips_nothing_in(text)
-            || !self.scalar_fits(text)
-            || super::yy_off_for_test()
-        {
+        if !self.may_read_clean(text) {
             return None;
         }
         self.yy_read(text, utf8, left)
+    }
+
+    /// Whether the clean reader may make the document of `text`.
+    #[inline(always)]
+    pub(super) fn may_read_clean(&self, text: &[u8]) -> bool {
+        // A report lists what an option left out of the document, so recovery makes it.
+        !(self.diagnostics.reporting() && !self.skips_nothing_in(text))
+            && self.scalar_fits(text)
+            && !super::yy_off_for_test()
     }
 
     /// Whether a typed read may fill its type from `text` as it reads it, if it proves clean and holds
@@ -153,6 +158,17 @@ impl AzaJsonParser {
             self.for_writing,
             left,
         )?;
+        self.delivered(text, doc)
+    }
+
+    /// `doc`, read from all of the clean `text`, with what the options change in it. `None`: they turn it
+    /// down, or recovery has to say what they did.
+    #[inline(always)]
+    pub(super) fn delivered<'a>(
+        &self,
+        text: &[u8],
+        doc: crate::yy::Doc,
+    ) -> Option<crate::outcome::AzaJsonSuccess<'a, AzaJsonDocument<'a>>> {
         // The clean loop reads a raw control character in a string as text.
         if !self.repair_broken && doc.holds_raw_control(text) {
             return None;

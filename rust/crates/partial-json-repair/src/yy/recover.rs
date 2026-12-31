@@ -950,12 +950,11 @@ impl<'t, 'p> Recovery<'t, 'p> {
             let vals = core::mem::take(&mut left.doc.vals);
             (text, vals, Some((left.stop, left.depth_left)))
         } else {
-            let expected = if expected == Expected::WholeText {
-                json.len()
+            let (mut text, vals) = buffers(if expected == Expected::WholeText {
+                json
             } else {
-                held
-            };
-            let (mut text, vals) = buffers(expected);
+                &json[..held]
+            });
             text.extend_from_slice(&json[..held]);
             text.resize(held + PAD, 0);
             (text, vals, None)

@@ -566,7 +566,8 @@ Rust calls by job. A free function uses the defaults, the method of the same nam
 | Read one value | `parse` | `AzaJsonDocument` with its completion |
 | Look something up in a parsed value | `AzaJsonDocument::get` and `item`, then `number`, `text` or `value` | An `AzaJsonPlace`: two words, so a way of many steps builds nothing |
 | Read every value of a text | `parse_many` | An iterator of outcomes, each value read when it is asked for |
-| Read a long log on all cores | `parse_many_on_threads` [`std`] | What your function makes of each stretch of values, in order. 64 MB of records take about a tenth of the time on 12 cores |
+| Read one large document on all cores | `parse_on_threads` [`std`] | The answer of `parse`. In a program that reads one text, 25 to 100 MB take about a third of the time on 8 cores of an Arm Mac and 0.4 of it on 6 x86 cores under Windows, 2 MB about half. Most of what is left goes to fresh memory: where the memory of the last document is used again, 100 MB take a sixth on 12 cores. Damaged text and text under half a megabyte are read on one |
+| Read a long log on all cores | `parse_many_on_threads` [`std`] | What your function makes of each stretch of values, in order. In a program that reads one log, 87 MB of records take about a sixth of the time on 8 Arm or 6 x86 cores |
 | Get clean JSON text | `repair` | The source itself where nothing had to change |
 | Locate a value in prose | `find_json_span` | Its extent |
 | Fill a struct from a damaged reply | `parse_typed` [`serde`] | The struct and the paths of replaced text. A cut value is a failure that carries what was recovered |

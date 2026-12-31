@@ -50,7 +50,7 @@ impl<'a> Excerpts<'a> {
     }
 
     pub(super) fn of(input: &'a [u8], utf8: bool, max_depth: usize) -> Self {
-        let (mut text, vals) = buffers(LEAST_WINDOW.min(input.len()));
+        let (mut text, vals) = buffers(&input[..LEAST_WINDOW.min(input.len())]);
         text.resize(PAD, 0);
         Self {
             input,

@@ -9,7 +9,8 @@
  * missing prover fails through `requireTools`, because a skipped proof reads as a passed one):
  * - Miri on `partial-json-repair-kernels` as built for x86, since it lacks many of the NEON
  *   instructions; it alone sees a wrong use of references and of memory nobody wrote;
- * - Miri on the walk along a path in the core crate, which keeps a list it never clears;
+ * - Miri on the walk along a path in the core crate, which keeps a list it never clears, and on one
+ *   value read by several threads, which write into parts of one block;
  * - AddressSanitizer on the tests of both crates as built for this machine, which runs every
  *   instruction it has and sees each access outside its memory;
  * - Kani harnesses (`#[cfg(kani)]`) in the kernels and core crates;
@@ -92,8 +93,8 @@ if (existsSync(KERNELS)) {
   // The list a walk along a path keeps is never cleared, and no other check sees a read of a place
   // nobody wrote. The other tests of the crate would take hours here.
   step(
-    "miri: places listed along a path",
-    "cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair --all-features --lib -- the_last_member_of_a_name".split(
+    "miri: places listed along a path, pieces read on threads",
+    "cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair --all-features --lib -- the_last_member_of_a_name on_threads::tests::damage on_threads::tests::malformed".split(
       " ",
     ),
     { MIRIFLAGS: "-Zmiri-disable-isolation", RUSTFLAGS: "-Ctarget-feature=+popcnt" },
