@@ -169,7 +169,7 @@ fn passes(doc: &Doc, at: usize, test: &AzaJsonValueTest<'_>, reads: Reads) -> bo
         Kind::True => test.text_passes(b"true"),
         Kind::False => test.text_passes(b"false"),
         Kind::Null => test.text_passes(b"null"),
-        Kind::Number | Kind::Uint | Kind::Int | Kind::Float => {
+        Kind::Number | Kind::Uint | Kind::Int | Kind::Float | Kind::Double | Kind::Kept => {
             test.passes(&crate::document::view::yy_scalar(doc, at, reads))
         }
         Kind::Array | Kind::Object | Kind::NonJson => false,
@@ -380,9 +380,12 @@ pub(crate) fn each_query<T>(
                     Kind::True => Tested::Text(b"true"),
                     Kind::False => Tested::Text(b"false"),
                     Kind::Null => Tested::Text(b"null"),
-                    Kind::Number | Kind::Uint | Kind::Int | Kind::Float => {
-                        Tested::Value(crate::document::view::yy_scalar(doc, at, reads))
-                    }
+                    Kind::Number
+                    | Kind::Uint
+                    | Kind::Int
+                    | Kind::Float
+                    | Kind::Double
+                    | Kind::Kept => Tested::Value(crate::document::view::yy_scalar(doc, at, reads)),
                     Kind::Array | Kind::Object | Kind::NonJson => Tested::Nothing,
                 }
             });

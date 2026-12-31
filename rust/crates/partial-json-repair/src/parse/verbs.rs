@@ -28,7 +28,7 @@ macro_rules! attempt {
 }
 
 /// The bytes of `input` the clean reader takes, and whether they are known to be UTF-8.
-pub(super) fn clean_bytes(input: AzaJsonInput<'_>) -> Option<(&[u8], Option<&str>)> {
+pub(crate) fn clean_bytes(input: AzaJsonInput<'_>) -> Option<(&[u8], Option<&str>)> {
     match input {
         AzaJsonInput::Text(text) => Some((text.as_bytes(), Some(text))),
         AzaJsonInput::Utf16(units) => units.text().map(|text| (text.as_bytes(), Some(text))),
@@ -36,6 +36,19 @@ pub(super) fn clean_bytes(input: AzaJsonInput<'_>) -> Option<(&[u8], Option<&str
             .is_none()
             .then_some((bytes, None)),
     }
+}
+
+/// Where the one value of the clean `text` stands. Out of line, for who asks for no place.
+#[cold]
+#[inline(never)]
+fn extent_of_clean(text: &[u8]) -> alloc::boxed::Box<crate::AzaJsonSpan> {
+    let start = text.len() - text.trim_ascii_start().len();
+    let end = text.trim_ascii_end().len();
+    let at = |offset| crate::AzaJsonPosition::new(offset, crate::AzaJsonUnit::Byte, None);
+    alloc::boxed::Box::new(crate::AzaJsonSpan {
+        start: at(start),
+        end: at(end),
+    })
 }
 
 impl AzaJsonParser {
@@ -53,6 +66,68 @@ impl AzaJsonParser {
         ATTEMPTS.set(Some(alloc::vec::Vec::new()));
         let result = self.parse(input);
         (result, ATTEMPTS.take().unwrap_or_default())
+    }
+
+    /// [`Self::parse`] for a text its caller no longer needs. The document of a long one takes over its buffer
+    /// instead of copying it, and leaves `text` empty. The answer is the same.
+    ///
+    /// The text then stands in memory once and not twice, and a program that reads one large file is done
+    /// sooner, most on Windows, where fresh memory takes longest. Text full of escapes gains no time, since
+    /// each string that holds one is kept until the end is read. The document needs 64 bytes behind the
+    /// text. A buffer without them may have to be moved, which can cost the copy after all:
+    ///
+    /// ```
+    /// # use partial_json_repair::AzaJsonParser;
+    /// # use std::io::Read;
+    /// # fn read(mut file: std::fs::File) -> std::io::Result<()> {
+    /// let mut text = String::with_capacity(file.metadata()?.len() as usize + 64);
+    /// file.read_to_string(&mut text)?;
+    /// let read = AzaJsonParser::default().parse_taking(&mut text);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Up to 1 MB the text is copied and stays, as a thread keeps buffers for texts of that length. It also
+    /// stays as it was where it is damaged, where it is a lone string, number or literal, and where a setting
+    /// changes the document or asks for a report. Damaged text is read up to the damage twice.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn parse_taking<'a>(
+        &self,
+        text: &'a mut alloc::string::String,
+    ) -> AzaJsonOutcome<'a, AzaJsonDocument<'a>, AzaJsonParseFailure<'a>> {
+        if crate::yy::is_worth_taking(text.as_bytes())
+            && self.repair_broken
+            && !self.diagnostics.reporting()
+            && !self.changes_documents()
+            && self.may_read_clean(text.as_bytes())
+        {
+            // What it tells of the text besides its value, while the text is still here.
+            let told = self.clean_value(text.as_bytes(), ());
+            let trailing = self
+                .recover
+                .allows(crate::AzaJsonSwitchableRepair::TrailingComma);
+            let depth = self.max_depth.get();
+            let given = core::mem::take(text);
+            let read = match self.converting() {
+                Some(converting) => (converting.given)(given, depth, trailing),
+                None => crate::yy::parse_given(given, depth, trailing, self.for_writing),
+            };
+            match read {
+                Ok(doc) => {
+                    return Ok(crate::outcome::AzaJsonSuccess {
+                        value: AzaJsonDocument::yy(doc, crate::stored::Reads::of(self)),
+                        completion: told.completion,
+                        more: told.more,
+                        span: told.span,
+                        diagnostics: told.diagnostics,
+                    });
+                }
+                Err(as_it_was) => *text = as_it_was,
+            }
+        }
+        self.parse(&**text)
     }
 
     /// Every value in the input, lazily, each with its own outcome and report.
@@ -99,7 +174,6 @@ impl AzaJsonParser {
     /// nothing a setting acts on ([`Self::leaves_json`]). A type takes the last value of a repeated key
     /// either way, so only a report has to know of one. An exact number is handed over by its digits,
     /// which that reader does not keep.
-    #[cfg(feature = "serde")]
     pub(crate) fn clean_route_eligible(&self, text: &[u8]) -> bool {
         !self.exact_numbers
             && self.scalar_fits(text)
@@ -114,7 +188,6 @@ impl AzaJsonParser {
 
     /// Whether no setting leaves out or changes anything in `json`. Asked behind a read that proved it
     /// JSON: text with more than one value is known for that long before its end.
-    #[cfg(feature = "serde")]
     pub(crate) fn leaves_json(&self, json: &[u8]) -> bool {
         self.keeps_keys_of_json(json) && !self.may_change_text(json)
     }
@@ -144,20 +217,20 @@ impl AzaJsonParser {
         }
         // `utf8`: the bytes came from a `&str`, so the read skips its UTF-8 pass.
         attempt!("yy");
-        let doc = crate::yy::parse_known(
-            text,
-            self.max_depth.get(),
-            utf8,
-            self.mends_malformed_untold(),
-            // A trailing comma reads as recovery repairs it, with the same outcome, only while the
-            // caller allows that repair and wants no report of it.
-            !self.diagnostics.reporting()
-                && self
-                    .recover
-                    .allows(crate::AzaJsonSwitchableRepair::TrailingComma),
-            self.for_writing,
-            left,
-        )?;
+        let depth = self.max_depth.get();
+        let lossy = self.mends_malformed_untold();
+        // A trailing comma reads as recovery repairs it, with the same outcome, only while the
+        // caller allows that repair and wants no report of it.
+        let trailing = !self.diagnostics.reporting()
+            && self
+                .recover
+                .allows(crate::AzaJsonSwitchableRepair::TrailingComma);
+        let doc = match self.converting() {
+            Some(converting) => (converting.whole)(text, depth, utf8, lossy, trailing, left),
+            None => {
+                crate::yy::parse_shared(text, depth, utf8, lossy, trailing, self.for_writing, left)
+            }
+        }?;
         self.delivered(text, doc)
     }
 
@@ -167,27 +240,27 @@ impl AzaJsonParser {
     pub(super) fn delivered<'a>(
         &self,
         text: &[u8],
-        doc: crate::yy::Doc,
+        mut doc: crate::yy::DocHandle,
     ) -> Option<crate::outcome::AzaJsonSuccess<'a, AzaJsonDocument<'a>>> {
         // The clean loop reads a raw control character in a string as text.
         if !self.repair_broken && doc.holds_raw_control(text) {
             return None;
         }
-        let doc = if self.changes_documents() {
+        if self.changes_documents() {
             if self.diagnostics.reporting() && self.changes(&doc) {
                 return None;
             }
-            self.changed(doc)?
-        } else {
-            doc
-        };
+            let own = doc.for_change();
+            *own = self.changed(core::mem::take(own))?;
+        }
         Some(self.clean_value(
             text,
-            AzaJsonDocument::yy(doc, crate::stored::Reads::of(self)),
+            AzaJsonDocument::yy_shared(doc, crate::yy::Doc::ROOT, crate::stored::Reads::of(self)),
         ))
     }
 
     /// `value`, read from all of the clean `text`, as every verb delivers it.
+    #[inline(always)]
     pub(crate) fn clean_value<'a, T>(
         &self,
         text: &[u8],
@@ -195,15 +268,7 @@ impl AzaJsonParser {
     ) -> crate::outcome::AzaJsonSuccess<'a, T> {
         #[cfg(test)]
         super::CLEAN_READS.with(|count| count.set(count.get() + 1));
-        let span = self.locations.then(|| {
-            let start = text.len() - text.trim_ascii_start().len();
-            let end = text.trim_ascii_end().len();
-            let at = |offset| crate::AzaJsonPosition::new(offset, crate::AzaJsonUnit::Byte, None);
-            alloc::boxed::Box::new(crate::AzaJsonSpan {
-                start: at(start),
-                end: at(end),
-            })
-        });
+        let span = self.locations.then(|| extent_of_clean(text));
         crate::outcome::AzaJsonSuccess {
             value,
             completion: Some(crate::outcome::AzaJsonCompletion::default()),
@@ -465,6 +530,35 @@ pub fn repair<'a>(
 #[cfg(test)]
 mod tests {
     use crate::AzaJsonParser;
+
+    #[test]
+    fn a_long_text_is_taken_or_stays_as_it_was() {
+        let items = r#"{"a\\":["\"é\n",-1.5e3,{}],"b":"\ud83d\ude00"},"#.repeat(30_000);
+        let taken = |options: &AzaJsonParser, text: &str| {
+            let mut given = alloc::string::String::from(text);
+            let answer = options.parse_taking(&mut given);
+            assert_eq!(answer, options.parse(text), "{options:?}");
+            drop(answer);
+            assert!(given.is_empty() || given == text, "{options:?}");
+            given.is_empty()
+        };
+        let default = AzaJsonParser::default();
+        let clean = alloc::format!(" [{items}1]\n");
+        assert!(taken(&default, &clean));
+        assert!(taken(&default, &alloc::format!("[{items}]")));
+        for damaged in [
+            &clean[..clean.len() - 9],
+            &alloc::format!("[{items}{items}1] x"),
+            &alloc::format!("{clean}{clean}"),
+            "[\"\\n\"]",
+        ] {
+            assert!(!taken(&default, damaged));
+        }
+        for options in super::super::threads::tests::settings() {
+            taken(&options, &clean);
+            taken(&options, &alloc::format!("[{items}\"a\nb\\n\",]"));
+        }
+    }
 
     #[test]
     fn javascript_escape_positions_point_at_the_backslash() {
@@ -1140,7 +1234,7 @@ mod tests {
             show(Number(Double(f64::INFINITY))),
             show(Number(Double(f64::NEG_INFINITY))),
         );
-        let text = |t: &'static str| show(Text(crate::AzaJsonString::Text(t.into())));
+        let text = |t: &'static str| show(Text(t.into()));
         // `Debug` of NaN is stable (`NaN`), so NaN items compare by their printed form too.
         let nan = show(Number(Double(f64::NAN)));
         let (got, _) = items(

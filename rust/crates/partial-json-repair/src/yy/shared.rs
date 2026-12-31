@@ -2,16 +2,19 @@
 //!
 //! Why not an `Arc`: it counts weak handles too, and none is ever made of a document. That second count
 //! took the word the found places now stand in, so the allocation is no larger than an `Arc`'s was. And a
-//! handle of our own keeps the empty box for the next document on every way out, where an `Arc` gives it
+//! handle of our own keeps the box for the next document on every way out, where an `Arc` gives it
 //! back to the allocator wherever somebody forgets to ask for it: for a short record, or a view taken at
 //! each token, that call costs more than the text.
 
 use alloc::boxed::Box;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::cell::Cell;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Doc, places::Places};
+use super::{Doc, Val, places::Places};
 
 /// A document its readers share, and what they found out about where its members stand.
 ///
@@ -55,13 +58,14 @@ impl core::ops::Deref for SharedDoc {
 
 /// What a handle leads to. The document stands first, so its address is the allocation's; aligned to 8, so
 /// that address has free low bits for the tag of `stored.rs` `Packed`.
+#[derive(Default)]
 #[repr(C, align(8))]
 struct Held {
     shared: SharedDoc,
     holders: AtomicUsize,
 }
 
-/// One of the holders of a [`SharedDoc`]. The last to go empties the box and keeps it for the next.
+/// One of the holders of a [`SharedDoc`]. The last to go keeps the box, buffers and all, for the next.
 pub(crate) struct DocHandle(NonNull<Held>);
 
 // SAFETY: as for an `Arc`: a document may be read and dropped on any thread, and it is changed only by its
@@ -70,42 +74,180 @@ unsafe impl Send for DocHandle where SharedDoc: Send + Sync {}
 // SAFETY: as above.
 unsafe impl Sync for DocHandle where SharedDoc: Send + Sync {}
 
+/// What a thread keeps of the documents that went, so that a steady stream of short ones asks the allocator for
+/// nothing. All in one place, because a look at a thread's own memory is a call: for a text of a few bytes each such
+/// look costs more than its values do.
 #[cfg(feature = "std")]
-std::thread_local! {
-    /// The box of the document that went last, with nothing in it.
-    static SPARE: core::cell::Cell<Option<Box<MaybeUninit<Held>>>> = const { core::cell::Cell::new(None) };
+struct Reserve {
+    /// The box of the shared document that went last, its buffers still in it.
+    held: Cell<Option<Box<Held>>>,
+    /// Buffers of a document that went before it was shared, or whose box was needed for another: a stream that
+    /// shows what it reads has two under way.
+    loose: Cell<Buffers>,
 }
 
-/// A box of nobody's document: the one [`keep_box`] kept, when there is one.
-#[inline(always)]
-fn empty_box() -> Box<MaybeUninit<Held>> {
-    #[cfg(feature = "std")]
-    if let Ok(Some(spare)) = SPARE.try_with(core::cell::Cell::take) {
-        return spare;
-    }
-    Box::new_uninit()
+type Buffers = (Vec<u8>, Vec<Val>);
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static RESERVE: Reserve = const {
+        Reserve {
+            held: Cell::new(None),
+            loose: Cell::new((Vec::new(), Vec::new())),
+        }
+    };
 }
+
+#[cfg(feature = "std")]
+impl Reserve {
+    /// A box for a document that is there already.
+    #[inline(always)]
+    fn around(&self, doc: Doc) -> Box<Held> {
+        let mut held = self.held.take().unwrap_or_default();
+        let (text, vals) = core::mem::replace(&mut held.shared.doc, doc).into_buffers();
+        if text.capacity() != 0 {
+            self.loose.set((text, vals));
+        }
+        held
+    }
+
+    /// A box to read a document into. What its buffers hold is stale.
+    #[inline(always)]
+    fn for_reading(&self) -> Box<Held> {
+        match self.held.take() {
+            Some(held) if held.shared.doc.text.capacity() != 0 => held,
+            held => self.with_loose(held),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_loose(&self, held: Option<Box<Held>>) -> Box<Held> {
+        let mut held = held.unwrap_or_default();
+        let (text, vals) = self.loose.take();
+        held.shared.doc = Doc::of(text, vals);
+        held
+    }
+
+    fn buffers(&self) -> Buffers {
+        let loose = self.loose.take();
+        if loose.0.capacity() != 0 {
+            return loose;
+        }
+        let Some(mut held) = self.held.take() else {
+            return loose;
+        };
+        let doc = core::mem::take(&mut held.shared.doc);
+        self.held.set(Some(held));
+        doc.into_buffers()
+    }
+}
+
+/// Buffers of a longer text are freed, not kept: a default that bounds the memory a thread pins after one
+/// large document, at no cost to the small ones the reuse is for. The text of a stream doubles, and its last
+/// step ends a little above a power of two.
+#[cfg(feature = "std")]
+const SPARE_MAX: usize = (1 << 20) + (1 << 10);
 
 /// Only a thread can keep one, and without `std` there is none to name.
 #[inline(always)]
-fn keep_box(empty: Box<MaybeUninit<Held>>) {
+fn keep(held: Box<Held>) {
     #[cfg(feature = "std")]
-    let _ = SPARE.try_with(|spare| spare.set(Some(empty)));
+    {
+        let mut held = held;
+        if held.shared.doc.text.capacity() > SPARE_MAX {
+            free_long(&mut held.shared.doc);
+        }
+        let _ = RESERVE.try_with(|reserve| reserve.held.set(Some(held)));
+    }
     #[cfg(not(feature = "std"))]
-    drop(empty);
+    drop(held);
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn free_long(doc: &mut Doc) {
+    drop(core::mem::take(doc));
+}
+
+/// The buffers of a document that went, for one that nobody shares yet; empty ones when none are kept. What they
+/// hold is stale.
+pub(super) fn spare_buffers() -> Doc {
+    #[cfg(feature = "std")]
+    if let Ok((text, vals)) = RESERVE.try_with(Reserve::buffers) {
+        return Doc::of(text, vals);
+    }
+    Doc::default()
+}
+
+#[cfg(feature = "std")]
+impl Drop for Doc {
+    #[inline]
+    fn drop(&mut self) {
+        // One whose buffers went elsewhere has nothing to keep.
+        if self.text.capacity() != 0 {
+            leave_buffers(self);
+        }
+    }
+}
+
+/// The buffers of a document that was never shared are kept.
+#[cfg(feature = "std")]
+#[inline(never)]
+fn leave_buffers(doc: &mut Doc) {
+    if doc.text.capacity() > SPARE_MAX {
+        super::last_long_was(doc);
+        return;
+    }
+    let buffers = core::mem::take(doc).into_buffers();
+    let _ = RESERVE.try_with(|reserve| reserve.loose.set(buffers));
 }
 
 impl DocHandle {
     /// `doc` with one holder.
     #[inline]
     pub(crate) fn new(doc: Doc) -> Self {
-        let held = Box::write(
-            empty_box(),
-            Held {
-                shared: doc.into(),
-                holders: AtomicUsize::new(1),
-            },
-        );
+        #[cfg(feature = "std")]
+        {
+            // The document goes with the closure where a thread that ends has no reserve left, so it waits here.
+            let mut doc = Some(doc);
+            let held = RESERVE.try_with(|reserve| doc.take().map(|doc| reserve.around(doc)));
+            if let Ok(Some(held)) = held {
+                return Self::hold(held);
+            }
+            Self::hold(Self::boxed_new(doc.unwrap_or_default()))
+        }
+        #[cfg(not(feature = "std"))]
+        Self::hold(Self::boxed_new(doc))
+    }
+
+    /// The document `read` makes in the buffers it is given, whose content is stale; `None`: it makes none.
+    ///
+    /// Read where it is to stay, a document is never moved, and the reserve is asked once.
+    #[inline(always)]
+    pub(super) fn read(read: impl FnOnce(&mut Doc) -> bool) -> Option<Self> {
+        #[cfg(feature = "std")]
+        let mut held = RESERVE.try_with(Reserve::for_reading).unwrap_or_default();
+        #[cfg(not(feature = "std"))]
+        let mut held = Box::<Held>::default();
+        if read(&mut held.shared.doc) {
+            return Some(Self::hold(held));
+        }
+        keep(held);
+        None
+    }
+
+    fn boxed_new(doc: Doc) -> Box<Held> {
+        Box::new(Held {
+            shared: doc.into(),
+            holders: AtomicUsize::new(1),
+        })
+    }
+
+    #[inline(always)]
+    fn hold(mut held: Box<Held>) -> Self {
+        *held.holders.get_mut() = 1;
         Self(NonNull::from(Box::leak(held)))
     }
 
@@ -162,22 +304,12 @@ impl DocHandle {
     pub(crate) fn into_doc(self) -> Doc {
         if self.is_alone() {
             // SAFETY: this is the only holder, and it is not used again.
-            return unsafe { ManuallyDrop::new(self).take_out() }.doc;
+            let mut held = unsafe { boxed(ManuallyDrop::new(self).0) };
+            let doc = core::mem::take(&mut held.shared.doc);
+            keep(held);
+            return doc;
         }
         self.doc.clone()
-    }
-
-    /// # Safety
-    /// Nobody else holds the document, and this handle is neither used nor dropped after it.
-    #[inline(always)]
-    unsafe fn take_out(&self) -> SharedDoc {
-        // SAFETY: the document is read out once and the count needs no drop, so the box, which `new` made,
-        // holds nothing more.
-        unsafe {
-            let shared = self.0.cast::<SharedDoc>().read();
-            keep_box(Box::from_raw(self.0.as_ptr().cast()));
-            shared
-        }
     }
 
     /// The address of the document, for as long as somebody holds it.
@@ -239,6 +371,18 @@ impl Drop for DocHandle {
     }
 }
 
+/// The box of a document that is held no more, which forgot where its members stand.
+///
+/// # Safety
+/// `held` is a box `DocHandle::hold` leaked, and no holder is used or dropped after it.
+#[inline(always)]
+unsafe fn boxed(held: NonNull<Held>) -> Box<Held> {
+    // SAFETY: the caller's.
+    let mut held = unsafe { Box::from_raw(held.as_ptr()) };
+    held.shared.places.forget();
+    held
+}
+
 /// `count` holders go. Of the many values of a batch all but the last only leave the count, so that much
 /// stands where each is dropped, and the rest out of line.
 ///
@@ -250,8 +394,8 @@ unsafe fn leave(held: NonNull<Held>, count: usize) {
     /// Nobody holds the document.
     #[inline(never)]
     unsafe fn let_go(held: NonNull<Held>) {
-        // SAFETY: this handle stands for the holder that went last, and is never dropped.
-        drop(unsafe { ManuallyDrop::new(DocHandle(held)).take_out() });
+        // SAFETY: nobody holds it, says the caller.
+        keep(unsafe { boxed(held) });
     }
     // SAFETY: the allocation lives until `let_go`, which only the last holder calls.
     unsafe {

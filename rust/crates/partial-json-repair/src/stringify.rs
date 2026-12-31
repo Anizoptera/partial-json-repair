@@ -20,7 +20,7 @@ use crate::canonical::{write_f64_to, write_str_to, write_units_to};
 use crate::options::TEXT_CAP;
 use crate::outcome::AzaJsonNonJsonKind;
 use crate::report::{AzaJsonPathStep, AzaJsonSourcePath};
-use crate::value::{AzaJson, AzaJsonNumber, AzaJsonString, Event};
+use crate::value::{AzaJson, AzaJsonNumber, AzaJsonText, Event};
 
 /// Why no complete JSON text was produced.
 ///
@@ -171,10 +171,10 @@ impl<W: Write> Output<W> {
         self.write_char(c).map_err(|_| self.failure())
     }
 
-    fn string(&mut self, text: &AzaJsonString<'_>) -> Result<(), AzaJsonEncodingFailure<'static>> {
+    fn string(&mut self, text: AzaJsonText<'_>) -> Result<(), AzaJsonEncodingFailure<'static>> {
         match text {
-            AzaJsonString::Text(t) => write_str_to(t, self),
-            AzaJsonString::Wtf8(_) => write_units_to(text.code_units(), self),
+            AzaJsonText::Text(t) => write_str_to(t, self),
+            AzaJsonText::Wtf8(_) => write_units_to(text.code_units(), self),
         }
         .map_err(|_| self.failure())
     }
@@ -226,7 +226,7 @@ fn write_value<'a, W: Write>(
             }
             Event::Value(AzaJson::Undefined) => Some(AzaJsonNonJsonKind::Undefined),
             Event::Value(AzaJson::Number(AzaJsonNumber::Exact(text))) => {
-                out.append(&text)?;
+                out.append(text.as_str())?;
                 None
             }
             Event::Value(AzaJson::Number(AzaJsonNumber::Double(n))) if n.is_nan() => {
@@ -243,7 +243,7 @@ fn write_value<'a, W: Write>(
                 None
             }
             Event::Value(AzaJson::String(s)) => {
-                out.string(&s)?;
+                out.string(s)?;
                 None
             }
             Event::Value(AzaJson::Array(_)) => {
@@ -267,9 +267,9 @@ fn write_value<'a, W: Write>(
                     out.character(',')?;
                     path.pop();
                 }
-                out.string(&key)?;
+                out.string(key)?;
                 out.character(':')?;
-                path.push(AzaJsonPathStep::Key(key.clone()));
+                path.push(AzaJsonPathStep::Key(key.into()));
                 None
             }
             Event::End(container) => {

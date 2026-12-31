@@ -93,8 +93,8 @@ if (existsSync(KERNELS)) {
   // The list a walk along a path keeps is never cleared, and no other check sees a read of a place
   // nobody wrote. The other tests of the crate would take hours here.
   step(
-    "miri: places listed along a path, pieces read on threads",
-    "cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair --all-features --lib -- the_last_member_of_a_name on_threads::tests::damage on_threads::tests::malformed".split(
+    "miri: places listed along a path, pieces read on threads, texts given away",
+    "cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair --all-features --lib -- the_last_member_of_a_name on_threads::tests::damage on_threads::tests::malformed given_tests".split(
       " ",
     ),
     { MIRIFLAGS: "-Zmiri-disable-isolation", RUSTFLAGS: "-Ctarget-feature=+popcnt" },

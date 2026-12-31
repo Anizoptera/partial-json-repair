@@ -214,6 +214,9 @@ pub struct AzaJsonParser {
     /// binary rounding is loss too: `0.1` comes back as its own token rather than as the nearest
     /// double. Only they can judge that, so it is a flag rather than a widened default.
     pub exact_numbers: bool,
+    /// When numbers become doubles: each time one is read, or once while parsing, which is faster for a
+    /// caller who reads most of them.
+    pub numbers: crate::AzaJsonNumbers,
     /// Keep JavaScript string escapes JSON lacks (`\x41`, `\v`, `\0`, a backslash ending a line)
     /// as their source text, reported as invalid escapes, instead of decoding them
     /// (`javascript-escape`). Disabling the repair refuses the escape. Use this option
@@ -346,6 +349,7 @@ const fn default_options() -> AzaJsonParser {
         // clean loop, so only a caller's own bound should pay for it.
         max_retained: NonZeroUsize::MAX,
         exact_numbers: false,
+        numbers: crate::AzaJsonNumbers::WHEN_READ,
         keep_script_escapes: false,
         #[cfg(feature = "safe-text")]
         safe_text: false,

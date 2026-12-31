@@ -71,8 +71,8 @@ impl Written {
             AzaJson::Number(AzaJsonNumber::Double(double)) => {
                 self.put(Kind::Float, double.to_bits());
             }
-            AzaJson::Number(AzaJsonNumber::Exact(digits)) => self.digits(&digits),
-            AzaJson::String(text) => self.text(text),
+            AzaJson::Number(AzaJsonNumber::Exact(digits)) => self.digits(digits.as_str()),
+            AzaJson::String(text) => self.text(text.into()),
             AzaJson::Array(_) | AzaJson::Object(_) => {
                 debug_assert!(false, "a value that holds others is copied");
                 self.put(Kind::Null, 0);
@@ -81,8 +81,7 @@ impl Written {
     }
 
     fn digits(&mut self, digits: &str) {
-        let told = crate::number::rfc_number(digits.as_bytes())
-            .is_some_and(|number| number.len == digits.len())
+        let told = crate::number::rfc_number(digits.as_bytes()) == Some(digits.len())
             && matches!(crate::number::proven(digits), AzaJsonNumber::Exact(_));
         if !told {
             self.read_by_digits();
@@ -129,12 +128,14 @@ impl Written {
         self.reads.null_prototype |= reads.null_prototype;
         let (first, behind) = (self.doc.vals.len(), self.doc.text.len());
         let values = &doc.vals[whole.clone()];
-        let place = |val: &Val| {
+        // A converted number goes by its text, as every other one here.
+        let values = || values.iter().map(|val| val.as_text());
+        let place = |val: Val| {
             let start = val.payload as usize;
             is_spelled(val.tag).then(|| start..start + (val.tag >> 8) as usize)
         };
         let (mut from, mut to, mut spelled) = (usize::MAX, 0, 0);
-        for part in values.iter().filter_map(place) {
+        for part in values().filter_map(place) {
             (from, to, spelled) = (from.min(part.start), to.max(part.end), spelled + part.len());
         }
         // What stands between them comes along where it is not most of it: a value that had members taken
@@ -145,9 +146,9 @@ impl Written {
             // The number that may end here ends before the next one's digits.
             self.doc.text.push(b',');
         }
-        self.doc.vals.reserve(values.len());
-        for (at, &val) in whole.zip(values) {
-            let payload = if let Some(part) = place(&val) {
+        self.doc.vals.reserve(whole.len());
+        for (at, val) in whole.zip(values()) {
+            let payload = if let Some(part) = place(val) {
                 if dense {
                     part.start - from + behind
                 } else {

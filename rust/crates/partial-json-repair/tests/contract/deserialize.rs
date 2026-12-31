@@ -66,21 +66,14 @@ fn typed_borrows_refuse_temporary_decoding_but_dynamic_values_can_lend_it() {
 #[test]
 fn utf16_content_converts_without_replacing_surrogates() {
     let units: Vec<_> = "Ada😀".encode_utf16().collect();
-    let value = AzaJson::String(AzaJsonString::from(units.as_slice()));
+    let text = AzaJsonString::from(units.as_slice());
+    let value = AzaJson::String(text.lend());
     assert_eq!(
-        value
-            .clone()
-            .deserialize::<String>()
-            .expect("valid UTF-16")
-            .value,
+        value.deserialize::<String>().expect("valid UTF-16").value,
         "Ada😀"
     );
-    assert!(
-        value.clone().deserialize::<&str>().is_err(),
-        "UTF-16 cannot lend UTF-8 storage"
-    );
-    // Declared before the object that borrows it: values drop through an iterative `Drop`, so the
-    // borrow must outlive them.
+    // The converted text lends itself, whatever it was converted from.
+    assert_eq!(value.deserialize::<&str>().expect("lent").value, "Ada😀");
     let key: Vec<_> = "name".encode_utf16().collect();
     let object = AzaJsonDocument::object([(AzaJsonString::from(key.as_slice()), value)]);
     #[derive(Deserialize)]
@@ -104,26 +97,27 @@ fn unpaired_surrogates_are_replaced_and_listed() {
     fn units(text: &[u16]) -> AzaJsonString<'static> {
         AzaJsonString::from(text).into_owned()
     }
-    let lone = AzaJson::String(units(&[0x61, 0xd800]));
-    let converted = lone.clone().deserialize::<String>().expect("replaced");
+    let lone = units(&[0x61, 0xd800]);
+    let lone = AzaJson::String(lone.lend());
+    let converted = lone.deserialize::<String>().expect("replaced");
     assert_eq!(
         converted.value,
         format!("a{m}", m = partial_json_repair_kernels::MALFORMED_CHAR)
     );
     assert_eq!(converted.replaced, vec![Vec::new()]);
     assert!(
-        String::deserialize(lone.clone())
+        String::deserialize(lone)
             .expect_err("strict door")
             .message
             .contains("unpaired surrogate")
     );
 
     let inner = AzaJsonDocument::object([(units(&[0xdc00]), AzaJson::Bool(true))]);
-    let list = AzaJsonDocument::array([AzaJson::Null, lone.clone()]);
+    let list = AzaJsonDocument::array([AzaJson::Null, lone]);
     let root = AzaJsonDocument::object([
         ("ok".into(), AzaJson::String("fine".into())),
-        ("list".into(), list.root().clone()),
-        ("map".into(), inner.root().clone()),
+        ("list".into(), list.root()),
+        ("map".into(), inner.root()),
     ]);
     let converted = root
         .deserialize::<std::collections::BTreeMap<String, serde_json::Value>>()

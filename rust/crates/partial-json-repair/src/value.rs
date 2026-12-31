@@ -13,7 +13,21 @@ use core::cmp::Ordering;
 #[cfg(any(test, feature = "conformance"))]
 use crate::canonical::{AzaJsonCanonical, write_f64};
 use crate::document::view::{Items, Members, Place};
+use crate::number::AzaJsonDigits;
 use crate::yy::{DocHandle, build::Written};
+
+/// The text of a string or key, lent by the document it stands in: two words and a tag, nothing to drop.
+///
+/// What a value hands out never owns text. When it could, each value was built, moved and dropped as if it
+/// did, which took as long as reading the value. [`AzaJsonString`] says the same where a caller brings text
+/// of its own or keeps some; the two variants mean what they mean there.
+#[derive(Clone, Copy, Debug, Eq)]
+pub enum AzaJsonText<'v> {
+    /// Valid UTF-8.
+    Text(&'v str),
+    /// WTF-8 holding at least one lone surrogate, so it has no `str` reading.
+    Wtf8(&'v [u8]),
+}
 
 /// A JSON string, or a JavaScript one that JSON cannot spell.
 ///
@@ -171,42 +185,165 @@ pub(crate) fn pointer_index(token: &str) -> Option<usize> {
     })
 }
 
-impl<'a> AzaJsonString<'a> {
-    pub(crate) const EMPTY: Self = Self::Text(Cow::Borrowed(""));
+impl<'v> AzaJsonText<'v> {
+    pub(crate) const EMPTY: Self = Self::Text("");
 
     /// The WTF-8 bytes, whichever variant holds them.
-    pub(crate) fn bytes(&self) -> &[u8] {
+    #[inline]
+    pub(crate) fn bytes(self) -> &'v [u8] {
         match self {
             Self::Text(text) => text.as_bytes(),
             Self::Wtf8(bytes) => bytes,
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.bytes().is_empty()
     }
 
-    /// Borrow a UTF-8 view; `None` only for a string holding a lone surrogate.
+    /// The string as text; `None` only for a lone surrogate, which no `str` can hold.
     #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
+    #[inline]
+    pub fn as_str(self) -> Option<&'v str> {
         match self {
             Self::Text(text) => Some(text),
             Self::Wtf8(_) => None,
         }
     }
 
-    /// The string as text; `None` only for a lone surrogate, which no `str` can hold.
-    #[must_use]
-    pub fn text(&self) -> Option<Cow<'_, str>> {
-        self.as_str().map(Cow::Borrowed)
-    }
-
     /// Every UTF-16 code unit, lone surrogates included, without allocating.
-    pub fn code_units(&self) -> impl Iterator<Item = u16> + Clone + '_ {
+    pub fn code_units(self) -> impl Iterator<Item = u16> + Clone + 'v {
         CodeUnits {
             bytes: self.bytes(),
             low: None,
         }
+    }
+
+    /// The text with each lone surrogate (one code unit, three WTF-8 bytes) written as ONE
+    /// `MALFORMED_BYTE`, the default on every route (`partial_json_repair_kernels::
+    /// overwrite_malformed` says why): one pass over
+    /// the bytes, borrowed when none is lone, never a round trip through UTF-16. Any other malformed
+    /// byte (none reach WTF-8 storage today) also becomes one `MALFORMED_BYTE`.
+    pub(crate) fn lossy_text(self) -> Cow<'v, str> {
+        let bytes = match self {
+            Self::Text(text) => return Cow::Borrowed(text),
+            Self::Wtf8(bytes) => bytes,
+        };
+        let mut out = String::with_capacity(bytes.len());
+        // Bytes of the current lone surrogate still to drop: UTF-8 reads its three bytes as three
+        // invalid ones, and an invalid 0xED in WTF-8 always opens a lone surrogate (0xED followed
+        // by 0x80-0x9F is valid UTF-8).
+        let mut tail = 0;
+        for chunk in bytes.utf8_chunks() {
+            out.push_str(chunk.valid());
+            for &byte in chunk.invalid() {
+                if tail > 0 {
+                    tail -= 1;
+                    continue;
+                }
+                out.push(partial_json_repair_kernels::MALFORMED_CHAR);
+                tail = if byte == 0xED { 2 } else { 0 };
+            }
+        }
+        Cow::Owned(out)
+    }
+
+    /// A copy that outlives the document.
+    #[must_use]
+    pub fn into_owned(self) -> AzaJsonString<'static> {
+        AzaJsonString::from(self).into_owned()
+    }
+
+    /// Appends this string as a JSON string literal. Production spellings (a cut key's text, a
+    /// conversion failure's path) and the canonical form share it, so they never disagree.
+    pub(crate) fn write_json(self, out: &mut String) {
+        match self {
+            Self::Text(t) => crate::canonical::write_str(t, out),
+            Self::Wtf8(_) => crate::canonical::write_units(self.code_units(), out),
+        }
+    }
+}
+
+impl<'v> From<&'v str> for AzaJsonText<'v> {
+    fn from(text: &'v str) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl<'v> From<&'v AzaJsonString<'_>> for AzaJsonText<'v> {
+    fn from(text: &'v AzaJsonString<'_>) -> Self {
+        text.lend()
+    }
+}
+
+impl<'v> From<AzaJsonText<'v>> for AzaJsonString<'v> {
+    fn from(text: AzaJsonText<'v>) -> Self {
+        match text {
+            AzaJsonText::Text(text) => Self::Text(Cow::Borrowed(text)),
+            AzaJsonText::Wtf8(bytes) => Self::Wtf8(Cow::Borrowed(bytes)),
+        }
+    }
+}
+
+impl PartialEq for AzaJsonText<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+    }
+}
+
+// By bytes, not derived: a derived order would rank the variant before the content.
+impl Ord for AzaJsonText<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bytes().cmp(other.bytes())
+    }
+}
+
+impl PartialOrd for AzaJsonText<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq<AzaJsonString<'_>> for AzaJsonText<'_> {
+    fn eq(&self, other: &AzaJsonString<'_>) -> bool {
+        *self == other.lend()
+    }
+}
+
+impl PartialEq<AzaJsonText<'_>> for AzaJsonString<'_> {
+    fn eq(&self, other: &AzaJsonText<'_>) -> bool {
+        self.lend() == *other
+    }
+}
+
+#[cfg(any(test, feature = "conformance"))]
+impl AzaJsonCanonical for AzaJsonText<'_> {
+    fn write_canonical(&self, out: &mut String) {
+        self.write_json(out);
+    }
+}
+
+impl<'a> AzaJsonString<'a> {
+    pub(crate) const EMPTY: Self = Self::Text(Cow::Borrowed(""));
+
+    /// The WTF-8 bytes, whichever variant holds them.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.lend().bytes()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes().is_empty()
+    }
+
+    /// The string as text; `None` only for a lone surrogate, which no `str` can hold.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        self.lend().as_str()
+    }
+
+    /// Every UTF-16 code unit, lone surrogates included, without allocating.
+    pub fn code_units(&self) -> impl Iterator<Item = u16> + Clone + '_ {
+        self.lend().code_units()
     }
 
     /// WTF-8 `bytes`, as `Text` unless they hold a lone surrogate. The bytes must be WTF-8
@@ -228,8 +365,8 @@ impl<'a> AzaJsonString<'a> {
     /// of `other` into one scalar, as JavaScript concatenation does. Text plus text stays a
     /// plain push; otherwise the result keeps a lone surrogate unless that join consumed it, so
     /// only a join revalidates.
-    pub fn push(&mut self, other: &AzaJsonString<'_>) {
-        if let (Self::Text(text), AzaJsonString::Text(more)) = (&mut *self, other) {
+    pub fn push(&mut self, other: AzaJsonText<'_>) {
+        if let (Self::Text(text), AzaJsonText::Text(more)) = (&mut *self, other) {
             text.to_mut().push_str(more);
             return;
         }
@@ -263,32 +400,9 @@ impl<'a> AzaJsonString<'a> {
         }
     }
 
-    /// The text with each lone surrogate (one code unit, three WTF-8 bytes) written as ONE
-    /// `MALFORMED_BYTE`, the default on every route (`partial_json_repair_kernels::
-    /// overwrite_malformed` says why): one pass over
-    /// the bytes, borrowed when none is lone, never a round trip through UTF-16. Any other malformed
-    /// byte (none reach WTF-8 storage today) also becomes one `MALFORMED_BYTE`.
+    /// See [`AzaJsonText::lossy_text`].
     pub(crate) fn lossy_text(&self) -> Cow<'_, str> {
-        let Self::Wtf8(bytes) = self else {
-            return Cow::Borrowed(self.as_str().unwrap_or_default());
-        };
-        let mut out = String::with_capacity(bytes.len());
-        // Bytes of the current lone surrogate still to drop: UTF-8 reads its three bytes as three
-        // invalid ones, and an invalid 0xED in WTF-8 always opens a lone surrogate (0xED followed
-        // by 0x80-0x9F is valid UTF-8).
-        let mut tail = 0;
-        for chunk in bytes.utf8_chunks() {
-            out.push_str(chunk.valid());
-            for &byte in chunk.invalid() {
-                if tail > 0 {
-                    tail -= 1;
-                    continue;
-                }
-                out.push(partial_json_repair_kernels::MALFORMED_CHAR);
-                tail = if byte == 0xED { 2 } else { 0 };
-            }
-        }
-        Cow::Owned(out)
+        self.lend().lossy_text()
     }
 
     /// Detaches from the source so the value can outlive the input.
@@ -300,11 +414,13 @@ impl<'a> AzaJsonString<'a> {
         }
     }
 
-    /// The same string borrowed from `self`, so a stored string is read without copying it.
-    pub(crate) fn lend(&self) -> AzaJsonString<'_> {
+    /// The same string borrowed from `self`, as a value holds one.
+    #[must_use]
+    #[inline]
+    pub fn lend(&self) -> AzaJsonText<'_> {
         match self {
-            Self::Text(text) => AzaJsonString::Text(Cow::Borrowed(text)),
-            Self::Wtf8(bytes) => AzaJsonString::Wtf8(Cow::Borrowed(bytes)),
+            Self::Text(text) => AzaJsonText::Text(text),
+            Self::Wtf8(bytes) => AzaJsonText::Wtf8(bytes),
         }
     }
 }
@@ -394,13 +510,9 @@ impl PartialOrd for AzaJsonString<'_> {
 }
 
 impl AzaJsonString<'_> {
-    /// Appends this string as a JSON string literal. Production spellings (a cut key's text, a
-    /// conversion failure's path) and the canonical form share it, so they never disagree.
+    /// See [`AzaJsonText::write_json`].
     pub(crate) fn write_json(&self, out: &mut String) {
-        match self {
-            Self::Text(t) => crate::canonical::write_str(t, out),
-            Self::Wtf8(_) => crate::canonical::write_units(self.code_units(), out),
-        }
+        self.lend().write_json(out);
     }
 }
 
@@ -416,22 +528,80 @@ impl AzaJsonCanonical for AzaJsonString<'_> {
 /// `HLD.md`: overflow, underflow and integers that cannot be represented exactly return an exact
 /// number rather than a rounded one, because silently rounding a value the source spelled correctly
 /// is the one loss this package must never inflict.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AzaJsonNumber<'a> {
     /// Ordinary fractional arithmetic. Also carries `NaN` and `±Infinity`, which the JavaScript
     /// leniency can produce and which canonicalise as markers rather than as numbers.
     Double(f64),
     /// The digits as the source spelled them, because rounding them would lose data.
-    Exact(Cow<'a, str>),
+    Exact(AzaJsonDigits<'a>),
 }
 
 impl AzaJsonNumber<'_> {
-    /// Detaches from the source. See [`AzaJsonDocument::into_owned`].
+    /// The nearest double, for a caller to whom rounding is no loss: an average, a chart. It is infinite
+    /// where the digits are beyond all doubles.
+    ///
+    /// Mostly the parse has it at hand, and else it takes a third of the time of `str::parse` on the digits.
     #[must_use]
-    pub fn into_owned(self) -> AzaJsonNumber<'static> {
+    #[inline]
+    pub fn nearest(self) -> f64 {
         match self {
-            Self::Double(d) => AzaJsonNumber::Double(d),
-            Self::Exact(t) => AzaJsonNumber::Exact(Cow::Owned(t.into_owned())),
+            Self::Double(double) => double,
+            Self::Exact(digits) => digits.nearest(),
+        }
+    }
+
+    /// The integer it is, for an id or a count, however it is written. `None`: a fraction, below zero or too large.
+    ///
+    /// ```
+    /// let read = partial_json_repair::parse("[7, 1234567890123456789, 0.5]").unwrap().value;
+    /// let numbers = read.walk().filter_map(|met| match met.value {
+    ///     partial_json_repair::AzaJson::Number(number) => Some(number.as_u64()),
+    ///     _ => None,
+    /// });
+    /// assert!(numbers.eq([Some(7), Some(1_234_567_890_123_456_789), None]));
+    /// ```
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss,
+        clippy::float_cmp,
+        reason = "it counts only where it converts back"
+    )]
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::Double(double) => {
+                let whole = double as u64;
+                (whole as f64 == double && whole < u64::MAX).then_some(whole)
+            }
+            Self::Exact(digits) => match digits.whole()? {
+                (whole, false) => Some(whole),
+                (_, true) => None,
+            },
+        }
+    }
+
+    /// [`Self::as_u64`] for an integer that may be below zero.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        reason = "it counts only where it converts back"
+    )]
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Double(double) => {
+                let whole = double as i64;
+                (whole as f64 == double && whole < i64::MAX).then_some(whole)
+            }
+            Self::Exact(digits) => match digits.whole()? {
+                (whole, false) => i64::try_from(whole).ok(),
+                (whole, true) => 0_i64.checked_sub_unsigned(whole),
+            },
         }
     }
 }
@@ -502,8 +672,8 @@ impl<'v> AzaJsonObject<'v> {
 
     /// Two keys replacing unpaired surrogates would make one, where some two are. A name the source gave twice
     /// is no such pair.
-    pub(crate) fn merged_by_replacement(&self) -> Option<(AzaJsonString<'v>, AzaJsonString<'v>)> {
-        let lone = |key: &AzaJsonString<'_>| matches!(key, AzaJsonString::Wtf8(_));
+    pub(crate) fn merged_by_replacement(&self) -> Option<(AzaJsonText<'v>, AzaJsonText<'v>)> {
+        let lone = |key: &AzaJsonText<'_>| matches!(key, AzaJsonText::Wtf8(_));
         if !self.members().any(|(key, _)| lone(&key)) {
             return None;
         }
@@ -513,7 +683,7 @@ impl<'v> AzaJsonObject<'v> {
         keys.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         keys.windows(2).find_map(|pair| match pair {
             [(one, _, first), (other, _, second)] if one == other && first != second => {
-                Some((first.clone(), second.clone()))
+                Some((*first, *second))
             }
             _ => None,
         })
@@ -526,8 +696,7 @@ impl<'v> AzaJsonObject<'v> {
         AzaJsonMembers {
             range: self.0,
             cursor: self.0.cursor(),
-            next: 0,
-            end: self.0.len(),
+            left: self.0.len(),
             back: Vec::new(),
         }
     }
@@ -553,15 +722,13 @@ impl core::fmt::Debug for AzaJsonObject<'_> {
     }
 }
 
-/// An object's members in source order, as [`AzaJsonObject::members`] lends them: key and value
-/// node pairs `next..end` of one range.
+/// An object's members in source order, as [`AzaJsonObject::members`] lends them.
 #[derive(Clone)]
 pub struct AzaJsonMembers<'v> {
     range: Members<'v>,
     // Where the next member's key stands (`Members::cursor`), so a walk steps once per member.
     cursor: usize,
-    next: usize,
-    end: usize,
+    left: usize,
     // The cursors of the members left, once the walk goes from the end (`Members::cursors`).
     back: Vec<usize>,
 }
@@ -573,31 +740,32 @@ impl core::fmt::Debug for AzaJsonMembers<'_> {
 }
 
 impl<'v> Iterator for AzaJsonMembers<'v> {
-    type Item = (AzaJsonString<'v>, AzaJson<'v>);
+    type Item = (AzaJsonText<'v>, AzaJson<'v>);
 
+    // As for [`AzaJsonItems`]: inlined, the iterator stands in registers while the walk goes on.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        (self.next < self.end).then(|| {
-            self.next += 1;
-            self.range.step(&mut self.cursor)
-        })
+        self.left = self.left.checked_sub(1)?;
+        let (member, cursor) = self.range.step(self.cursor);
+        self.cursor = cursor;
+        Some(member)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.end - self.next;
-        (left, Some(left))
+        (self.left, Some(self.left))
     }
 }
 
 impl DoubleEndedIterator for AzaJsonMembers<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.next >= self.end {
+        if self.left == 0 {
             return None;
         }
         if self.back.is_empty() {
-            self.back = self.range.cursors(self.cursor, self.end - self.next);
+            self.back = self.range.cursors(self.cursor, self.left);
         }
-        self.end -= 1;
-        Some(self.range.step(&mut self.back.pop()?))
+        self.left -= 1;
+        Some(self.range.step(self.back.pop()?).0)
     }
 }
 
@@ -634,8 +802,7 @@ impl<'v> AzaJsonArray<'v> {
         AzaJsonItems {
             range: self.0,
             cursor: self.0.cursor(),
-            next: 0,
-            end: self.0.len(),
+            left: self.0.len(),
             back: Vec::new(),
         }
     }
@@ -665,15 +832,13 @@ impl<'v> IntoIterator for &AzaJsonArray<'v> {
     }
 }
 
-/// An array's items in source order, as [`AzaJsonArray::iter`] lends them: item nodes
-/// `next..end` of one range.
+/// An array's items in source order, as [`AzaJsonArray::iter`] lends them.
 #[derive(Clone)]
 pub struct AzaJsonItems<'v> {
     range: Items<'v>,
     // Where the next item stands (`Items::cursor`), so a walk steps once per item.
     cursor: usize,
-    next: usize,
-    end: usize,
+    left: usize,
     // The cursors of the items left, once the walk goes from the end (`Items::cursors`).
     back: Vec<usize>,
 }
@@ -689,31 +854,32 @@ impl<'v> Iterator for AzaJsonItems<'v> {
 
     // Inlined on purpose: every array walk (the writer, `PartialEq`, callers) calls this per item,
     // and with more code in the crate (the `select` copy) LLVM stopped inlining it into the
-    // writer, which then paid a call per item (8.5% of `ours-write-only:file/canada` samples).
-    #[inline]
+    // writer, which then paid a call per item (8.5% of `ours-write-only:file/canada` samples). Asked for
+    // rather than hinted: a caller's own walk got a call per item too, and `back`, which only a walk from
+    // the end fills, then stood in memory with code to free it.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        (self.next < self.end).then(|| {
-            self.next += 1;
-            self.range.step(&mut self.cursor)
-        })
+        self.left = self.left.checked_sub(1)?;
+        let (item, cursor) = self.range.step(self.cursor);
+        self.cursor = cursor;
+        Some(item)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.end - self.next;
-        (left, Some(left))
+        (self.left, Some(self.left))
     }
 }
 
 impl DoubleEndedIterator for AzaJsonItems<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.next >= self.end {
+        if self.left == 0 {
             return None;
         }
         if self.back.is_empty() {
-            self.back = self.range.cursors(self.cursor, self.end - self.next);
+            self.back = self.range.cursors(self.cursor, self.left);
         }
-        self.end -= 1;
-        Some(self.range.step(&mut self.back.pop()?))
+        self.left -= 1;
+        Some(self.range.step(self.back.pop()?).0)
     }
 }
 
@@ -729,7 +895,7 @@ impl ExactSizeIterator for AzaJsonItems<'_> {}
 /// **No walk of this type recurses over its depth**, because a native stack overflow aborts the
 /// process and loses everything recovered. `PartialEq`, `Debug`, the canonical writer, `stringify`
 /// and every copy loop over [`AzaJson::events`], whose stack lives on the heap.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum AzaJson<'v> {
     /// `null`.
     Null,
@@ -738,7 +904,7 @@ pub enum AzaJson<'v> {
     /// A number, exact where a double would round.
     Number(AzaJsonNumber<'v>),
     /// A string or key.
-    String(AzaJsonString<'v>),
+    String(AzaJsonText<'v>),
     /// An array, in source order.
     Array(AzaJsonArray<'v>),
     /// An object, in source order.
@@ -760,7 +926,7 @@ impl<'v> AzaJson<'v> {
         // (`AzaJsonPathSegment::pointer`), so a pointer names the same value on both routes.
         let mut tokens = pointer_tokens(pointer)?;
         if tokens.next.is_none() {
-            return Some(self.clone());
+            return Some(*self);
         }
         let here = match self {
             Self::Object(object) => object.0.0,
@@ -794,9 +960,10 @@ impl<'v> AzaJson<'v> {
 
     /// A string's text. `None` for any other value, and for a string holding a lone surrogate.
     #[must_use]
-    pub fn text(&self) -> Option<Cow<'v, str>> {
+    #[inline]
+    pub fn text(&self) -> Option<&'v str> {
         match self {
-            Self::String(AzaJsonString::Text(text)) => Some(text.clone()),
+            Self::String(text) => text.as_str(),
             _ => None,
         }
     }
@@ -810,7 +977,7 @@ impl<'v> AzaJson<'v> {
         // before the subtree end, even for a subtree of a larger batch.
         // The last slot cannot be a key since every visible key has a value.
         let Some(place) = self.container() else {
-            return Some(self.clone());
+            return Some(*self);
         };
         let (doc, at, reads) = place.open();
         let leaf = crate::document::view::yy_value(doc, doc.next(at) - 1, reads);
@@ -843,10 +1010,11 @@ impl<'v> AzaJson<'v> {
         }
     }
 
-    /// The depth-first walk every read of this value is written over.
+    /// A walk that tells where each list and object ends, which what is written about them needs. All else
+    /// goes by [`Self::walk`].
     pub(crate) fn events(&self) -> Events<'v> {
         Events {
-            next: Some(self.clone()),
+            next: Some(*self),
             open: Vec::new(),
         }
     }
@@ -882,9 +1050,11 @@ impl<'v> AzaJson<'v> {
                     }
                     out.open_as(true, object.null_prototype(), false);
                 }
-                Event::Value(Self::String(text)) => out.value(AzaJson::String(lossy(text))),
-                Event::Value(leaf) => out.value(leaf_owned(leaf)),
-                Event::Key(_, key) => out.key(lossy(key)),
+                Event::Value(Self::String(text)) => {
+                    out.value(AzaJson::String(AzaJsonText::Text(&text.lossy_text())));
+                }
+                Event::Value(leaf) => out.value(leaf),
+                Event::Key(_, key) => out.key(key.lossy_text().into_owned().into()),
                 Event::Item(_) => {}
                 Event::End(_) => out.close(),
             }
@@ -895,19 +1065,6 @@ impl<'v> AzaJson<'v> {
     }
 }
 
-/// A leaf detached from the source; containers never reach this (callers open them).
-fn leaf_owned(leaf: AzaJson<'_>) -> AzaJson<'static> {
-    match leaf {
-        AzaJson::Number(n) => AzaJson::Number(n.into_owned()),
-        AzaJson::String(s) => AzaJson::String(s.into_owned()),
-        AzaJson::Bool(b) => AzaJson::Bool(b),
-        AzaJson::Undefined => AzaJson::Undefined,
-        // `Null`, and containers, which every caller opens before reaching here; writing the arm
-        // out keeps this function total without a panic path.
-        AzaJson::Null | AzaJson::Array(_) | AzaJson::Object(_) => AzaJson::Null,
-    }
-}
-
 /// One step of a depth-first walk over a value, from [`AzaJson::events`].
 pub(crate) enum Event<'v> {
     /// A value begins. A leaf is whole; a container's members follow, then [`Event::End`].
@@ -915,13 +1072,12 @@ pub(crate) enum Event<'v> {
     /// The next item of the innermost array, by position.
     Item(usize),
     /// The next member of the innermost object, by position and key.
-    Key(usize, AzaJsonString<'v>),
+    Key(usize, AzaJsonText<'v>),
     /// The innermost container ends.
     End(AzaJson<'v>),
 }
 
-/// The depth-first walk behind every read of a value; its stack lives on the heap, one entry per
-/// open container.
+/// The walk behind the writers of values; its stack lives on the heap, one entry per open container.
 pub(crate) struct Events<'v> {
     next: Option<AzaJson<'v>>,
     /// Each open container, how many of its members were handed over, and its cursor
@@ -940,7 +1096,7 @@ impl<'v> Iterator for Events<'v> {
                 _ => None,
             };
             if let Some(cursor) = cursor {
-                self.open.push((value.clone(), 0, cursor));
+                self.open.push((value, 0, cursor));
             }
             return Some(Event::Value(value));
         }
@@ -949,12 +1105,15 @@ impl<'v> Iterator for Events<'v> {
         match container {
             AzaJson::Array(items) if step < items.len() => {
                 *at += 1;
-                self.next = Some(items.0.step(cursor));
+                let (value, behind) = items.0.step(*cursor);
+                *cursor = behind;
+                self.next = Some(value);
                 return Some(Event::Item(step));
             }
             AzaJson::Object(object) if step < object.len() => {
                 *at += 1;
-                let (key, value) = object.0.step(cursor);
+                let ((key, value), behind) = object.0.step(*cursor);
+                *cursor = behind;
                 self.next = Some(value);
                 return Some(Event::Key(step, key));
             }
@@ -964,14 +1123,13 @@ impl<'v> Iterator for Events<'v> {
     }
 }
 
-/// Zips the two walks: equal when every step matches, comparing containers by kind and size (their
-/// members follow as later steps) and leaves by value.
+/// Lists and objects are compared by kind and size, and what they hold follows in both walks: as long as all
+/// sizes agree, both are inside the same ones, and both end together.
 impl PartialEq for AzaJson<'_> {
     fn eq(&self, other: &Self) -> bool {
-        let mut theirs = other.events();
-        for mine in self.events() {
-            let same = match (mine, theirs.next()) {
-                (Event::Value(a), Some(Event::Value(b))) => match (a, b) {
+        self.walk().zip(other.walk()).all(|(mine, theirs)| {
+            mine.key == theirs.key
+                && match (mine.value, theirs.value) {
                     (Self::Null, Self::Null) | (Self::Undefined, Self::Undefined) => true,
                     (Self::Bool(a), Self::Bool(b)) => a == b,
                     (Self::Number(a), Self::Number(b)) => a == b,
@@ -981,18 +1139,8 @@ impl PartialEq for AzaJson<'_> {
                         a.len() == b.len() && a.null_prototype() == b.null_prototype()
                     }
                     _ => false,
-                },
-                (Event::Key(_, a), Some(Event::Key(_, b))) => a == b,
-                (Event::Item(_), Some(Event::Item(_))) | (Event::End(_), Some(Event::End(_))) => {
-                    true
                 }
-                _ => false,
-            };
-            if !same {
-                return false;
-            }
-        }
-        theirs.next().is_none()
+        })
     }
 }
 
@@ -1078,7 +1226,7 @@ impl<'a> AzaJsonBuilder<'a> {
 
     /// Adds a whole value: the root, the next array item, or the value of the pending key. A
     /// container is copied in with the text it names.
-    pub fn value(&mut self, value: AzaJson<'a>) {
+    pub fn value(&mut self, value: AzaJson<'_>) {
         if !self.begins() {
             return;
         }
@@ -1088,6 +1236,13 @@ impl<'a> AzaJsonBuilder<'a> {
                 self.written.copy(doc, at..doc.next(at), reads);
             }
             None => self.written.scalar(value),
+        }
+    }
+
+    /// Adds a text, whose memory a document that holds nothing yet takes over.
+    pub(crate) fn text(&mut self, text: AzaJsonString<'_>) {
+        if self.begins() {
+            self.written.text(text);
         }
     }
 
@@ -1430,6 +1585,18 @@ impl<'a> From<AzaJson<'a>> for AzaJsonDocument<'a> {
     }
 }
 
+/// A document of one text, which takes over the memory of an owned one.
+impl<'a> From<AzaJsonString<'a>> for AzaJsonDocument<'a> {
+    fn from(text: AzaJsonString<'a>) -> Self {
+        if let AzaJsonString::Text(Cow::Borrowed(text)) = text {
+            return AzaJson::String(text.into()).into();
+        }
+        let mut out = AzaJsonBuilder::default();
+        out.text(text);
+        out.finish().expect("the text just added")
+    }
+}
+
 #[cfg(any(test, feature = "conformance"))]
 impl AzaJsonCanonical for AzaJsonDocument<'_> {
     fn write_canonical(&self, out: &mut String) {
@@ -1486,12 +1653,4 @@ pub struct AzaJsonKeyCollision {
     pub first: AzaJsonString<'static>,
     /// The later key that would replace it.
     pub second: AzaJsonString<'static>,
-}
-
-/// Text stays as it is; WTF-8 converts, with `MALFORMED_BYTE` for each byte of an unpaired surrogate.
-fn lossy(text: AzaJsonString<'_>) -> AzaJsonString<'static> {
-    match text {
-        AzaJsonString::Wtf8(_) => AzaJsonString::Text(Cow::Owned(text.lossy_text().into_owned())),
-        text => text.into_owned(),
-    }
 }

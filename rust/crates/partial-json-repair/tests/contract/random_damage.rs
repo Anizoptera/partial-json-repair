@@ -309,9 +309,15 @@ fn broken(
             return Some(("clean JSON keeps its values", format!("read {read:?}")));
         }
     }
+    if let Some(differs) = crate::gather::differs(parser, text) {
+        return Some((
+            "gather meets what a walk meets",
+            format!("{names}{differs}"),
+        ));
+    }
     if let Ok(done) = parser.repair(text)
-        && let Some(fixed) = done.value.text()
-        && let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(&fixed)
+        && let Some(fixed) = done.value.as_str()
+        && let Err(error) = serde_json::from_str::<serde::de::IgnoredAny>(fixed)
     {
         return Some(("repaired text is JSON", format!("{error}: {fixed:?}")));
     }
@@ -342,7 +348,7 @@ fn comment_hiding_closers() {
         ..Default::default()
     };
     let repaired = parser.repair(source).unwrap();
-    let value: serde_json::Value = serde_json::from_str(&repaired.value.text().unwrap()).unwrap();
+    let value: serde_json::Value = serde_json::from_str(repaired.value.as_str().unwrap()).unwrap();
     assert_eq!(value["items"][0]["n"], "1\t");
 }
 
@@ -543,7 +549,7 @@ fn comments_cannot_keep_the_comma_of_a_dropped_member() {
     let input = "{\n    tems    // This is a comment\n        \"name\": \"John\", // inline comment\n        \"age\"//: 30\n  :      // Another comment\n      }";
     let fixed = parser.repair(input).unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&fixed.value.text().unwrap()).unwrap(),
+        serde_json::from_str::<serde_json::Value>(fixed.value.as_str().unwrap()).unwrap(),
         serde_json::json!({"name":"John"})
     );
     for mask in 0..32 {
@@ -561,9 +567,9 @@ fn comments_cannot_keep_the_comma_of_a_dropped_member() {
             (format!("[1{a},{b}2{c},{d}{e}]"), serde_json::json!([1, 2])),
         ] {
             let fixed = parser.repair(input.as_str()).unwrap();
-            let text = fixed.value.text().unwrap();
+            let text = fixed.value.as_str().unwrap();
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&text).ok(),
+                serde_json::from_str::<serde_json::Value>(text).ok(),
                 Some(expected),
                 "{input:?} became {text:?}"
             );
@@ -579,9 +585,9 @@ fn reordered_members_keep_only_json_layout() {
         ..AzaJsonParser::default()
     };
     let fixed = parser.repair(input).unwrap();
-    let text = fixed.value.text().unwrap();
+    let text = fixed.value.as_str().unwrap();
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
         serde_json::json!({"a":1,"b":4,"c":3})
     );
 }

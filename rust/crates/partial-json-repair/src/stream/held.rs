@@ -4970,6 +4970,7 @@ mod tests {
                 repair_broken,
                 cut_suffix: _,
                 schemas: _,
+                numbers: _,
             } = AzaJsonParser::default();
             let some = core::num::NonZeroUsize::new(1 << 12).expect("positive");
             let of = |set: fn(&mut AzaJsonParser)| {
@@ -5010,6 +5011,7 @@ mod tests {
                     ..of(|_| {})
                 },
                 of(|p| p.exact_numbers = true),
+                of(|p| p.numbers = crate::AzaJsonNumbers::WHILE_PARSING),
                 of(|p| p.keep_script_escapes = true),
                 of(|p| p.safe_text = true),
                 of(|p| p.for_writing = true),

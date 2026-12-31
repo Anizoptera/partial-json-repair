@@ -24,7 +24,7 @@ fn bare_identifier_escapes_have_one_name_in_every_chunk() {
         let parsed = parser.parse(source).unwrap();
         assert_eq!(canonical_of(&parsed.value), expected, "{source}");
         let repaired = parser.repair(source).unwrap();
-        assert_eq!(repaired.value.text().unwrap(), expected, "{source}");
+        assert_eq!(repaired.value.as_str().unwrap(), expected, "{source}");
         for split in 0..=source.len() {
             let mut stream = AzaJsonStreamParser::default();
             let mut items: Vec<_> = stream.feed(&source[..split]).collect();

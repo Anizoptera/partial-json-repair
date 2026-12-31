@@ -119,11 +119,7 @@ fn check(parser: AzaJsonParser) {
             let borrowed = stream.open_view().map(|view| view.to_owned());
             let copied = stream.view().ok().flatten().map(|snapshot| {
                 let value = &snapshot.value;
-                assert_eq!(
-                    value.last_leaf(),
-                    by_last_child(value.clone()),
-                    "{input} at {at}"
-                );
+                assert_eq!(value.last_leaf(), by_last_child(*value), "{input} at {at}");
                 if let Some(subtree) = value.item(0).or_else(|| value.get("a")) {
                     assert_eq!(subtree.last_leaf(), by_last_child(subtree));
                 }
@@ -176,12 +172,7 @@ fn foreign_values_are_visible_before_the_closer_and_revise_on_close() {
                 );
             }
             assert_eq!(
-                parser
-                    .repair(input.as_str())
-                    .unwrap()
-                    .value
-                    .text()
-                    .as_deref(),
+                parser.repair(input.as_str()).unwrap().value.as_str(),
                 Some(expected.as_str())
             );
         }
@@ -249,7 +240,7 @@ fn cut_suffix_preserves_code_units_in_recovery_repair_and_streams() {
             expected
         );
         let repaired = parser.repair(source).expect("escaped marker");
-        assert_eq!(repaired.value.text().as_deref(), Some(expected));
+        assert_eq!(repaired.value.as_str(), Some(expected));
     }
     for split in 0..=input.len() {
         let mut stream = AzaJsonStreamParser::new(parser.clone()).viewed();
@@ -414,7 +405,7 @@ fn a_string_finishes_before_its_parent_without_changing_earlier_previews() {
             let Some(AzaJson::String(text)) = members.get("body") else {
                 panic!("string")
             };
-            assert_eq!(text.text().as_deref(), Some(expected));
+            assert_eq!(text.as_str(), Some(expected));
             first.get_or_insert(snapshot);
             let view = stream.open_view().expect("open parent");
             let AzaJsonOpenNode::Object(object) = view.root() else {

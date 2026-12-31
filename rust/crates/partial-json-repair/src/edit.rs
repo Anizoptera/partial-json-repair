@@ -20,7 +20,7 @@ use core::sync::atomic::{Ordering, fence};
 use crate::document::key_index::{INDEXED, KeyIndex, same_name};
 use crate::stored::Reads;
 use crate::yy::DocHandle;
-use crate::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonNumber, AzaJsonString, AzaJsonText};
 
 /// A value being changed. Made from any recovered value or from [`Self::array`] and
 /// [`Self::object`]; written by any `Serialize` writer or turned back by [`Self::into_document`].
@@ -41,17 +41,16 @@ use crate::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonNumber, AzaJsonStri
 pub struct AzaJsonEditable<'a>(Part<'a>);
 
 /// Three words: a list grows and goes by moving and dropping these, one for each item. So what a caller puts
-/// in most often stands here itself, and what takes more room, which is rare, in a box.
+/// in most often stands here itself, and what takes more room, which is rare, in a document.
 #[derive(Clone, Debug)]
 enum Part<'a> {
-    /// As it was read: nothing under it has changed.
+    /// As it was read: nothing under it has changed. Also a scalar none of the others holds: a number of
+    /// exact digits, a text with half a surrogate pair, `undefined`.
     Kept(AzaJsonDocument<'a>),
     Null,
     Bool(bool),
     Number(f64),
     Text(Cow<'a, str>),
-    /// Any other scalar: a number of exact digits, a text with half a surrogate pair, `undefined`.
-    Rare(Box<AzaJson<'a>>),
     Array(Arc<Items<'a>>),
     Object(Arc<Members<'a>>),
 }
@@ -103,24 +102,11 @@ enum Key<'a> {
 
 impl<'a> Part<'a> {
     /// The scalar this is. What a container holds is not asked for.
-    #[cfg(feature = "serde")]
     fn scalar(&self) -> AzaJson<'_> {
         match self {
             Self::Bool(value) => AzaJson::Bool(*value),
             Self::Number(value) => AzaJson::Number(AzaJsonNumber::Double(*value)),
-            Self::Text(text) => AzaJson::String(AzaJsonString::Text(Cow::Borrowed(text))),
-            Self::Rare(value) => value.as_ref().clone(),
-            Self::Null | Self::Kept(_) | Self::Array(_) | Self::Object(_) => AzaJson::Null,
-        }
-    }
-
-    /// [`Self::scalar`], handed over.
-    fn into_scalar(self) -> AzaJson<'a> {
-        match self {
-            Self::Bool(value) => AzaJson::Bool(value),
-            Self::Number(value) => AzaJson::Number(AzaJsonNumber::Double(value)),
-            Self::Text(text) => AzaJson::String(AzaJsonString::Text(text)),
-            Self::Rare(value) => *value,
+            Self::Text(text) => AzaJson::String(AzaJsonText::Text(text)),
             Self::Null | Self::Kept(_) | Self::Array(_) | Self::Object(_) => AzaJson::Null,
         }
     }
@@ -460,7 +446,9 @@ impl<'a> AzaJsonEditable<'a> {
         match self.0 {
             Part::Kept(document) => return document,
             Part::Array(_) | Part::Object(_) => {}
-            scalar => return scalar.into_scalar().into(),
+            Part::Text(text) => return AzaJsonString::Text(text).into(),
+            // It borrows nothing, so it is owned already.
+            scalar => return AzaJsonDocument::from(scalar.scalar()).into_owned(),
         }
         let mut out = AzaJsonBuilder::default();
         let mut open: Vec<Rest<'a>> = Vec::new();
@@ -479,7 +467,8 @@ impl<'a> AzaJsonEditable<'a> {
                     let members = Arc::unwrap_or_clone(members);
                     open.push(Rest::Members(members.from, members.list.into_iter()));
                 }
-                Some(scalar) => out.value(scalar.into_scalar()),
+                Some(Part::Text(text)) => out.text(AzaJsonString::Text(text)),
+                Some(scalar) => out.value(scalar.scalar()),
                 None => {}
             }
             next = match open.last_mut() {
@@ -541,9 +530,8 @@ impl<'a> From<AzaJson<'a>> for AzaJsonEditable<'a> {
             AzaJson::Null => Part::Null,
             AzaJson::Bool(value) => Part::Bool(value),
             AzaJson::Number(AzaJsonNumber::Double(value)) => Part::Number(value),
-            AzaJson::String(AzaJsonString::Text(text)) => Part::Text(text),
-            value if value.is_container() => Part::Kept(value.into()),
-            value => Part::Rare(Box::new(value)),
+            AzaJson::String(AzaJsonText::Text(text)) => Part::Text(text.into()),
+            value => Part::Kept(value.into()),
         })
     }
 }
@@ -572,12 +560,15 @@ impl From<f64> for AzaJsonEditable<'_> {
     }
 }
 
-/// Handed over as one word: by way of memory, every other number would take that way too.
+/// Out of line, so that every other number is handed over in registers.
 #[cold]
 #[inline(never)]
-fn digits_of(value: i64) -> Box<AzaJson<'static>> {
-    let digits = AzaJsonNumber::Exact(alloc::format!("{value}").into());
-    Box::new(AzaJson::Number(digits))
+fn digits_of(value: i64) -> AzaJsonDocument<'static> {
+    let digits = alloc::format!("{value}");
+    AzaJsonDocument::from(AzaJson::Number(AzaJsonNumber::Exact(
+        digits.as_str().into(),
+    )))
+    .into_owned()
 }
 
 /// Every digit is kept: an integer no double holds is kept as its digits.
@@ -594,7 +585,7 @@ impl From<i64> for AzaJsonEditable<'_> {
         if exact {
             return Self(Part::Number(double));
         }
-        Self(Part::Rare(digits_of(value)))
+        Self(Part::Kept(digits_of(value)))
     }
 }
 
@@ -671,7 +662,7 @@ impl serde::Serialize for Changed<'_, '_> {
                 let mut map = serializer.serialize_map(Some(members.list.len()))?;
                 for (key, value) in &members.list {
                     let key = AzaJsonString::from_wtf8(key.bytes(from).into());
-                    map.serialize_entry(&crate::ser::Text(&key), &Written(value, from))?;
+                    map.serialize_entry(&crate::ser::Text(key.lend()), &Written(value, from))?;
                 }
                 map.end()
             }

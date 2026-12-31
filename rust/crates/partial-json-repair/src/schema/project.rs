@@ -17,8 +17,7 @@ use crate::parse::AzaJsonInput;
 #[cfg(feature = "report")]
 use crate::report::AzaJsonRepairKind;
 use crate::report::{AzaJsonCut, AzaJsonCutKind, AzaJsonPathStep, AzaJsonSwitchableRepair};
-use crate::value::{AzaJson, AzaJsonString};
-use alloc::borrow::Cow;
+use crate::value::{AzaJson, AzaJsonString, AzaJsonText};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -34,7 +33,7 @@ pub enum AzaJsonPartialState<'r, 'v: 'r> {
     /// object can still change it, and each such change is reported.
     Done(AzaJson<'v>),
     /// A string still being written: its text so far.
-    String(AzaJsonString<'v>),
+    String(AzaJsonText<'v>),
     /// An array still being written: its elements so far, each with its own state.
     Array(AzaJsonPartialItems<'r, 'v>),
     /// An object still being written: every member the schema declares, in schema order, absent
@@ -226,7 +225,7 @@ impl<'r, 'v: 'r> AzaJsonPartialNode<'r, 'v> {
     #[inline(never)]
     fn root_value(&self) -> AzaJson<'v> {
         match self.value {
-            Slot::Root(value) => value.clone(),
+            Slot::Root(value) => *value,
             Slot::Whole(document) => document.root(),
             Slot::At(place) => place.value(),
             Slot::Absent => AzaJson::Null,
@@ -271,7 +270,7 @@ impl<'r, 'v: 'r> AzaJsonPartialNode<'r, 'v> {
         rest: &'r [AzaJsonPathStep<'static>],
         kind: AzaJsonCutKind,
     ) -> AzaJsonPartialState<'r, 'v> {
-        let applied = self.schema.applying(self.node, || (value.clone(), rest));
+        let applied = self.schema.applying(self.node, || (value, rest));
         if self.schema.hides(&applied, &value, rest) {
             return AzaJsonPartialState::Absent;
         }
@@ -516,7 +515,7 @@ impl<'v> LookedUp<'v> {
 }
 
 impl<'r, 'v: 'r> Iterator for AzaJsonPartialMembers<'r, 'v> {
-    type Item = (Cow<'r, AzaJsonString<'v>>, AzaJsonPartialNode<'r, 'v>);
+    type Item = (AzaJsonText<'r>, AzaJsonPartialNode<'r, 'v>);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -536,7 +535,7 @@ impl<'r, 'v: 'r> Iterator for AzaJsonPartialMembers<'r, 'v> {
         }
         list.open = list.open.wrapping_sub(1);
         Some((
-            Cow::Borrowed(name),
+            name.lend(),
             AzaJsonPartialNode {
                 schema: self.schema,
                 node: *node,
@@ -570,8 +569,8 @@ impl<'r, 'v: 'r> AzaJsonPartialMembers<'r, 'v> {
                     .0
                     .named(name.bytes())
                     .map_or(Slot::Absent, Slot::At);
-                let cut = below_key(Some(self.rest), name);
-                return Some((Cow::Borrowed(name), node(*child, value, cut)));
+                let cut = below_key(Some(self.rest), name.lend());
+                return Some((name.lend(), node(*child, value, cut)));
             }
             list.listed = true;
         }
@@ -580,12 +579,12 @@ impl<'r, 'v: 'r> AzaJsonPartialMembers<'r, 'v> {
             let place = list.key;
             list.key = place.next_key();
             let key = place.key();
-            if self.schema.is_declared(&list.applied, &key) {
+            if self.schema.is_declared(&list.applied, key) {
                 continue;
             }
-            let cut = below_key(Some(self.rest), &key);
+            let cut = below_key(Some(self.rest), key);
             let value = Slot::At(place.behind_key());
-            return Some((Cow::Owned(key), node(list.additional, value, cut)));
+            return Some((key, node(list.additional, value, cut)));
         }
         None
     }
@@ -728,7 +727,7 @@ impl AzaJsonSchema {
         let mut gates = checks().flat_map(|checks| checks.gate.iter());
         checks().any(|checks| checks.atomic)
             || matches!(value, AzaJson::Object(object) if gates.any(|name| {
-                object.0.0.named(name.bytes()).is_none() || below_key(Some(rest), name).is_some()
+                object.0.0.named(name.bytes()).is_none() || below_key(Some(rest), name.lend()).is_some()
             }))
     }
 
@@ -781,7 +780,7 @@ impl AzaJsonSchema {
 
     /// Whether `key` is a declared property of any applying node (else the object lists it after
     /// the declared ones, under `additionalProperties`).
-    pub(crate) fn is_declared(&self, applied: &Applied, key: &AzaJsonString<'_>) -> bool {
+    pub(crate) fn is_declared(&self, applied: &Applied, key: AzaJsonText<'_>) -> bool {
         (0..applied.nodes().len())
             .filter_map(|at| self.declared_list(applied, at))
             .flatten()

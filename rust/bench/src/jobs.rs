@@ -6,7 +6,6 @@
 //! Inputs derived from a case (JSONL batches, nested JSON, UTF-16 units) are built once per case and
 //! cached, so the loop measures the job, not the derivation.
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -128,7 +127,7 @@ pub fn change_view_stream(input: &[u8]) -> usize {
 
 /// Independent check for the direct lookup. Follow visible children so
 /// a wrong subtree boundary cannot certify its own answer.
-fn newest_text(mut value: partial_json_repair::AzaJson<'_>) -> Option<Cow<'_, str>> {
+fn newest_text(mut value: partial_json_repair::AzaJson<'_>) -> Option<&str> {
     use partial_json_repair::AzaJson;
     loop {
         value = match value {
@@ -343,10 +342,8 @@ pub fn nested_json(input: &[u8]) -> usize {
         let Some(partial_json_repair::AzaJson::String(raw)) = root.pointer("/raw") else {
             return 0;
         };
-        let Some(raw) = raw.text().map(std::borrow::Cow::into_owned) else {
-            return 0;
-        };
-        usize::from(OPTIONS.parse(raw.as_str()).is_ok())
+        raw.as_str()
+            .map_or(0, |raw| usize::from(OPTIONS.parse(raw).is_ok()))
     })
 }
 
@@ -773,10 +770,8 @@ pub fn cases() -> Vec<(String, String)> {
         (0..4096).map(|i| format!("{{\"i\":{i}}}\n")).collect(),
     ));
     out.extend(record_shapes());
-    // A lone string root at sizes around the point where a fixed setup cost (the sonic-rs copy's
-    // arena and padded copy) stops outweighing a faster per-byte string scan (the jiter copy has
-    // no setup but a slower scan): `parse_converted` chooses its pipeline at that crossover, ASCII
-    // and three-byte text apart, since each pipeline's scan cost differs by alphabet.
+    // A lone string root at sizes around the point where a fixed setup cost stops outweighing a faster
+    // string scan, ASCII and three-byte text apart, since the cost of a scan differs by alphabet.
     for size in [64, 128, 192, 256, 384, 512, 1024] {
         out.push((
             format!("sroot/{size}"),
@@ -1054,7 +1049,7 @@ fn add_damaged_shapes(cases: &mut Vec<(String, String)>, clean: &str) {
 pub fn repair_text(input: &[u8]) -> usize {
     OPTIONS
         .repair(input)
-        .map_or(0, |fixed| fixed.value.text().map_or(0, |text| text.len()))
+        .map_or(0, |fixed| fixed.value.as_str().map_or(0, |text| text.len()))
 }
 
 /// Recovery with a full report collected: the damage account a log or UI shows.

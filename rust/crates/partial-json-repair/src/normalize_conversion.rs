@@ -110,11 +110,11 @@ pub(super) fn apply(
             value: recovered,
             json,
         }) => (
-            Slot::Preserved(recovered.unwrap_or_else(|| value.clone().detach())),
+            Slot::Preserved(recovered.unwrap_or_else(|| (*value).detach())),
             json,
         ),
         Ok(Converted::Withheld) => (Slot::Missing, Vec::new()),
-        Err(_) => (Slot::Preserved(value.clone().detach()), Vec::new()),
+        Err(_) => (Slot::Preserved((*value).detach()), Vec::new()),
     };
     if !steps.is_empty() {
         changes.push(AzaJsonNormalizationChange {

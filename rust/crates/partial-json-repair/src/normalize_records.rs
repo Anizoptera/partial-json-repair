@@ -1,6 +1,6 @@
 //! Convert records to entry arrays with the same observable ordering as JavaScript callers.
 
-use crate::{AzaJson, AzaJsonDocument, AzaJsonObject, AzaJsonString};
+use crate::{AzaJson, AzaJsonDocument, AzaJsonObject, AzaJsonText};
 use alloc::vec::Vec;
 
 pub(super) fn entries(object: &AzaJsonObject<'_>) -> AzaJsonDocument<'static> {
@@ -9,15 +9,15 @@ pub(super) fn entries(object: &AzaJsonObject<'_>) -> AzaJsonDocument<'static> {
     let mut members: Vec<_> = object
         .members()
         .enumerate()
-        .map(|(position, entry)| ((array_index(&entry.0).unwrap_or(u32::MAX), position), entry))
+        .map(|(position, entry)| ((array_index(entry.0).unwrap_or(u32::MAX), position), entry))
         .collect();
     members.sort_unstable_by_key(|(order, _)| *order);
     AzaJsonDocument::array_of(members.into_iter().map(|(_, (key, value))| {
-        AzaJsonDocument::array([AzaJson::String(key.lend()), value]).into_owned()
+        AzaJsonDocument::array([AzaJson::String(key), value]).into_owned()
     }))
 }
 
-fn array_index(key: &AzaJsonString<'_>) -> Option<u32> {
+fn array_index(key: AzaJsonText<'_>) -> Option<u32> {
     let mut units = key.code_units();
     let first = units.next()?;
     if first == u16::from(b'0') {

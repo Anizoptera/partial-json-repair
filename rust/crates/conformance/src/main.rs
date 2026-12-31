@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use partial_json_repair::AzaJsonSelectorPath;
-use partial_json_repair::{AzaJson, AzaJsonNumber, AzaJsonString};
+use partial_json_repair::{AzaJson, AzaJsonNumber, AzaJsonString, AzaJsonText};
 use partial_json_repair::{
     AzaJsonAsChunk, AzaJsonChunk, AzaJsonEncodingFailure, AzaJsonFragment, AzaJsonOutcome,
     AzaJsonSnapshot, AzaJsonSourceFragment, AzaJsonStreamEvent, AzaJsonStreamParser,
@@ -109,14 +109,14 @@ fn text_of<'a>(value: AzaJson<'a>) -> Option<&'a str> {
     match value {
         // Borrowed only: a key that needed unescaping is owned by the value being dropped, and the
         // rows this reads spell their ids and inputs plainly.
-        AzaJson::String(AzaJsonString::Text(std::borrow::Cow::Borrowed(text))) => Some(text),
+        AzaJson::String(AzaJsonText::Text(text)) => Some(text),
         _ => None,
     }
 }
 
 fn owned_text(value: AzaJson<'_>) -> Option<String> {
     match value {
-        AzaJson::String(AzaJsonString::Text(text)) => Some(text.to_string()),
+        AzaJson::String(AzaJsonText::Text(text)) => Some(text.to_owned()),
         _ => None,
     }
 }
@@ -297,10 +297,10 @@ fn observe(
                     .then_with(|| x.keyword.encode_utf16().cmp(y.keyword.encode_utf16()))
             });
         };
-        let mut unrecognized = partial_json_repair::unrecognized_of(schema.clone());
+        let mut unrecognized = partial_json_repair::unrecognized_of(schema);
         sort(&mut unrecognized);
         out.insert("schema", canonical_of(&unrecognized));
-        let mut projected = options.project_with(schema.clone(), input);
+        let mut projected = options.project_with(schema, input);
         if let Some(found) = match &mut projected {
             Ok(success) => success.diagnostics.as_mut(),
             Err(failed) => failed.diagnostics.as_mut(),
@@ -642,11 +642,7 @@ fn partials(chunks: &[Chunk], options: &AzaJsonParser, schema: AzaJson<'_>) -> S
             let mut text = String::new();
             partial_canonical(
                 &options
-                    .project_partial(
-                        schema.clone(),
-                        snap.value.root(),
-                        snap.completion.cut.as_deref(),
-                    )
+                    .project_partial(schema, snap.value.root(), snap.completion.cut.as_deref())
                     .root(),
                 &mut text,
             );
@@ -696,7 +692,7 @@ fn partial_canonical(node: &AzaJsonPartialNode<'_, '_>, out: &mut String) {
                 if at > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "[{},", canonical_of(&*key));
+                let _ = write!(out, "[{},", canonical_of(&key));
                 partial_canonical(&member, out);
                 out.push(']');
             }
@@ -804,7 +800,7 @@ pub(crate) fn normalize_fragments<V: Piece, F>(
 }
 
 fn append_json_string(left: &mut AzaJsonString<'static>, right: AzaJsonString<'static>) {
-    left.push(&right);
+    left.push(right.lend());
 }
 
 /// Keep each chunk's representation: text uses UTF-16 positions, while bytes retain decoder state.
@@ -888,32 +884,28 @@ fn compare(
         return false;
     }
     for (key, expected) in recorded.members() {
-        let AzaJsonString::Text(key) = key else {
+        let AzaJsonText::Text(key) = key else {
             eprintln!("conformance: row {id} has a non-text observation key");
             return false;
         };
         let expected = match &expected {
-            AzaJson::String(AzaJsonString::Text(text)) => text.as_ref(),
+            AzaJson::String(AzaJsonText::Text(text)) => text,
             _ => {
                 eprintln!("conformance: row {id}, surface {key}: expected a canonical string");
                 return false;
             }
         };
-        if key.as_ref() == "parse" {
+        if key == "parse" {
             recorded_parse = Some(expected.to_owned());
         }
-        judge(
-            key.as_ref(),
-            expected,
-            ours.get(key.as_ref()).map_or("", String::as_str),
-        );
+        judge(key, expected, ours.get(key).map_or("", String::as_str));
     }
     if field(observed, "parseBare").is_none()
         && let (Some(recorded), Some(actual)) = (recorded_parse, ours.get("parseBare"))
     {
         judge(
             "parseBare",
-            &without_member(&without_member(&recorded, "diagnostics"), "span"),
+            &without_member(&without_member(recorded, "diagnostics"), "span"),
             actual,
         );
     }
@@ -971,14 +963,13 @@ fn credit_witnesses(
         return;
     };
     for (requirement, surface) in entries {
-        let Some(AzaJson::String(AzaJsonString::Text(expected))) =
-            field(&observed.clone(), surface)
+        let Some(AzaJson::String(AzaJsonText::Text(expected))) = field(&observed.clone(), surface)
         else {
             continue;
         };
         if ours
             .get(surface.as_str())
-            .is_some_and(|actual| actual.as_str() == expected.as_ref())
+            .is_some_and(|actual| actual.as_str() == expected)
         {
             witnessed.insert(requirement.clone());
         }
@@ -1090,7 +1081,7 @@ fn main() -> ExitCode {
     let mut witnesses_by_id: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut witness_names = BTreeSet::new();
     for (requirement, witness) in witnesses.members() {
-        let (AzaJsonString::Text(requirement), Some(id), Some(surface)) = (
+        let (AzaJsonText::Text(requirement), Some(id), Some(surface)) = (
             requirement,
             field(&witness, "id").and_then(owned_text),
             field(&witness, "surface").and_then(owned_text),

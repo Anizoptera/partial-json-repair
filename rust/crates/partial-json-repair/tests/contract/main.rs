@@ -8,6 +8,7 @@ mod deserialize;
 mod errors;
 mod escaped_delimiters;
 mod foreign_literals;
+mod gather;
 #[cfg(feature = "report")]
 mod later_values;
 mod let_go;
@@ -28,6 +29,7 @@ mod normalize_split;
 #[cfg(feature = "normalize")]
 mod normalize_text;
 mod number_spelling;
+mod numbers_while_parsing;
 mod object_members;
 mod odd_units;
 mod open_view;

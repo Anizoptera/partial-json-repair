@@ -3,7 +3,7 @@
 //! `PJR_PROFILE_CALLS`, one JSON line with `calls`), so `insn.ts --lean` can set each row beside
 //! its main-bench twin. Fixed chunks default to 4096 bytes. Named plans live in the main bench.
 
-use partial_json_repair::{AzaJsonParser, AzaJsonStreamParser};
+use partial_json_repair::{AzaJsonParser, AzaJsonStreamParser, AzaJsonString};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -45,7 +45,10 @@ fn parse(input: &[u8]) -> usize {
 fn repair(input: &[u8]) -> usize {
     AzaJsonParser::default()
         .repair(input)
-        .map_or(0, |fixed| fixed.value.text().map_or(0, |text| text.len()))
+        .map_or(0, |fixed| match fixed.value {
+            AzaJsonString::Text(text) => text.len(),
+            AzaJsonString::Wtf8(_) => 0,
+        })
 }
 
 fn many(input: &[u8]) -> usize {
@@ -425,7 +428,7 @@ fn main() {
     let (run, adapter) = match subject {
         "ours" => bind!(parse),
         #[cfg(feature = "jobs")]
-        "ours-converted" => bind!(serde_reads::converted),
+        "ours-walked" => bind!(serde_reads::walked),
         #[cfg(feature = "jobs")]
         "ours-iter" => bind!(serde_reads::iter),
         #[cfg(feature = "jobs")]
@@ -462,6 +465,7 @@ fn main() {
         "ours-select" => bind!(select_each),
         #[cfg(feature = "jobs")]
         "ours-get-each" => bind!(get_each),
+        #[cfg(feature = "jobs")]
         "ours-get-first" => bind!(get_first),
         #[cfg(feature = "jobs")]
         "ours-utf16" => (utf16::<false> as fn(&[u8]) -> usize, "utf16"),
@@ -572,7 +576,10 @@ fn view_pair(
     let mut path = Vec::new();
     for step in cut.path {
         path.push(match step {
-            AzaJsonPathStep::Key(name) => stringify(AzaJson::String(name)).ok()?.text,
+            AzaJsonPathStep::Key(AzaJsonString::Text(name)) => {
+                stringify(AzaJson::String((&*name).into())).ok()?.text
+            }
+            AzaJsonPathStep::Key(AzaJsonString::Wtf8(_)) => return None,
             AzaJsonPathStep::Index(index) => index.to_string(),
         });
     }
@@ -602,9 +609,9 @@ fn answer(subject: &str, input: &[u8]) {
     let parser = AzaJsonParser::default();
     if subject == "ours-repair" {
         if let Ok(item) = parser.repair(input)
-            && let Some(text) = item.value.text()
+            && let AzaJsonString::Text(text) = &item.value
         {
-            emit(&item, &text);
+            emit(&item, text);
         } else {
             println!(r#"{{"ok":false}}"#);
         }

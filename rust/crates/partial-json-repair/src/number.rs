@@ -12,7 +12,14 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 
 mod radix;
+// Unsafe: digits, their length and what was read of them share three words.
+#[allow(unsafe_code)]
+mod read;
+mod scaled;
 use radix::to_decimal;
+pub use read::AzaJsonDigits;
+pub(crate) use read::{Holds, NumberRead};
+pub(crate) use scaled::{Scaled, by_one_step};
 
 use crate::chars::{digit_value, unit};
 use crate::report::AzaJsonSwitchableRepair;
@@ -178,8 +185,10 @@ pub fn unfinished(spelling: &str) -> bool {
 /// visitors consume normalized digits directly, including integers wider than a double. `None`: the
 /// token is no number, and reading `1.2.3` as `1` would invent one the source never wrote.
 #[cfg(any(feature = "normalize", feature = "schema"))]
-pub fn read(raw: &str, exact_numbers: bool) -> Option<AzaJsonNumber<'_>> {
-    normalized(raw).map(|(text, _)| exactness(&text, exact_numbers))
+pub fn read(raw: &str, exact_numbers: bool) -> Option<crate::AzaJsonDocument<'static>> {
+    let (text, _) = normalized(raw)?;
+    let number = crate::AzaJson::Number(exactness(&text, exact_numbers));
+    Some(crate::AzaJsonDocument::from(number).into_owned())
 }
 
 type Normalized<'a> = (Cow<'a, str>, [Option<AzaJsonSwitchableRepair>; 3]);
@@ -290,7 +299,6 @@ fn json_spelling(raw: &str) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
-/// Whether a double is finite and no integer: `f64::fract` without the maths library `core` lacks.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -314,8 +322,11 @@ pub(crate) fn has_fraction(double: f64) -> bool {
 /// of writing a float-dense tree (`lines.ts ours-write-only:file/canada`: `exactness` 31.5%, core
 /// `dec2flt` about 23%). A `.` scan ahead of `exactness` instead re-read every integer
 /// (`write-only:file/citm_catalog` B/A 1.077).
-pub(crate) fn proven(text: &str) -> AzaJsonNumber<'static> {
+pub(crate) fn proven(text: &str) -> AzaJsonNumber<'_> {
     let bytes = text.as_bytes();
+    if let Some(scaled) = Scaled::read(bytes, bytes.len()) {
+        return scaled.reads(bytes).number(|| text);
+    }
     let negative = bytes.first() == Some(&b'-');
     let mut at = usize::from(negative);
     let parsed = sonic_number::parse_number(bytes, &mut at, negative);
@@ -329,7 +340,7 @@ pub(crate) fn proven_parsed<E>(
     text: &str,
     parsed: Result<sonic_number::ParserNumber, E>,
     whole: bool,
-) -> AzaJsonNumber<'static> {
+) -> AzaJsonNumber<'_> {
     use sonic_number::ParserNumber;
     let bytes = text.as_bytes();
     let negative = bytes.first() == Some(&b'-');
@@ -347,13 +358,13 @@ pub(crate) fn proven_parsed<E>(
                 if (n as f64) as u64 == n {
                     return AzaJsonNumber::Double(if negative { -(n as f64) } else { n as f64 });
                 }
-                return AzaJsonNumber::Exact(Cow::Owned(text.into()));
+                return AzaJsonNumber::Exact(text.into());
             }
             Ok(ParserNumber::Signed(n)) => {
                 if (n as f64) as i64 == n {
                     return AzaJsonNumber::Double(n as f64);
                 }
-                return AzaJsonNumber::Exact(Cow::Owned(text.into()));
+                return AzaJsonNumber::Exact(text.into());
             }
             // A finite double with a fraction is never one `exactness` keeps: only an integer the
             // source spelled can lose digits, and every double past 2^52 is an integer, so a
@@ -362,17 +373,12 @@ pub(crate) fn proven_parsed<E>(
             Ok(ParserNumber::Float(double)) if has_fraction(double) => {
                 return AzaJsonNumber::Double(double);
             }
-            Ok(ParserNumber::Float(double)) if double != 0.0 => {
-                let fraction = bytes
-                    .iter()
-                    .position(|&b| b == b'.')
-                    .map(|dot| &bytes[dot + 1..]);
-                if let Some(fraction) = fraction
-                    && fraction.iter().all(u8::is_ascii_digit)
-                    && fraction.iter().any(|&b| b != b'0')
-                {
-                    return AzaJsonNumber::Double(double);
-                }
+            Ok(ParserNumber::Float(double)) => {
+                return if keeps(text, double) {
+                    AzaJsonNumber::Double(double)
+                } else {
+                    AzaJsonNumber::Exact(text.into())
+                };
             }
             _ => {}
         }
@@ -390,12 +396,12 @@ pub(crate) fn proven_parsed<E>(
 /// The integer case is decided by re-spelling rather than by counting digits: the boundary is not
 /// 2^53 but whether THIS literal survives the round trip, and a digit count answers a different
 /// question.
-pub(crate) fn exactness(text: &str, exact_numbers: bool) -> AzaJsonNumber<'static> {
+pub(crate) fn exactness(text: &str, exact_numbers: bool) -> AzaJsonNumber<'_> {
     // `exact_numbers` widens the guarantee to every number: the caller has said that ordinary
     // binary rounding is loss too, which is the one judgement `kept_double` cannot make for them.
     match kept_double(text) {
         Some(double) if !exact_numbers => AzaJsonNumber::Double(double),
-        _ => AzaJsonNumber::Exact(Cow::Owned(text.into())),
+        _ => AzaJsonNumber::Exact(text.into()),
     }
 }
 
@@ -441,7 +447,7 @@ pub(crate) fn kept_double(text: &str) -> Option<f64> {
 
 /// Whether `double`, the nearest one to `text`, loses nothing [`exactness`] protects.
 pub(crate) fn keeps(text: &str, double: f64) -> bool {
-    if !double.is_finite() {
+    if !double.is_finite() || lost_by_its_end(text.as_bytes()) {
         return false;
     }
     if double == 0.0 {
@@ -461,6 +467,9 @@ pub(crate) fn keeps(text: &str, double: f64) -> bool {
             _ => {}
         }
     }
+    if let Some(scaled) = Scaled::read(text.as_bytes(), text.len()) {
+        return scaled.holds();
+    }
     // Only an INTEGER can be a value the double gets wrong in the sense this guarantee is about: a
     // fraction that merely rounds is ordinary binary arithmetic, and `1e308` is as much an integer
     // the source wrote as `123` is. Testing for a point or an exponent instead reported `1e308` as
@@ -476,6 +485,120 @@ pub(crate) fn keeps(text: &str, double: f64) -> bool {
     // because the integer reaches 10^308 and no primitive holds it, and `{:.0}` prints a finite
     // double's EXACT value: `1e23` prints 99999999999999991611392, never `1e23`.
     alloc::format!("{double:.0}") == integer
+}
+
+/// The integer `digits` spell, without its sign, and whether it is below zero. `None`: they spell none that fits.
+#[inline(never)]
+pub(crate) fn integer(digits: &str) -> Option<(u64, bool)> {
+    let unsigned = digits.strip_prefix('-');
+    let whole = match Scaled::read(digits.as_bytes(), digits.len()) {
+        Some(scaled) => scaled.integer(),
+        // The few of twenty digits that fit.
+        None => unsigned.unwrap_or(digits).parse().ok(),
+    };
+    Some((whole?, unsigned.is_some()))
+}
+
+/// The double nearest to the number `digits` spell.
+#[inline(never)]
+pub(crate) fn nearest(digits: &str) -> f64 {
+    let bytes = digits.as_bytes();
+    if let Some(double) = Scaled::read(bytes, bytes.len()).and_then(|read| read.nearest(bytes)) {
+        return double;
+    }
+    let negative = bytes.first() == Some(&b'-');
+    let mut at = usize::from(negative);
+    let whole = &bytes[at..];
+    if all_digits(whole)
+        && let Some(double) = nearest_to_id(digits)
+    {
+        return double;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "rounds to the nearest, as is asked"
+    )]
+    match sonic_number::parse_number(bytes, &mut at, negative) {
+        Ok(sonic_number::ParserNumber::Float(double)) if at == bytes.len() => double,
+        Ok(sonic_number::ParserNumber::Unsigned(whole)) if at == bytes.len() => whole as f64,
+        Ok(sonic_number::ParserNumber::Signed(whole)) if at == bytes.len() && whole != 0 => {
+            whole as f64
+        }
+        // Beyond all doubles, or a spelling of no JSON: the slow way knows them all.
+        _ => digits.parse().unwrap_or(f64::NAN),
+    }
+}
+
+/// The double nearest to `id`, an integer of twenty digits and more, as ids and hashes are. `None`: it has fewer
+/// digits, or none is near.
+///
+/// The first nineteen and how many follow tell it, but for one in thousands, which are read to the end.
+#[inline(always)]
+pub(crate) fn nearest_to_id(id: &str) -> Option<f64> {
+    let digits = id.strip_prefix('-').unwrap_or(id).as_bytes();
+    // Behind zeros in front the nineteen would tell less.
+    let (first, rest) = digits
+        .split_first_chunk::<16>()
+        .filter(|it| it.0[0] != b'0')?;
+    let (three, behind) = rest
+        .split_first_chunk::<3>()
+        .filter(|rest| !rest.1.is_empty())?;
+    let (first, _) = partial_json_repair_kernels::leading_digits(first);
+    let three = three
+        .iter()
+        .fold(0, |n, digit| n * 10 + u64::from(digit - b'0'));
+    let scale = i32::try_from(behind.len()).ok()?;
+    let negative = digits.len() != id.len();
+    sonic_number::float_from_parts(first * 1000 + three, scale, negative, true, digits)
+}
+
+/// Whether `text` is an integer that its last digits alone prove to be no double.
+///
+/// A double from 2^53 on is a multiple of a power of two, the larger the more digits it has. The last sixteen
+/// digits tell the remainder by up to 2^16, since 10^16 is a multiple of that. So of all ids and hashes with
+/// twenty digits and more one in thousands is asked further, and none is read as a double first.
+pub(crate) fn lost_by_its_end(text: &[u8]) -> bool {
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    // A long fraction has its point near its start, so it leaves here.
+    let whole = |first: &[u8; 8]| {
+        partial_json_repair_kernels::digit_prefix(u64::from_le_bytes(*first)).1 == 0
+    };
+    let Some((_, last)) = digits
+        .split_last_chunk::<16>()
+        .filter(|_| digits.len() >= 20 && digits.first_chunk().is_some_and(whole))
+    else {
+        return false;
+    };
+    ends_beside_doubles(last, digits.len()) && digits[0] != b'0' && all_digits(digits)
+}
+
+/// Whether an integer of so many digits, twenty at least, that ends in `last` is no double: see [`lost_by_its_end`].
+/// `false`: the other digits tell, or `last` are not all digits.
+#[inline(always)]
+pub(crate) fn ends_beside_doubles(last: &[u8; 16], digits: usize) -> bool {
+    let (last, count) = partial_json_repair_kernels::leading_digits(last);
+    // At least so many bits: 3.32 for each digit after the first.
+    let bits = (digits - 1) * 332 / 100 + 1;
+    let multiple = 1_u64 << (bits - 53).min(16);
+    count == 16 && last % multiple != 0
+}
+
+/// Whether `text` is digits alone.
+#[inline]
+fn all_digits(text: &[u8]) -> bool {
+    let above = |byte: u8| byte.wrapping_sub(b'0');
+    // The last block laps over the one before: a rest looked at byte by byte took longer than all blocks.
+    let Some(last) = text.last_chunk::<16>() else {
+        return text.iter().all(u8::is_ascii_digit);
+    };
+    // One verdict for all blocks, at the end: a verdict for each took more steps than the blocks themselves.
+    let mut most = last.map(above);
+    for block in text.as_chunks::<16>().0 {
+        for (most, &byte) in most.iter_mut().zip(block) {
+            *most = above(byte).max(*most);
+        }
+    }
+    most.into_iter().fold(0, u8::max) <= 9
 }
 
 /// Whether `double`, the nearest one to `text`, loses no integer: it is that integer, or `text`
@@ -545,7 +668,7 @@ pub(crate) fn lost_integer(from: &[u8], double: f64) -> Option<usize> {
         if nibbles != 0x3333_3333_3333_3333 {
             break;
         }
-        let eight = eight_digits(word & 0x0f0f_0f0f_0f0f_0f0f);
+        let eight = partial_json_repair_kernels::eight_digits(word & 0x0f0f_0f0f_0f0f_0f0f);
         low = low.wrapping_mul(100_000_000).wrapping_add(eight);
         at += 8;
     }
@@ -637,431 +760,132 @@ pub(crate) fn whole(text: &str) -> Option<(bool, u128)> {
     Some((negative, magnitude))
 }
 
-pub(crate) use partial_json_repair_kernels::{digit_prefix, eight_digits};
-
-/// The RFC 8259 number at the start of `bytes`, or `None` when it does not start with one. On
-/// such a spelling `read` finds nothing to re-spell (no plus, radix prefix, separator or stray
-/// point) and returns `exactness` of the token as written, so a caller that also knows the token
-/// is delimited may convert it with [`RfcNumber::value`] directly. The one grammar behind the
-/// strict reader and recovery's plain-number exits; it judges no follower (a digit after `0` ends here).
-///
-/// The same pass also reads the value when that is cheap and certain, so a caller converts the
-/// common number without reading its digits again (`exactness` re-scanned them and then ran the
-/// general decimal parser, a third pass): see [`RfcNumber::double`].
-pub(crate) fn rfc_number(bytes: &[u8]) -> Option<RfcNumber> {
-    let negative = bytes.first() == Some(&b'-');
-    let start = usize::from(negative);
-    // Open per case: reading digit runs eight bytes at a time (a digit mask and three multiplies, the
-    // `sonic-number` method). `floats/4096` B/A 0.926, but `ladder` rose 2-3.5% in every variant
-    // (from the first digit, after two or eight digits one by one, inlined with the nonzero test
-    // folded in): runs of one to six digits cost the per-digit loop about four instructions a
-    // digit, which the word step's fixed cost and branching do not beat (`insn.ts` against
-    // f9756817). Revisit only with a per-run length signal that costs nothing on short runs.
-    // Significand digits as an integer and the power of ten it is scaled by (`scale`: minus each
-    // fraction digit, plus the exponent). The digit loop only multiplies and adds, wrapping; the
-    // digit count says afterwards whether `mantissa` is exact (19 digits always fit a u64). A
-    // checked multiply-add per digit was the largest share of number-dense input (`canada`).
-    let mut mantissa = 0u64;
-    let mut at = start;
-    match bytes.get(at) {
-        Some(b'0') => at += 1,
-        Some(b'1'..=b'9') => {
-            while let Some(&byte) = bytes.get(at)
-                && byte.is_ascii_digit()
-            {
-                mantissa = mantissa
-                    .wrapping_mul(10)
-                    .wrapping_add(u64::from(byte - b'0'));
-                at += 1;
-            }
-        }
-        _ => return None,
-    }
-    let mut count = at - start;
-    // A plain integer of up to 15 digits is below 2^53, so its double is exact and is
-    // `exactness`'s answer: return it here, before the fraction, exponent and scaled multiply
-    // (`fast_double`) that half of an array of small integers spent (`lines.ts`).
-    let follower = bytes.get(at).copied();
-    if follower != Some(b'.') && count <= 15 && !matches!(follower, Some(b'e' | b'E')) {
-        #[expect(clippy::cast_precision_loss, reason = "below 10^15 < 2^53: exact")]
-        let value = mantissa as f64;
-        return Some(RfcNumber {
-            len: at,
-            double: Some(if negative { -value } else { value }),
-            plain_fraction: false,
-        });
-    }
-    let mut scale = 0i64;
-    let mut nonzero_fraction = false;
-    if follower == Some(b'.') {
-        at += 1;
-        let from = at;
-        // A fraction's digits, up to eight in one word step (RO3, per case): one load, a digit mask
-        // whose trailing zero bytes count the run, then the run shifted to the word's top and turned
-        // into its value by three multiplies (simdjson's eight-digit method; the zero bytes below
-        // read as leading zeros). Any run of one to eight costs the same fixed step, so the short
-        // runs that made a word step lose on `ladder`'s integers do not pay here; fractions are where
-        // long runs are the rule (`floats/4096`: seven digits each). Digits past eight, and a
-        // fraction too near the input's end for one load, take the byte loop below.
-        if let Some(word) = bytes.get(at..at + 8) {
-            const POW10: [u64; 9] = [
-                1,
-                10,
-                100,
-                1_000,
-                10_000,
-                100_000,
-                1_000_000,
-                10_000_000,
-                100_000_000,
-            ];
-            let mut chunk = [0u8; 8];
-            chunk.copy_from_slice(word);
-            let (values, stops) = digit_prefix(u64::from_le_bytes(chunk));
-            let run = (stops.trailing_zeros() / 8) as usize;
-            if run > 0 {
-                let word = if run == 8 {
-                    values
-                } else {
-                    values << ((8 - run) * 8)
-                };
-                nonzero_fraction |= word != 0;
-                mantissa = mantissa
-                    .wrapping_mul(POW10[run])
-                    .wrapping_add(eight_digits(word));
-                at += run;
-            }
-        }
-        while let Some(&byte) = bytes.get(at)
-            && byte.is_ascii_digit()
-        {
-            mantissa = mantissa
-                .wrapping_mul(10)
-                .wrapping_add(u64::from(byte - b'0'));
-            nonzero_fraction |= byte != b'0';
-            at += 1;
-        }
-        if at == from {
-            return None;
-        }
-        count += at - from;
-        scale -= (at - from) as i64;
-    }
-    let exponent_at = at;
-    if matches!(bytes.get(at), Some(b'e' | b'E')) {
-        at += 1;
-        let sign = match bytes.get(at) {
-            Some(b'-') => -1,
-            Some(b'+') => 1,
-            _ => 0,
-        };
-        at += usize::from(sign != 0);
-        let from = at;
-        let mut exponent = 0i64;
-        while let Some(&byte) = bytes.get(at).filter(|b| b.is_ascii_digit()) {
-            exponent = (exponent * 10 + i64::from(byte - b'0')).min(1 << 20);
-            at += 1;
-        }
-        if at == from {
-            return None;
-        }
-        scale += if sign < 0 { -exponent } else { exponent };
-    }
-    let exact_mantissa = count <= 19 && mantissa <= 1 << 53;
-    Some(RfcNumber {
-        len: at,
-        double: if exact_mantissa {
-            fast_double(mantissa, scale, negative)
-        } else {
-            None
-        },
-        plain_fraction: nonzero_fraction && exponent_at == at,
-    })
-}
-
-/// An RFC 8259 number token read by [`rfc_number`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RfcNumber {
-    pub(crate) len: usize,
-    /// The token's value when it is certain to be what `exactness` returns for it: a significand
-    /// up to 2^53 scaled by at most 10^22 either way. Both operands are then exact doubles, so one
-    /// multiply or divide gives the correctly rounded value (Clinger's fast path, the first step
-    /// of any correct decimal parser). An integer stays exact only while the product is at most
-    /// 2^53; past that `exactness` must decide whether digits were lost. Fractions that round,
-    /// zero and negative zero are doubles by `exactness`'s own rules, and no overflow or underflow
-    /// fits in this range. `None` sends the token to `exactness`.
-    pub(crate) double: Option<f64>,
-    /// A nonzero fraction digit and no exponent. `exactness` returns such a token as the double
-    /// it parses to unless that double is infinite or zero (a huge whole part, or a fraction too
-    /// small for any double), so [`Self::value`] parses it once and skips the re-scans: most of
-    /// coordinate-heavy input (`canada`) has more digits than the fast path takes.
-    pub(crate) plain_fraction: bool,
-}
-
-impl RfcNumber {
-    /// The token's number; `text` is its spelling (`len` units), read only off the fast path.
-    pub(crate) fn value(self, text: &str, exact_numbers: bool) -> AzaJsonNumber<'static> {
-        if !exact_numbers {
-            if let Some(double) = self.double {
-                return AzaJsonNumber::Double(double);
-            }
-            if self.plain_fraction
-                && let Ok(double) = text.parse::<f64>()
-                && double.is_finite()
-                && double != 0.0
-            {
-                return AzaJsonNumber::Double(double);
-            }
-        }
-        exactness(text, exact_numbers)
-    }
-}
-
-fn fast_double(mantissa: u64, scale: i64, negative: bool) -> Option<f64> {
-    const POWERS: [f64; 23] = [
-        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-        1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
-    ];
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "mantissa is at most 2^53: exact"
-    )]
-    let m = mantissa as f64;
-    let magnitude = if scale >= 0 {
-        let product = m * *POWERS.get(usize::try_from(scale).ok()?)?;
-        // An integer past 2^53 may have lost digits: `exactness` decides.
-        (product <= 9_007_199_254_740_992.0).then_some(product)?
-    } else {
-        m / *POWERS.get(usize::try_from(-scale).ok()?)?
+/// How long the RFC 8259 number at the start of `bytes` is, or `None` when it does not start with one. It
+/// judges no follower: a digit after `0` ends here.
+pub(crate) fn rfc_number(bytes: &[u8]) -> Option<usize> {
+    let digits = |from: usize| {
+        let rest = bytes.get(from..)?;
+        let count = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        (count > 0).then_some(from + count)
     };
-    Some(if negative { -magnitude } else { magnitude })
+    let start = usize::from(bytes.first() == Some(&b'-'));
+    let mut at = match bytes.get(start) {
+        Some(b'0') => start + 1,
+        _ => digits(start)?,
+    };
+    if bytes.get(at) == Some(&b'.') {
+        at = digits(at + 1)?;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        let signed = matches!(bytes.get(at + 1), Some(b'+' | b'-'));
+        at = digits(at + 1 + usize::from(signed))?;
+    }
+    Some(at)
 }
 
 #[cfg(test)]
 mod rfc_number_tests {
-    use super::{exactness, rfc_number};
-    use crate::AzaJsonNumber;
+    use super::{exactness, nearest, proven, rfc_number};
 
-    // The view's converter answers as `exactness` on every spelling, bit for bit: plain
-    // fractions it parses itself (long, rounding, negative, tiny), and the spellings it must hand on
-    // (integers, exponents, an all-zero fraction denoting a lossy integer, underflow to zero).
+    /// Numbers at the edges of what a double holds: what they are read as is what printing the double tells,
+    /// and rounded they are what the standard library reads.
     #[test]
-    fn proven_equals_exactness() {
-        // Remainders against the digits themselves, on integers a double keeps and their neighbours.
-        for exponent in 50..140 {
-            let kept = alloc::format!(
-                "{:.0}",
-                (1_u64 << 52 | 0xabcdef) as f64 * 2_f64.powi(exponent - 52)
-            );
-            for text in [
-                kept.clone(),
-                alloc::format!("-{kept}"),
-                alloc::format!("{kept}.000"),
-                alloc::format!("{kept}00e-2"),
-                alloc::format!("{kept}e3"),
-                alloc::format!("{kept}e200"),
-                alloc::format!("{}7", &kept[..kept.len() - 1]),
-                alloc::format!("{kept}5e-1"),
-                alloc::format!("0.{kept}e{}", kept.len()),
-            ] {
-                let double: f64 = text.parse().unwrap();
-                let integer = super::denoted_integer(&text);
-                let told = integer.is_none_or(|digits| alloc::format!("{double:.0}") == digits);
-                let got = super::keeps_integer(&text, double);
-                assert!(
-                    got.is_none_or(|got| got == told),
-                    "{text}: {got:?}, not {told}"
-                );
-                assert!(got.is_some() || double.abs() > 1e36, "{text} is not told");
-                assert_eq!(super::kept_double(&text).is_some(), told, "{text}");
-                #[cfg(feature = "serde")]
-                if let Some(len) =
-                    super::lost_integer(alloc::format!("{text}, 1").as_bytes(), double)
-                {
-                    assert!(!told && len == text.len(), "{text} ends at {len}");
-                }
-            }
-        }
-        let bits = |n: &AzaJsonNumber<'_>| match n {
-            AzaJsonNumber::Double(d) => alloc::format!("d{:x}", d.to_bits()),
-            other => alloc::format!("{other:?}"),
-        };
-        for text in [
-            "-65.613616999999977",
-            "0.1",
-            "-0.5",
-            "3.141592653589793238462643383279",
-            "1.7976931348623157",
-            "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+    fn exactness_is_what_the_printed_double_tells() {
+        let mut texts: alloc::vec::Vec<alloc::string::String> = [
+            "0",
+            "-0",
             "0.0",
             "-0.0",
-            "97.0",
-            "12345678901234567890.0",
-            "12345678901234567890.5",
-            "1e400",
-            "1.5e3",
-            "1.5e-3",
+            "0e999",
             "1e-400",
-            "-2.5e400",
-            "4503599627370495.5",
-            "9007199254740992.5",
-            "123456789012345678901234.5",
-            "-12",
-            "18446744073709551616",
-            "18446744073709551615",
-            "9007199254740993",
-            "-9007199254740993",
-            "-9223372036854775808",
-            "0",
-            "-0",
-            "123456789012345",
-        ] {
-            assert_eq!(
-                bits(&super::proven(text)),
-                bits(&exactness(text, false)),
-                "{text}"
-            );
-            // The yy view's padded parse answers the same, where the yy reader takes the token.
-            if let Some(doc) = crate::yy::parse(text.as_bytes(), 64) {
-                assert_eq!(
-                    bits(&doc.number_value(crate::yy::Doc::ROOT)),
-                    bits(&exactness(text, false)),
-                    "yy {text}"
-                );
-            }
-        }
-    }
-
-    // The fast value must equal `exactness` bit for bit wherever it answers, signed zero included;
-    // the spellings straddle each boundary it checks (2^53, 10^22, fraction rounding, underflow).
-    #[test]
-    fn fast_values_equal_exactness() {
-        let spellings = [
-            "0",
-            "-0",
-            "0.0",
-            "-0.0",
-            "1",
-            "-1",
-            "0.1",
-            "0.3",
-            "1.5",
-            "-2.75",
-            "123456789012345",
-            "999999999999999",
-            "-999999999999999",
-            "1000000000000000",
-            "9999999999999999",
-            "-7",
-            "10",
-            "9007199254740992",
-            "9007199254740993",
-            "9007199254740991.0",
-            "1e22",
-            "1e23",
-            "2e22",
-            "1e-22",
-            "1e-23",
-            "100e-2",
-            "1.0e1",
-            "4.35",
-            "1234.5678e-3",
-            "5e-324",
-            "1e308",
-            "1e309",
-            "0.000001",
-            "12345678901234567890",
-            "1.7976931348623157e308",
+            "1e400",
+            "1.0",
+            "12.50",
             "3E+2",
             "7e0",
-            "0e999",
-            "1.00000000000000000001",
             "8.5e-1",
-            "-65.613616999999977",
-            "123456789012345678.5",
+            "9007199254740992",
+            "9007199254740993",
+            "9007199254740993.5",
+            "9007199254740993.0",
+            "1e22",
+            "1e23",
+            "1.5e300",
+            "123e20",
+            "18446744073709551616",
+            "18446744073709551617",
+            "12345678901234567890",
             "99999999999999999999.25",
             "0.1000000000000000055511151231257827",
-        ];
-        // Plain fractions whose double is infinite or zero must still reach `exactness`.
-        let huge = alloc::format!("1{}.5", "0".repeat(400));
-        let tiny = alloc::format!("0.{}1", "0".repeat(400));
-        let spellings = spellings
-            .iter()
-            .copied()
-            .chain([huge.as_str(), tiny.as_str()]);
-        for text in spellings {
-            let number = rfc_number(text.as_bytes()).expect(text);
-            assert_eq!(number.len, text.len(), "{text}");
-            let slow = exactness(text, false);
-            if let Some(fast) = number.double {
-                let AzaJsonNumber::Double(slow) = slow else {
-                    panic!("{text}: fast {fast} but exactness keeps it exact")
-                };
-                assert_eq!(fast.to_bits(), slow.to_bits(), "{text}");
+            "1.7976931348623157e308",
+            "1.00000000000000000001",
+        ]
+        .map(alloc::string::String::from)
+        .into();
+        for power in 53..130 {
+            for near in [-3_i128, -1, 0, 1, 2] {
+                let whole = (1_i128 << power.min(126)) + near;
+                texts.push(alloc::format!("{whole}"));
+                texts.push(alloc::format!("-{whole}.0"));
+                texts.push(alloc::format!("{whole}0e-1"));
+                texts.push(alloc::format!("{whole}e3"));
             }
+        }
+        for text in &texts {
+            let double: f64 = text.parse().expect("a number");
+            // The integer the text spells, if it is one, digit by digit.
+            let body = text.trim_start_matches('-').replace('E', "e");
+            let (coefficient, exponent) = body.split_once('e').unwrap_or((&body, "0"));
+            let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
+            let scale = exponent.parse::<i32>().expect("an exponent") - fraction.len() as i32;
+            let digits = alloc::format!("{whole}{fraction}");
+            let digits = digits.trim_start_matches('0');
+            let integer = match usize::try_from(scale) {
+                Ok(zeros) if zeros < 400 => Some(digits.to_owned() + &"0".repeat(zeros)),
+                _ if digits.is_empty() => Some(alloc::string::String::new()),
+                Ok(_) => None,
+                Err(_) => {
+                    let behind = scale.unsigned_abs() as usize;
+                    let (kept, dropped) = digits.split_at(digits.len().saturating_sub(behind));
+                    dropped
+                        .bytes()
+                        .all(|digit| digit == b'0')
+                        .then(|| kept.to_owned())
+                }
+            };
+            let printed = alloc::format!("{:.0}", double.abs());
+            let holds = match integer {
+                Some(integer) => double.is_finite() && printed.trim_start_matches('0') == integer,
+                None => double.is_finite() && double != 0.0,
+            };
+            let expected = if holds {
+                AzaJsonNumber::Double(double)
+            } else {
+                AzaJsonNumber::Exact(text.as_str().into())
+            };
+            for read in [exactness(text, false), proven(text)] {
+                assert_eq!(
+                    alloc::format!("{read:?}"),
+                    alloc::format!("{expected:?}"),
+                    "{text}"
+                );
+            }
+            assert_eq!(nearest(text).to_bits(), double.to_bits(), "{text}");
             assert_eq!(
-                alloc::format!("{:?}", number.value(text, false)),
-                alloc::format!("{slow:?}"),
+                rfc_number(alloc::format!("{text},1").as_bytes()),
+                Some(text.len()),
                 "{text}"
             );
         }
+        for text in ["", "-", ".5", "1.", "1e", "1e+", "a", "+1"] {
+            assert_eq!(rfc_number(text.as_bytes()), None, "{text}");
+        }
+        assert_eq!(rfc_number(b"01"), Some(1));
     }
 
-    /// The fraction word step (up to eight digits per load) reads the same token and value as
-    /// `exactness` for every fraction length, whatever follows it, near the input's end included:
-    /// a follower holding digits after a separator must not join the run.
-    #[test]
-    fn fraction_word_step_reads_every_run_length() {
-        use alloc::string::{String, ToString};
-        let tails = [
-            "",
-            ",",
-            "]",
-            ",12345678",
-            "e5,1",
-            " 9999",
-            "}0123456789",
-            "e-3]",
-        ];
-        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
-        for _ in 0..4_000 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let mut text = String::new();
-            if seed & 1 == 1 {
-                text.push('-');
-            }
-            text.push_str(&(seed % 1000).to_string());
-            text.push('.');
-            let digits = 1 + (seed >> 8) as usize % 20;
-            let mut more = seed.rotate_left(23);
-            for _ in 0..digits {
-                text.push(char::from(b'0' + (more % 10) as u8));
-                more = (more / 10).wrapping_add(seed.rotate_left(41));
-            }
-            let number_len = text.len();
-            let tail = tails[(seed >> 20) as usize % tails.len()];
-            let (token, rest) = if tail.starts_with('e') {
-                let exponent_end = tail.find([',', ']']).unwrap_or(tail.len());
-                (
-                    alloc::format!("{text}{}", &tail[..exponent_end]),
-                    &tail[exponent_end..],
-                )
-            } else {
-                (text.clone(), tail)
-            };
-            let input = alloc::format!("{token}{rest}");
-            let number = rfc_number(input.as_bytes()).expect(&input);
-            assert_eq!(number.len, token.len(), "{input}");
-            assert!(number.len >= number_len, "{input}");
-            assert_eq!(
-                alloc::format!("{:?}", number.value(&token, false)),
-                alloc::format!("{:?}", exactness(&token, false)),
-                "{input}"
-            );
-        }
-    }
+    use alloc::borrow::ToOwned as _;
+
+    use crate::AzaJsonNumber;
 }
 
 #[cfg(test)]

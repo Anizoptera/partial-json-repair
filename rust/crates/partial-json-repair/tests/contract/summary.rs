@@ -57,7 +57,7 @@ fn source_fragment_summaries_preserve_spelling_and_count_occurrences_at_every_sp
                 match event {
                     AzaJsonStreamEvent::Item(Ok(item)) => {
                         if let AzaJsonSourceFragment::Data { text, .. } = item.value {
-                            actual.push_str(&text.text().expect("ASCII source spelling"));
+                            actual.push_str(text.as_str().expect("ASCII source spelling"));
                         }
                     }
                     AzaJsonStreamEvent::Item(Err(failed)) => {

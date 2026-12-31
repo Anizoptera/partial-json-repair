@@ -2,7 +2,7 @@
 
 use super::normalize_convert::CompletionShape;
 use super::normalize_types::{AzaJsonNormalizationPending, AzaJsonNormalizationState};
-use crate::{AzaJson, AzaJsonCut, AzaJsonCutKind, AzaJsonPathStep, AzaJsonString};
+use crate::{AzaJson, AzaJsonCut, AzaJsonCutKind, AzaJsonPathStep, AzaJsonText};
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -65,7 +65,7 @@ pub(super) fn append_split_parts(
 #[derive(Default)]
 struct Node<'p> {
     state: Option<AzaJsonNormalizationState>,
-    keys: BTreeMap<&'p AzaJsonString<'static>, usize>,
+    keys: BTreeMap<AzaJsonText<'p>, usize>,
     indices: BTreeMap<usize, usize>,
 }
 
@@ -113,7 +113,7 @@ impl<'p> Completion<'p> {
                 self.nodes.push(Node::default());
                 match step {
                     AzaJsonPathStep::Key(key) => {
-                        self.nodes[at].keys.insert(key, child);
+                        self.nodes[at].keys.insert(key.lend(), child);
                     }
                     AzaJsonPathStep::Index(index) => {
                         self.nodes[at].indices.insert(*index, child);
@@ -134,7 +134,7 @@ impl<'p> Completion<'p> {
     pub(super) fn child(&self, at: Option<usize>, step: &AzaJsonPathStep<'_>) -> Option<usize> {
         let node = &self.nodes[at?];
         match step {
-            AzaJsonPathStep::Key(key) => node.keys.get(key).copied(),
+            AzaJsonPathStep::Key(key) => node.keys.get(&key.lend()).copied(),
             AzaJsonPathStep::Index(index) => node.indices.get(index).copied(),
         }
     }
@@ -232,7 +232,7 @@ impl<'p> Completion<'p> {
                     for (key, child) in node.keys.iter().rev() {
                         events.push(Event::Visit(
                             *child,
-                            Some(AzaJsonPathStep::Key((*key).clone())),
+                            Some(AzaJsonPathStep::Key(key.into_owned())),
                         ));
                     }
                     for (index, child) in node.indices.iter().rev() {

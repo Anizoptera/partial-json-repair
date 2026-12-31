@@ -51,10 +51,8 @@ mod stored;
 #[cfg(feature = "select")]
 mod yy_fan;
 
-/// Whole parse with numbers converted at parse.
 mod converted;
-#[doc(hidden)]
-pub use converted::{Converted, parse_converted};
+pub(crate) use converted::Converted;
 
 mod canonical;
 mod chars;
@@ -104,6 +102,7 @@ mod normalize_text;
 #[cfg(feature = "normalize")]
 mod normalize_types;
 pub(crate) mod number;
+mod numbers;
 mod options;
 mod outcome;
 mod parse;
@@ -127,6 +126,7 @@ mod query;
 #[cfg(feature = "select")]
 pub use query::{AzaJsonQueried, AzaJsonTreeHits};
 
+mod gather;
 #[cfg(feature = "record-shape")]
 mod record_shape;
 mod selector;
@@ -159,6 +159,7 @@ mod transfer_write;
 mod try_parsers;
 mod units;
 mod value;
+mod walk;
 
 #[cfg(feature = "conformance")]
 #[doc(hidden)]
@@ -172,6 +173,7 @@ pub use de::{
 };
 #[cfg(feature = "edit")]
 pub use edit::AzaJsonEditable;
+pub use gather::{AzaJsonPassing, AzaJsonPassingValue, gather};
 #[cfg(feature = "merge")]
 pub use merge::{AzaJsonMergeFailure, merge_objects, merge_objects_with};
 pub use metrics::{AzaJsonBufferMetrics, AzaJsonMetrics};
@@ -193,6 +195,8 @@ pub use normalize_types::{
     AzaJsonNormalizationReading, AzaJsonNormalizationRule, AzaJsonNormalizationSource,
     AzaJsonNormalizationState, AzaJsonNormalized,
 };
+pub use number::AzaJsonDigits;
+pub use numbers::AzaJsonNumbers;
 pub use options::{
     AzaJsonDangerousKeyPolicy, AzaJsonDiagnosticsMode, AzaJsonDuplicateKeys,
     AzaJsonFragmentedParser, AzaJsonParser, AzaJsonRecoverSwitches, AzaJsonSchemaCache,
@@ -295,8 +299,9 @@ pub use try_parsers::{AzaJsonCustomParser, AzaJsonTryParsersFailure, try_parsers
 pub use value::canonical_of;
 pub use value::{
     AzaJson, AzaJsonArray, AzaJsonBuilder, AzaJsonDocument, AzaJsonItems, AzaJsonKeyCollision,
-    AzaJsonMembers, AzaJsonNumber, AzaJsonObject, AzaJsonString,
+    AzaJsonMembers, AzaJsonNumber, AzaJsonObject, AzaJsonString, AzaJsonText,
 };
+pub use walk::{AzaJsonMet, AzaJsonWalk};
 
 /// The native and WebAssembly transport crates resume one operation through these; ordinary Rust
 /// callers use the verbs.

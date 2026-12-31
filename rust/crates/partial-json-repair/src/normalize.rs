@@ -218,7 +218,7 @@ pub fn normalize<'a>(
             });
         }
         if let (AzaJsonNormalizationKind::Convert(steps), Some(value)) =
-            (task.rule.kind, first.value.clone())
+            (task.rule.kind, first.value)
         {
             conversion::apply(
                 &task,

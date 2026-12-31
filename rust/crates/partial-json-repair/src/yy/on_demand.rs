@@ -9,7 +9,11 @@
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
-use super::{Kind, LONE, PAD, Reader, Stop, fast_number_to, first_plain_noesc, is_ws, past_number};
+use super::{
+    Kind, LONE, PAD, Reader, Stop, Val, all_told, fast_number_to, first_plain, is_ws, past_number,
+};
+use crate::number::Holds;
+use crate::{AzaJsonNumber, AzaJsonPassing, AzaJsonPassingValue as Passing, AzaJsonText};
 
 /// Where the next value is read from.
 pub(crate) struct OnDemand<'t, 'i> {
@@ -45,6 +49,22 @@ pub(crate) struct Allowed {
     pub(crate) trailing_commas: bool,
     /// Malformed UTF-8 in text no target takes refuses nothing, and is not looked for.
     pub(crate) malformed_unread: bool,
+}
+
+impl Allowed {
+    /// What `options` lets pass without telling anyone of it: a caller who refuses these repairs or asks for
+    /// a report is told.
+    pub(crate) fn untold(options: &crate::AzaJsonParser, utf8: bool) -> Self {
+        let told = options.diagnostics.reporting();
+        let trailing = crate::AzaJsonSwitchableRepair::TrailingComma;
+        Self {
+            max_depth: options.max_depth.get(),
+            utf8,
+            raw_controls: options.repair_broken && !told,
+            trailing_commas: !told && options.recover.allows(trailing),
+            malformed_unread: options.mends_malformed_untold(),
+        }
+    }
 }
 
 /// Inputs up to this long are copied to the stack: allocating costs as much as reading a short one.
@@ -205,7 +225,7 @@ impl<'i> OnDemand<'_, 'i> {
         // SAFETY: see above; the quote is before the end.
         let (start, close) = unsafe {
             let start = self.cur.add(1);
-            (start, first_plain_noesc(start))
+            (start, first_plain::<true>(start))
         };
         self.text_scanned(start, close)
     }
@@ -250,13 +270,13 @@ impl<'i> OnDemand<'_, 'i> {
 
     /// The closing quote or first escape of a string read as far as `from`.
     fn long(&mut self, from: *mut u8) -> Option<*mut u8> {
-        let (mut stop, plain) = self.reader.run_end_noesc(from)?;
-        if !plain {
-            if self.strict {
-                return None;
-            }
-            stop = self.reader.run_end(stop)?;
-        }
+        // Only a strict read asks after control bytes, so no other compares for them.
+        let stop = if self.strict {
+            let (stop, plain) = self.reader.run_end_noesc(from)?;
+            plain.then_some(stop)?
+        } else {
+            self.reader.run_end(from)?
+        };
         self.checked().then_some(stop)
     }
 
@@ -354,85 +374,202 @@ impl<'i> OnDemand<'_, 'i> {
         Some(&self.input[start..self.reader.offset(self.cur) as usize - 1])
     }
 
-    /// Passes the next value, which has to be clean too. Nothing of it is written down: an open
-    /// container is one bit, and no string is unescaped and no number converted.
+    /// Hands every value to `each` in the order of the text.
+    #[inline(always)]
+    pub(crate) fn each_value(&mut self, each: impl FnMut(AzaJsonPassing<'_>)) -> Option<()> {
+        self.pass(Handing {
+            key: None,
+            last: self.reader.last_length,
+            each,
+        })
+    }
+
+    /// Passes the next value, which has to be clean too: no string is unescaped and no number converted.
     pub(crate) fn skip(&mut self) -> Option<()> {
+        self.pass(Nothing)
+    }
+
+    /// Goes over the next value and all it holds, and has `takes` do with each part what it is for.
+    ///
+    /// One loop, whose place in the text, depth and open containers (one bit each) stay in registers. Kept in
+    /// `self` they cost x86 up to a quarter of its cycles; a type filled by a function for each part of it
+    /// saves and restores its registers for every value, a third of what a list of short strings costs.
+    #[inline(always)]
+    fn pass<T: Takes>(&mut self, mut takes: T) -> Option<()> {
         // Whether each open container is an object, the innermost lowest; every 64 move out.
-        let (mut objects, mut open) = (0_u64, 0_usize);
+        let (mut objects, mut depth) = (0_u64, 0_usize);
         let mut outer = Vec::new();
-        loop {
-            match self.next_byte::<false>() {
-                b'"' => self.pass_text()?,
-                b'-' | b'0'..=b'9' => self.pass_number()?,
-                byte @ (b'{' | b'[') => {
-                    self.enter()?;
-                    if self.next_byte::<false>() == byte + 2 {
-                        self.leave();
-                    } else {
-                        if open % 64 == 0 && open != 0 {
-                            outer.push(objects);
-                        }
-                        open += 1;
-                        objects = objects << 1 | u64::from(byte == b'{');
-                        if byte == b'{' {
-                            self.pass_key()?;
-                        }
-                        continue;
+        self.next_byte::<false>();
+        let mut p = self.cur;
+        let (most, trailing) = (self.reader.depth_left, self.reader.trailing);
+        macro_rules! space {
+            () => {
+                // Writers put one byte or none here: see `next_byte`.
+                if is_ws(*p) {
+                    p = p.add(1);
+                    if is_ws(*p) {
+                        core::hint::cold_path();
+                        p = self.reader.ws(p);
                     }
                 }
-                b't' if self.word(b"true") => {}
-                b'n' if self.word(b"null") => {}
-                b'f' if self.word_false() => {}
-                _ => return None,
-            }
-            // A comma right behind the value leads straight to the next one. Asked in the loop below, it was
-            // jumped to from every value: 5% to 20% more instructions.
-            let comma = self.cur;
-            // SAFETY: the cursor stands in the text or at its padding.
-            if open != 0 && unsafe { *comma } == b',' {
-                self.step();
-                if objects & 1 != 0 {
-                    if self.next_byte::<false>() == b'"' {
-                        self.pass_text()?;
-                        self.colon()?;
-                        continue;
-                    }
-                } else if self.next_byte::<false>() != b']' {
-                    continue;
-                }
-                self.back_to(comma);
-            }
-            // Behind a value: out of every container that ends here, on to the next value.
-            loop {
-                if open == 0 {
-                    return Some(());
-                }
-                let object = objects & 1 != 0;
-                let close = if object { b'}' } else { b']' };
-                let mut byte = self.next_byte::<false>();
-                if byte == b',' {
-                    self.step();
-                    byte = self.next_byte::<false>();
-                    if byte != close {
-                        if object {
-                            self.pass_key()?;
-                        }
-                        break;
-                    }
-                    if !self.reader.trailing {
-                        return None;
-                    }
-                }
-                if byte != close {
+            };
+        }
+        macro_rules! key {
+            () => {{
+                let start = p.add(1);
+                p = takes.key(self, start, first_plain::<true>(start))?;
+                space!();
+                if *p != b':' {
                     return None;
                 }
-                self.leave();
-                open -= 1;
-                objects >>= 1;
-                if open % 64 == 0 {
-                    objects = outer.pop().unwrap_or(0);
+                p = p.add(1);
+                space!();
+            }};
+        }
+        // SAFETY: `p` stands inside the copied text or at its end, `PAD` zeros follow, and no step passes a zero.
+        unsafe {
+            'value: loop {
+                match *p {
+                    b'"' => {
+                        let start = p.add(1);
+                        p = takes.text(self, start, first_plain::<true>(start), depth)?;
+                    }
+                    b'-' | b'0'..=b'9' => p = takes.number(p, depth)?,
+                    byte @ (b'{' | b'[') => {
+                        let object = byte == b'{';
+                        if depth >= most {
+                            return None;
+                        }
+                        let begins = if object {
+                            Passing::ObjectBegins
+                        } else {
+                            Passing::ArrayBegins
+                        };
+                        takes.other(begins, depth);
+                        p = p.add(1);
+                        space!();
+                        if *p == byte + 2 {
+                            p = p.add(1);
+                        } else {
+                            if depth % 64 == 0 && depth != 0 {
+                                put_away(&mut outer, objects);
+                            }
+                            depth += 1;
+                            objects = objects << 1 | u64::from(object);
+                            if !object {
+                                takes.item();
+                            } else if *p == b'"' {
+                                key!();
+                            } else {
+                                return None;
+                            }
+                            continue;
+                        }
+                    }
+                    b't' if p.cast::<[u8; 4]>().read_unaligned() == *b"true" => {
+                        p = p.add(4);
+                        takes.other(Passing::Bool(true), depth);
+                    }
+                    b'n' if p.cast::<[u8; 4]>().read_unaligned() == *b"null" => {
+                        p = p.add(4);
+                        takes.other(Passing::Null, depth);
+                    }
+                    b'f' if p.add(1).cast::<[u8; 4]>().read_unaligned() == *b"alse" => {
+                        p = p.add(5);
+                        takes.other(Passing::Bool(false), depth);
+                    }
+                    // Behind a comma: the list ends below.
+                    b']' if trailing && depth != 0 && objects & 1 == 0 => {}
+                    _ => return None,
+                }
+                // A comma right behind the value leads straight to the next one. Asked in the loop below, it was
+                // jumped to from every value: 5% to 20% more instructions.
+                if depth != 0 && *p == b',' {
+                    let comma = p;
+                    p = p.add(1);
+                    space!();
+                    if objects & 1 != 0 {
+                        if *p == b'"' {
+                            key!();
+                            continue;
+                        }
+                    } else {
+                        // Nothing to go on with where the list ends here: the arm for that is above.
+                        takes.item();
+                        continue;
+                    }
+                    p = comma;
+                }
+                // Behind a value: out of every container that ends here, on to the next value.
+                loop {
+                    if depth == 0 {
+                        break 'value;
+                    }
+                    let object = objects & 1 != 0;
+                    let close = if object { b'}' } else { b']' };
+                    space!();
+                    if *p == b',' {
+                        p = p.add(1);
+                        space!();
+                        if *p != close {
+                            if !object {
+                                takes.item();
+                            } else if *p == b'"' {
+                                key!();
+                            } else {
+                                return None;
+                            }
+                            continue 'value;
+                        }
+                        if !trailing {
+                            return None;
+                        }
+                    }
+                    if *p != close {
+                        return None;
+                    }
+                    p = p.add(1);
+                    depth -= 1;
+                    objects >>= 1;
+                    if depth % 64 == 0 && depth != 0 {
+                        objects = take_back(&mut outer);
+                    }
                 }
             }
+        }
+        self.cur = p;
+        Some(())
+    }
+
+    /// The text from `start`, plain up to `stop`, and the place behind its closing quote.
+    ///
+    /// # Safety
+    /// As [`Takes::key`], and the caller lets go of the text before that of `self` changes.
+    #[inline(always)]
+    unsafe fn told_text<'t>(
+        &mut self,
+        start: *mut u8,
+        stop: *mut u8,
+    ) -> Option<(&'t str, *mut u8)> {
+        // SAFETY: the caller's contract; what comes before a stop is plain ASCII.
+        unsafe {
+            if *stop == b'"' {
+                let len = stop.offset_from(start) as usize;
+                let text = core::slice::from_raw_parts(start, len);
+                return Some((core::str::from_utf8_unchecked(text), stop.add(1)));
+            }
+        }
+        let close = self.long(stop)?;
+        // SAFETY: as in `text_scanned`.
+        unsafe {
+            if *close == b'"' {
+                let len = close.offset_from(start) as usize;
+                let text = core::slice::from_raw_parts(start, len);
+                return Some((core::str::from_utf8_unchecked(text), close.add(1)));
+            }
+            let (Text::Lent(text) | Text::Unescaped(text)) = self.unescaped(start, close)?;
+            let text = core::slice::from_raw_parts(text.as_ptr(), text.len());
+            Some((core::str::from_utf8_unchecked(text), self.cur))
         }
     }
 
@@ -443,18 +580,9 @@ impl<'i> OnDemand<'_, 'i> {
     }
 
     #[inline(always)]
-    fn pass_key(&mut self) -> Option<()> {
-        if self.peek() != b'"' {
-            return None;
-        }
-        self.pass_text()?;
-        self.colon()
-    }
-
-    #[inline(always)]
     fn pass_text(&mut self) -> Option<()> {
         // SAFETY: a quote stands here, so the next byte is the text's or the padding's.
-        let mut stop = unsafe { first_plain_noesc(self.cur.add(1)) };
+        let mut stop = unsafe { first_plain::<true>(self.cur.add(1)) };
         // SAFETY: the scan stops at the end at the latest.
         if unsafe { *stop } != b'"' {
             stop = self.long_text_end(stop)?;
@@ -507,6 +635,193 @@ impl<'i> OnDemand<'_, 'i> {
     pub(crate) fn lose(&mut self) {
         self.lost = true;
     }
+}
+
+/// A number whose double alone does not prove that it holds it, as a document hands it over. `None`: only
+/// recovery tells what it is.
+///
+/// # Safety
+/// `read` is what [`fast_number_to`] answered at `start`, in text that nothing changes for `'t`.
+#[inline(never)]
+unsafe fn told_number<'t>(start: *const u8, read: Val) -> Option<AzaJsonNumber<'t>> {
+    // SAFETY: the caller's contract; a number token is ASCII.
+    let (told, text) = unsafe {
+        let text = core::slice::from_raw_parts(start, (read.tag >> 8) as usize);
+        (all_told(start, read), core::str::from_utf8_unchecked(text))
+    };
+    (told.holds != Holds::Unknown).then(|| told.number(|| text))
+}
+
+/// What [`OnDemand::pass`] is for: what it does with each part it comes by.
+trait Takes {
+    /// Takes the name of the next value, whose text starts at `start` and is plain up to `stop`. The place
+    /// behind its closing quote.
+    ///
+    /// # Safety
+    /// Both stand in the text `from` reads, `stop` where [`first_plain`] stopped.
+    unsafe fn key(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        start: *mut u8,
+        stop: *mut u8,
+    ) -> Option<*mut u8>;
+
+    /// Takes a string, as [`Self::key`] a name.
+    ///
+    /// # Safety
+    /// As [`Self::key`].
+    unsafe fn text(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        start: *mut u8,
+        stop: *mut u8,
+        depth: usize,
+    ) -> Option<*mut u8>;
+
+    /// Takes the number at `start`. The place behind it.
+    ///
+    /// # Safety
+    /// As [`fast_number_to`].
+    unsafe fn number(&mut self, start: *mut u8, depth: usize) -> Option<*mut u8>;
+
+    /// Takes a word, or the begin of a list or an object.
+    fn other(&mut self, met: Passing<'static>, depth: usize);
+
+    /// The next value is an item of a list.
+    fn item(&mut self);
+}
+
+/// Nobody asked for the value.
+struct Nothing;
+
+impl Takes for Nothing {
+    #[inline(always)]
+    unsafe fn key(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        _: *mut u8,
+        stop: *mut u8,
+    ) -> Option<*mut u8> {
+        // SAFETY: the caller's contract; a quote is before the end.
+        unsafe {
+            let close = if *stop == b'"' {
+                stop
+            } else {
+                from.long_text_end(stop)?
+            };
+            Some(close.add(1))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn text(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        start: *mut u8,
+        stop: *mut u8,
+        _: usize,
+    ) -> Option<*mut u8> {
+        // SAFETY: the caller's contract.
+        unsafe { self.key(from, start, stop) }
+    }
+
+    #[inline(always)]
+    unsafe fn number(&mut self, start: *mut u8, _: usize) -> Option<*mut u8> {
+        // SAFETY: the caller's contract.
+        unsafe { past_number(start).map(|(_, end)| end) }
+    }
+
+    #[inline(always)]
+    fn other(&mut self, _: Passing<'static>, _: usize) {}
+
+    #[inline(always)]
+    fn item(&mut self) {}
+}
+
+/// Every value goes to a caller, with its name and depth.
+struct Handing<'t, F> {
+    key: Option<AzaJsonText<'t>>,
+    last: super::LastLength,
+    each: F,
+}
+
+impl<F: FnMut(AzaJsonPassing<'_>)> Handing<'_, F> {
+    #[inline(always)]
+    fn hand(&mut self, value: Passing<'_>, depth: usize) {
+        (self.each)(AzaJsonPassing {
+            key: self.key,
+            value,
+            depth,
+        });
+    }
+}
+
+impl<F: FnMut(AzaJsonPassing<'_>)> Takes for Handing<'_, F> {
+    #[inline(always)]
+    unsafe fn key(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        start: *mut u8,
+        stop: *mut u8,
+    ) -> Option<*mut u8> {
+        // SAFETY: the caller's contract. The text stays where it is until the value it names was handed out.
+        let (key, end) = unsafe { from.told_text(start, stop)? };
+        self.key = Some(AzaJsonText::Text(key));
+        Some(end)
+    }
+
+    #[inline(always)]
+    unsafe fn text(
+        &mut self,
+        from: &mut OnDemand<'_, '_>,
+        start: *mut u8,
+        stop: *mut u8,
+        depth: usize,
+    ) -> Option<*mut u8> {
+        // SAFETY: the caller's contract.
+        let (text, end) = unsafe { from.told_text(start, stop)? };
+        self.hand(Passing::String(AzaJsonText::Text(text)), depth);
+        Some(end)
+    }
+
+    #[inline(always)]
+    unsafe fn number(&mut self, start: *mut u8, depth: usize) -> Option<*mut u8> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let (read, end) = fast_number_to(start, |len| self.last.behind(start, len));
+            // Apart, so that the usual one is not put together in memory with the other.
+            if let Some(double) = read.exact_double() {
+                self.hand(Passing::Number(AzaJsonNumber::Double(double)), depth);
+            } else {
+                let number = told_number(start, read)?;
+                self.hand(Passing::Number(number), depth);
+            }
+            Some(end)
+        }
+    }
+
+    #[inline(always)]
+    fn other(&mut self, met: Passing<'static>, depth: usize) {
+        self.hand(met, depth);
+    }
+
+    #[inline(always)]
+    fn item(&mut self) {
+        self.key = None;
+    }
+}
+
+// Apart, so that a list seldom this deep takes no register of the loop.
+#[cold]
+#[inline(never)]
+fn put_away(outer: &mut Vec<u64>, objects: u64) {
+    outer.push(objects);
+}
+
+#[cold]
+#[inline(never)]
+fn take_back(outer: &mut Vec<u64>) -> u64 {
+    outer.pop().unwrap_or(0)
 }
 
 fn controls(bytes: &[u8]) -> bool {

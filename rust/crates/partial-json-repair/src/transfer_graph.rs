@@ -167,7 +167,7 @@ impl Node {
 }
 
 pub(crate) fn array_index(key: &AzaJsonString<'_>, length: u32) -> Option<u32> {
-    let text = key.text()?;
+    let text = key.as_str()?;
     let index: u32 = text.parse().ok()?;
     if index >= length
         || text.is_empty()

@@ -92,7 +92,7 @@ impl<'a> Excerpts<'a> {
         let end = loop {
             let end = self.doc.doc.text.len() - PAD;
             let base = self.doc.doc.text.as_mut_ptr();
-            let mut reader = Reader::<false, false> {
+            let mut reader = Reader::<false, false, false> {
                 base,
                 // SAFETY: `text` ends in `PAD` zeros, which `end` starts.
                 end: unsafe { base.add(end) },

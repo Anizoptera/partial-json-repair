@@ -194,7 +194,7 @@ where
         let frame = array(result.value.root())?;
         if !self.started {
             if frame.len() != 1
-                || !matches!(field(frame, 0)?, AzaJson::String(version) if version.text().is_some_and(|text| text == HEADER))
+                || !matches!(field(frame, 0)?, AzaJson::String(version) if version.as_str() == Some(HEADER))
             {
                 return Err("The stream must begin with the supported transfer header.");
             }

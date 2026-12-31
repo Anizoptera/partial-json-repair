@@ -16,13 +16,13 @@ use super::{
     below_key, is_prefix_of_any, same, type_bits,
 };
 use crate::report::{AzaJsonPathStep, AzaJsonSourcePath};
-use crate::value::{AzaJson, AzaJsonObject, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonObject, AzaJsonString, AzaJsonText};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 #[derive(Clone)]
 enum Step<'v> {
-    Key(AzaJsonString<'v>),
+    Key(AzaJsonText<'v>),
     Index(usize),
 }
 
@@ -149,7 +149,7 @@ impl<'s> Walk<'s> {
         open: Open<'o>,
     ) -> Vec<usize> {
         self.schema.composed(node, |branches| {
-            (branches.iter()).find(|&&branch| self.fits(branch, value.clone(), open))
+            (branches.iter()).find(|&&branch| self.fits(branch, value, open))
         })
     }
 
@@ -161,7 +161,7 @@ impl<'s> Walk<'s> {
         let trial = self.open_trial();
         let task = Task::Visit {
             node: branch,
-            value: value.clone(),
+            value,
             path: None,
             open,
             sink: Some(trial),
@@ -223,7 +223,7 @@ impl<'s> Walk<'s> {
             let casts = self.forgive.is_some_and(|how| {
                 how.number_cast
                     && matches!(&value, AzaJson::String(text)
-                        if schema.cast(&[node], text, how.exact_numbers).is_some())
+                        if schema.cast(&[node], *text, how.exact_numbers).is_some())
             });
             if !casts {
                 self.report(sink, path, AzaJsonDepartureKind::Type, out);
@@ -276,7 +276,7 @@ impl<'s> Walk<'s> {
         }
         let same_value = |node| Task::Visit {
             node,
-            value: value.clone(),
+            value,
             path,
             open,
             sink,
@@ -319,7 +319,7 @@ impl<'s> Walk<'s> {
         // `forgive`: keys the alias repair would rename, so the field they fill is present, not
         // missing (TypeScript `Forgive`). Names both declared and required count once, or one
         // field would read as two ambiguous candidates.
-        let mut renamed: Vec<(AzaJsonString<'_>, &AzaJsonString<'static>)> = Vec::new();
+        let mut renamed: Vec<(AzaJsonText<'_>, &AzaJsonString<'static>)> = Vec::new();
         if let Some(how) = self.forgive {
             let mut declared: Vec<(&AzaJsonString<'static>, Option<usize>)> = Vec::new();
             let names = checks
@@ -344,7 +344,7 @@ impl<'s> Walk<'s> {
                 if declared.iter().any(|(name, _)| key.bytes() == name.bytes()) {
                     continue;
                 }
-                if let Some((target, _)) = super::fit::alias(&key, &declared, &spelled, how) {
+                if let Some((target, _)) = super::fit::alias(key, &declared, &spelled, how) {
                     renamed.push((key, target));
                 }
             }
@@ -374,7 +374,7 @@ impl<'s> Walk<'s> {
             let name = renamed
                 .iter()
                 .find(|(from, _)| from.bytes() == key.bytes())
-                .map_or_else(|| key.clone(), |(_, target)| (*target).clone());
+                .map_or(key, |(_, target)| target.lend());
             let declared = checks
                 .properties
                 .iter()
@@ -393,8 +393,8 @@ impl<'s> Walk<'s> {
             later.push(Task::Visit {
                 node: child,
                 value: member,
-                path: step(out, path, sink, Step::Key(key.clone())),
-                open: below_key(open, &key),
+                path: step(out, path, sink, Step::Key(key)),
+                open: below_key(open, key),
                 sink,
             });
         }
@@ -453,7 +453,7 @@ impl<'s> Walk<'s> {
             let Some(fit) = fit else {
                 let trial = self.open_trial();
                 union.trial = Some(trial);
-                let (value, open) = (union.value.clone(), union.open);
+                let (value, open) = (union.value, union.open);
                 stack.push(Task::Union(union));
                 stack.push(Task::Visit {
                     node: branch,
@@ -531,7 +531,7 @@ fn path_of(
     let mut path = Vec::new();
     while let Some(&(up, ref step)) = at.and_then(|at| steps.get(at)) {
         path.push(match step {
-            Step::Key(key) => AzaJsonPathStep::Key(key.clone().into_owned()),
+            Step::Key(key) => AzaJsonPathStep::Key(key.into_owned()),
             Step::Index(index) => AzaJsonPathStep::Index(*index),
         });
         at = up;

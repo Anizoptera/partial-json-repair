@@ -8,7 +8,7 @@ use core::fmt::Write;
 
 use crate::transfer_index::{Index, Key};
 use crate::transfer_protocol::{COPY, LENGTH, REMOVE, REPLACE, TEXT};
-use crate::{AzaJson, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonNumber, AzaJsonString, AzaJsonText};
 
 #[derive(Default)]
 pub(crate) struct Writer {
@@ -38,7 +38,7 @@ impl Writer {
         for (old, key) in self.path.iter().zip(path) {
             let equal = match key {
                 Key::Name(name) => old.bytes() == name.bytes(),
-                Key::Index(index) => old.text().is_some_and(|text| text == index.to_string()),
+                Key::Index(index) => old.as_str().is_some_and(|text| text == index.to_string()),
             };
             if !equal {
                 break;
@@ -50,7 +50,7 @@ impl Writer {
         for key in &path[keep..] {
             self.out.push(',');
             let owned = match key {
-                Key::Name(name) => (*name).clone().into_owned(),
+                Key::Name(name) => name.into_owned(),
                 Key::Index(index) => AzaJsonString::from(index.to_string()),
             };
             owned.write_json(&mut self.out);
@@ -90,7 +90,7 @@ impl Writer {
         self.out.push_str(",[[\"null\"]]]");
     }
 
-    pub fn text(&mut self, path: &[Key<'_>], old: &AzaJsonString<'_>, new: &AzaJsonString<'_>) {
+    pub fn text(&mut self, path: &[Key<'_>], old: AzaJsonText<'_>, new: AzaJsonText<'_>) {
         let edits = crate::transfer_text::edits(old, new);
         if edits.is_empty() {
             return;
@@ -146,7 +146,7 @@ impl Writer {
                 self.out.push_str("[\"null\"]");
                 continue;
             }
-            match node.value.clone() {
+            match node.value {
                 AzaJson::Null => self.out.push_str("[\"null\"]"),
                 AzaJson::Undefined => self.out.push_str("[\"undefined\"]"),
                 AzaJson::Bool(value) => {
@@ -159,7 +159,7 @@ impl Writer {
                 }
                 AzaJson::Number(AzaJsonNumber::Exact(text)) => {
                     self.out.push_str("[\"exact\",");
-                    AzaJsonString::from(text.as_ref()).write_json(&mut self.out);
+                    AzaJsonText::from(text.as_str()).write_json(&mut self.out);
                     self.out.push(']');
                 }
                 AzaJson::Number(AzaJsonNumber::Double(value)) => {

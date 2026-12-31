@@ -1,6 +1,6 @@
 //! Retain unchanged UTF-16 intervals with linear-space shortest-edit frontiers.
 
-use crate::AzaJsonString;
+use crate::AzaJsonText;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -71,7 +71,7 @@ fn bisect(before: &[u16], after: &[u16], range: Range) -> Option<(usize, usize)>
     None
 }
 
-pub(crate) fn edits(old: &AzaJsonString<'_>, new: &AzaJsonString<'_>) -> Vec<Edit> {
+pub(crate) fn edits(old: AzaJsonText<'_>, new: AzaJsonText<'_>) -> Vec<Edit> {
     // Common streaming appends need only a borrowed prefix comparison and their new suffix.
     // Collect random-access units only when both unmatched sides contain content.
     let mut old_units = old.code_units().peekable();

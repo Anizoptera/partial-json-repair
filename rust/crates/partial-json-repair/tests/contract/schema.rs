@@ -997,7 +997,7 @@ fn schema_and_value_nested_20k_deep_project_on_a_small_stack() {
 enum Field<'v> {
     Absent,
     Done(AzaJson<'v>),
-    String(partial_json_repair::AzaJsonString<'v>),
+    String(partial_json_repair::AzaJsonText<'v>),
     Open,
 }
 
@@ -1040,14 +1040,14 @@ fn shown(node: &AzaJsonPartialNode<'_, '_>) -> Shown {
     match node.state() {
         AzaJsonPartialState::Absent => Shown::Absent,
         AzaJsonPartialState::Done(AzaJson::String(text)) => {
-            Shown::DoneText(text.text().expect("text").into_owned())
+            Shown::DoneText(text.as_str().expect("text").to_owned())
         }
         AzaJsonPartialState::Done(value) => Shown::Done(format!("{value:?}")),
-        AzaJsonPartialState::String(text) => Shown::Text(text.text().expect("text").into_owned()),
+        AzaJsonPartialState::String(text) => Shown::Text(text.as_str().expect("text").to_owned()),
         AzaJsonPartialState::Array(items) => Shown::List(items.map(|item| shown(&item)).collect()),
         AzaJsonPartialState::Object(members) => Shown::Card(
             members
-                .map(|(key, value)| (key.text().expect("key").into_owned(), shown(&value)))
+                .map(|(key, value)| (key.as_str().expect("key").to_owned(), shown(&value)))
                 .collect(),
         ),
     }
@@ -1222,7 +1222,7 @@ fn drawing_every_partial_change_gives_the_partial() {
                         .iter()
                         .map(|step| match step {
                             AzaJsonPathStep::Key(key) => {
-                                Step::Name(key.text().expect("key").into())
+                                Step::Name(key.as_str().expect("key").into())
                             }
                             AzaJsonPathStep::Index(at) => Step::At(*at),
                         })
@@ -1241,7 +1241,7 @@ fn drawing_every_partial_change_gives_the_partial() {
                 }
                 if let Ok(Some(view)) = stream.view() {
                     let cut = view.completion().cut.as_deref();
-                    let partial = parser.project_partial(&reading, view.value.clone(), cut);
+                    let partial = parser.project_partial(&reading, view.value, cut);
                     assert_eq!(
                         screen,
                         Some(drawn(&partial.root())),

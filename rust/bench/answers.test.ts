@@ -90,7 +90,7 @@ test("repair must preserve every record and the cut even at equal counts", () =>
   expect(check("[] trailing")).toBe(false);
 });
 
-test("converted numbers keep 64-bit integers and round larger magnitudes to doubles", () => {
+test("a number converted while parsing keeps every digit a double would lose", () => {
   const check = (source: string, result: string) =>
     matchesRecord({
       job: "ours-converted:file/control",
@@ -99,9 +99,9 @@ test("converted numbers keep 64-bit integers and round larger magnitudes to doub
     });
   expect(check("18446744073709551615", "18446744073709551614")).toBe(false);
   expect(check("-9223372036854775808", "-9223372036854775807")).toBe(false);
-  expect(check("18446744073709551617", "1.8446744073709552e19")).toBe(true);
-  expect(check("-9223372036854775809", "-9.223372036854776e18")).toBe(true);
-  expect(check("18446744073709551617", "1.8446744073709556e19")).toBe(false);
+  expect(check("18446744073709551617", "18446744073709551617")).toBe(true);
+  expect(check("18446744073709551617", "1.8446744073709552e19")).toBe(false);
+  expect(check("0.10", "0.1")).toBe(true);
 });
 
 test("adjacent integer IDs must stay distinct across the benchmark boundary", () => {

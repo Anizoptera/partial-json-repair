@@ -9,7 +9,7 @@ import type { Verdict } from "./verdicts.ts";
  * Why one typed record per reader: identity used to live in four places (a names list here, the
  * Rust runner's tables, the C++ runner, an alias table in the view), and the view guessed language,
  * engine, call and delivery by parsing names. That merged engines (the yyjson copy) with calls
- * (`parse_converted`), gave two readers one label, and let C++ simdjson (input padded once outside
+ * (converting numbers while parsing), gave two readers one label, and let C++ simdjson (input padded once outside
  * the timing, parser reused, tape) sit beside Rust simd-json (two copies and fresh buffers per
  * call, a tree borrowing the copy) as a "4x library gap"; most of it was the tree. Every axis the view filters on, every hover text and every
  * declared exclusion comes from here. The capture audit derives its cell matrix
@@ -639,14 +639,14 @@ export const READERS: readonly Reader[] = (
       timed: fresh("Document", "Source numbers"),
     }),
     rust("ours-converted", {
-      label: "parse_converted",
+      label: "parse, numbers converted",
       ours: true,
       library: OURS,
       engine: "yyjson copy",
-      call: "parse_converted(&[u8])",
+      call: "AzaJsonParser { numbers: WHILE_PARSING, ..strict() }.parse(&[u8])",
       about:
-        "Strict JSON with every number converted at parse time (integers beyond 64 bits become the nearest double). A string root spelled without escapes is borrowed from the input.",
-      timed: fresh("yy document, numbers converted"),
+        "Strict JSON with each number converted while parsing, for a caller who uses most of them. A number no double holds exactly keeps its text.",
+      timed: fresh("Document, numbers converted"),
       unsupported: {
         ...STRICT,
         truncated: "Strict JSON by contract: returns an error on damaged input",

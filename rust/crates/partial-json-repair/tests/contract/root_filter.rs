@@ -2,7 +2,7 @@
 
 use partial_json_repair::{
     AzaJsonParseFailure, AzaJsonParser, AzaJsonPathSegment, AzaJsonSelectorField,
-    AzaJsonSelectorReason, AzaJsonStreamParser, canonical_of,
+    AzaJsonSelectorReason, AzaJsonStreamParser, AzaJsonString, canonical_of,
 };
 
 fn parser() -> AzaJsonParser {
@@ -51,7 +51,7 @@ fn no_match_retains_the_first_compatible_object() {
     else {
         panic!("expected no-match with a recovered object");
     };
-    assert_eq!(required_keys, ["id".into()]);
+    assert_eq!(required_keys, [AzaJsonString::from("id")]);
     assert_eq!(canonical_of(&recovered), r#"{"kind":"first"}"#);
 }
 

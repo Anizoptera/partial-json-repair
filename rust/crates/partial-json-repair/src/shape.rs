@@ -242,7 +242,9 @@ impl AzaJsonShape {
                     );
                     AzaJsonShapeType::String
                 }
-                Kind::Number | Kind::Uint | Kind::Int | Kind::Float => AzaJsonShapeType::Number,
+                Kind::Number | Kind::Uint | Kind::Int | Kind::Float | Kind::Double | Kind::Kept => {
+                    AzaJsonShapeType::Number
+                }
                 Kind::NonJson if doc.non_json(at).number().is_some() => AzaJsonShapeType::Number,
                 Kind::NonJson => AzaJsonShapeType::Undefined,
                 Kind::False | Kind::True => AzaJsonShapeType::Boolean,

@@ -4,11 +4,11 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::{AzaJson, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonNumber, AzaJsonText};
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Key<'a> {
-    Name(AzaJsonString<'a>),
+    Name(AzaJsonText<'a>),
     Index(usize),
 }
 
@@ -31,10 +31,10 @@ pub(crate) enum Signature<'a> {
     Undefined,
     Bool(bool),
     Double(u64),
-    Exact(alloc::borrow::Cow<'a, str>),
-    Text(AzaJsonString<'a>),
+    Exact(&'a str),
+    Text(AzaJsonText<'a>),
     Array(Vec<usize>),
-    Object(bool, Vec<(AzaJsonString<'a>, usize)>),
+    Object(bool, Vec<(AzaJsonText<'a>, usize)>),
 }
 
 impl<'a> Index<'a> {
@@ -48,7 +48,7 @@ impl<'a> Index<'a> {
                 nodes[parent].children.push((key, at));
             }
             nodes.push(Node {
-                value: value.clone(),
+                value,
                 parent,
                 children: Vec::new(),
                 identity: 0,
@@ -74,8 +74,8 @@ impl<'a> Index<'a> {
                 AzaJson::Null => Signature::Null,
                 AzaJson::Undefined => Signature::Undefined,
                 AzaJson::Bool(value) => Signature::Bool(*value),
-                AzaJson::String(value) => Signature::Text(value.clone()),
-                AzaJson::Number(AzaJsonNumber::Exact(text)) => Signature::Exact(text.clone()),
+                AzaJson::String(value) => Signature::Text(*value),
+                AzaJson::Number(AzaJsonNumber::Exact(text)) => Signature::Exact(text.as_str()),
                 AzaJson::Number(AzaJsonNumber::Double(value)) => {
                     // JavaScript observes every NaN as the same number, but distinguishes -0.
                     Signature::Double(if value.is_nan() {
@@ -95,7 +95,7 @@ impl<'a> Index<'a> {
                     node.children
                         .iter()
                         .filter_map(|(key, child)| match key {
-                            Key::Name(name) => Some((name.clone(), nodes[*child].identity)),
+                            Key::Name(name) => Some((*name, nodes[*child].identity)),
                             Key::Index(_) => None,
                         })
                         .collect(),

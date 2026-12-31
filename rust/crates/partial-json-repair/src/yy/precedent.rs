@@ -495,7 +495,7 @@ fn is_clean(line: &[u8]) -> bool {
         budget: line.len(),
     };
     let mut values = Vec::new();
-    super::read_lines(line, alone, &mut values, None, None);
+    super::read_lines::<false>(line, alone, &mut values, None, None);
     !values.is_empty()
 }
 

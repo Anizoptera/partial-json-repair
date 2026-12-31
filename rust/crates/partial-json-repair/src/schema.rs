@@ -36,7 +36,7 @@ pub(crate) use project::{Cut, shown_cut};
 pub use recover::{AzaJsonRecover, AzaJsonSchemaDefs, schema_of};
 
 use crate::report::{AzaJsonPathStep, AzaJsonSourcePath, AzaJsonSwitchableRepair};
-use crate::value::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString, AzaJsonText};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -246,7 +246,7 @@ impl AzaJsonSchema {
     #[must_use]
     pub(crate) fn departures(&self, value: &AzaJson<'_>) -> Vec<AzaJsonDeparture> {
         let mut issues = Vec::new();
-        walk::Walk::new(self, None).check(0, value.clone(), None, &mut issues);
+        walk::Walk::new(self, None).check(0, *value, None, &mut issues);
         issues
     }
 
@@ -262,7 +262,7 @@ impl AzaJsonSchema {
 type Open<'c> = Option<&'c [AzaJsonPathStep<'static>]>;
 
 /// A member's share of the cut path: open only when the cut runs through member `name`.
-fn below_key<'c>(open: Open<'c>, name: &AzaJsonString<'_>) -> Open<'c> {
+fn below_key<'c>(open: Open<'c>, name: AzaJsonText<'_>) -> Open<'c> {
     match open?.split_first()? {
         // Equal WTF-8 bytes are equal code units (the string's own equality), with no decoding.
         (AzaJsonPathStep::Key(key), rest) if key.bytes() == name.bytes() => Some(rest),
@@ -285,10 +285,10 @@ fn below_index(open: Open<'_>, at: usize) -> Open<'_> {
 /// explicit stack of pending pairs replaces recursion, and a member is found by name (the object's
 /// own index past its small-object threshold), so the walk is linear in the nodes it compares.
 fn same(a: &AzaJson<'_>, b: &AzaJson<'_>) -> bool {
-    let mut pending = alloc::vec![(a.clone(), b.clone())];
+    let mut pending = alloc::vec![(*a, *b)];
     while let Some((a, b)) = pending.pop() {
         match (&a, &b) {
-            (AzaJson::Number(x), AzaJson::Number(y)) if as_f64(x) == as_f64(y) => {}
+            (AzaJson::Number(x), AzaJson::Number(y)) if x.nearest() == y.nearest() => {}
             (AzaJson::Array(x), AzaJson::Array(y)) if x.len() == y.len() => {
                 pending.extend(x.iter().zip(y.iter()));
             }
@@ -337,13 +337,6 @@ fn type_bits(value: &AzaJson<'_>) -> u8 {
         AzaJson::Number(_) => NUMBER,
         // `undefined` exists only under the JavaScript leniency and is no JSON Schema type.
         AzaJson::Undefined => 0,
-    }
-}
-
-fn as_f64(number: &AzaJsonNumber<'_>) -> f64 {
-    match number {
-        AzaJsonNumber::Double(value) => *value,
-        AzaJsonNumber::Exact(text) => text.parse().unwrap_or(f64::NAN),
     }
 }
 

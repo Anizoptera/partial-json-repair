@@ -2,8 +2,8 @@
 
 use partial_json_repair::AzaJsonUnit;
 use partial_json_repair::{
-    AzaJson, AzaJsonParseFailure, AzaJsonParser, AzaJsonPathSegment, AzaJsonString,
-    AzaJsonSwitchableRepair, AzaJsonUtf16, find_json_span, parse, repair,
+    AzaJson, AzaJsonParseFailure, AzaJsonParser, AzaJsonPathSegment, AzaJsonSwitchableRepair,
+    AzaJsonText, AzaJsonUtf16, find_json_span, parse, repair,
 };
 
 #[test]
@@ -13,7 +13,7 @@ fn unchanged_native_text_and_values_keep_original_units() {
     let input = [0x22, 0xd800, 0x61, 0xdc00, 0x22];
     let input_utf16 = AzaJsonUtf16::new(&input);
     let result = parse(&input_utf16).expect("lossless native input");
-    let AzaJson::String(text @ AzaJsonString::Wtf8(_)) = result.value.root() else {
+    let AzaJson::String(text @ AzaJsonText::Wtf8(_)) = result.value.root() else {
         panic!("expected a string holding lone surrogates")
     };
     assert_eq!(text.code_units().collect::<Vec<_>>(), &input[1..4]);

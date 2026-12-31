@@ -2,17 +2,22 @@
 //! passed through a host map would already have lost repeated members.
 
 use partial_json_repair::{
-    AzaJsonDuplicateKeys, AzaJsonInput, AzaJsonParser, canonical_of, stringify,
+    AzaJsonDuplicateKeys, AzaJsonInput, AzaJsonNumbers, AzaJsonParser, canonical_of, stringify,
 };
 use std::io::{self, BufRead};
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let text = std::env::args().nth(1).ok_or("missing source")?;
     for duplicate_keys in [AzaJsonDuplicateKeys::Keep, AzaJsonDuplicateKeys::Resolve] {
-        for for_writing in [false, true] {
+        for (hint, for_writing, numbers) in [
+            ("none", false, AzaJsonNumbers::WHEN_READ),
+            ("for_writing", true, AzaJsonNumbers::WHEN_READ),
+            ("numbers", false, AzaJsonNumbers::WHILE_PARSING),
+        ] {
             let parser = AzaJsonParser {
                 duplicate_keys,
                 for_writing,
+                numbers,
                 ..AzaJsonParser::default()
             };
             for (form, input) in [
@@ -22,7 +27,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
                 let parsed = parser.parse(input).map_err(|error| format!("{error:?}"))?;
                 let output =
                     stringify(parsed.value.root()).map_err(|error| format!("{error:?}"))?;
-                println!("{form} {duplicate_keys:?} {for_writing} {}", output.text);
+                println!("{form} {duplicate_keys:?} {hint} {}", output.text);
             }
         }
     }

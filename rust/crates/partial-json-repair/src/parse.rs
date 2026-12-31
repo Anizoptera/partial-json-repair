@@ -51,6 +51,7 @@ pub use source::{AzaJsonChunk, AzaJsonInput, AzaJsonUtf16};
 pub(crate) use source::{Chunks, DroppedPlace, LineColumn, StreamInput, last_newline};
 #[cfg(feature = "std")]
 pub use threads::AzaJsonValueRun;
+pub(crate) use verbs::clean_bytes;
 pub use verbs::{find_json_span, parse, parse_many, repair};
 #[cfg(feature = "select")]
 pub(crate) use whole::StreamMatch;

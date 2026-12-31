@@ -83,7 +83,7 @@ export const SIDE_LABEL: Readonly<Record<Side, string>> = {
  * The readers of one saved ratio row (`baseline.json`, one run label's ids) as every view names and
  * sides them: the record's label (made unique by `labelsOf`) and side (`sideOf`). The History tab
  * once took "every id but `partial-json-repair`" as the rivals, so its Best rival on the Rust runner
- * was our own `parse_converted` at 10× and our copies of rival engines ranked as rivals. An id no
+ * was our own converting parse at 10× and our copies of rival engines ranked as rivals. An id no
  * record claims keeps its id, marked unregistered, and no side: unknown, so never counted as a rival.
  */
 export function savedReaders(

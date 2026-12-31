@@ -441,7 +441,7 @@ mod tests {
                 repairs += item.diagnostics.expect("requested report").repairs.len();
                 if let AzaJsonFragment::Data { text: piece, .. } = item.value {
                     assert!(piece.code_units().count() <= crate::units::FRAGMENT_UNITS);
-                    text.push_str(&piece.text().expect("valid UTF-16"));
+                    text.push_str(piece.as_str().expect("valid UTF-16"));
                 }
             }
             assert_eq!(

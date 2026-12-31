@@ -418,6 +418,13 @@ const DAMAGE: &[(&str, Damage)] = &[
     ("extra last closer", |d, t, i| {
         (i + 1 == t.len()).then(|| format!("{d}{}", &d[t[i].at..]))
     }),
+    // A writer that closes the list behind each item, and the same before the last closer.
+    ("list closed behind each item", |d, t, i| {
+        (i == 0).then(|| closed_behind_items(d, t, false)).flatten()
+    }),
+    ("list closed behind each item but the last", |d, t, i| {
+        (i == 0).then(|| closed_behind_items(d, t, true)).flatten()
+    }),
     // As a prompt template spells an object: at one place, and everywhere.
     ("doubled brace", |d, t, i| {
         let bytes = d.as_bytes();
@@ -456,6 +463,32 @@ const DAMAGE: &[(&str, Damage)] = &[
         (i == 0).then(|| format!("callback({d});"))
     }),
 ];
+
+/// `d` with the closer of its list behind each item, `but_the_last`: which has none.
+fn closed_behind_items(d: &str, t: &[Token], but_the_last: bool) -> Option<String> {
+    let mut depth = 0;
+    let mut commas = Vec::new();
+    for token in t {
+        depth += i32::from(token.role == Role::Open) - i32::from(token.role == Role::Close);
+        if depth == 1 && &d[token.at..token.end] == "," {
+            commas.push(token.at);
+        }
+    }
+    // Only a list or object behind the comma says that the list goes on.
+    let items = d.starts_with("[[") || d.starts_with("[{");
+    let all_open = |&at: &usize| d[at + 1..].trim_start().starts_with(['[', '{']);
+    (items && !commas.is_empty() && commas.iter().all(all_open)).then(|| {
+        let whole = if but_the_last {
+            &d[..t[t.len() - 1].at]
+        } else {
+            d
+        };
+        commas
+            .iter()
+            .rev()
+            .fold(whole.to_owned(), |text, &at| replaced(&text, at, at, "]"))
+    })
+}
 
 fn read(text: &str) -> Answer {
     serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"))
@@ -625,9 +658,12 @@ fn damage_at_every_site_returns_the_original() {
                     continue;
                 };
                 sites += 1;
-                let cut = kind == "missing last closers";
+                let cut = matches!(
+                    kind,
+                    "missing last closers" | "list closed behind each item but the last"
+                );
                 for (index, (call, run)) in calls.iter().enumerate() {
-                    if *call == "viewed stream" && kind == "list closed early" {
+                    if *call == "viewed stream" && kind.starts_with("list closed") {
                         right[index] += 1;
                         continue;
                     }

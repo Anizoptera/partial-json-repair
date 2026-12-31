@@ -7,7 +7,7 @@
 //! it deliberately.
 
 use partial_json_repair::{
-    AzaJson, AzaJsonDuplicateKeys, AzaJsonParser, AzaJsonString, canonical_of,
+    AzaJson, AzaJsonDuplicateKeys, AzaJsonParser, AzaJsonString, AzaJsonText, canonical_of,
 };
 
 /// Read with `Resolve`, the answer the TypeScript package gives; the default keeps repeats (below).
@@ -340,7 +340,7 @@ fn a_walk_from_the_end_costs_one_step_a_value() {
     let keys = |members: Vec<_>| -> Vec<String> {
         let named = members.into_iter();
         named
-            .map(|(key, value): (AzaJsonString<'_>, AzaJson<'_>)| format!("{key:?} {value:?}"))
+            .map(|(key, value): (AzaJsonText<'_>, AzaJson<'_>)| format!("{key:?} {value:?}"))
             .collect()
     };
     let mut forward = keys(object.members().skip(1).collect());

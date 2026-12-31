@@ -1,6 +1,6 @@
 //! Resolve explicit domain names without application defaults, coercion or truthy-value filtering.
 
-use crate::{AzaJson, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString, AzaJsonText};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
@@ -18,14 +18,15 @@ pub enum AzaJsonNormalizationLiteral<'a> {
 }
 
 impl AzaJsonNormalizationLiteral<'_> {
-    fn to_owned_value(&self) -> AzaJson<'static> {
+    fn to_owned_value(&self) -> AzaJsonDocument<'static> {
         // Returned readings own their data; the reusable declaration never lends output storage.
-        match self {
+        AzaJsonDocument::from(match self {
             Self::Null => AzaJson::Null,
             Self::Bool(value) => AzaJson::Bool(*value),
-            Self::Number(value) => AzaJson::Number(value.clone().into_owned()),
-            Self::String(value) => AzaJson::String(value.clone().into_owned()),
-        }
+            Self::Number(value) => AzaJson::Number(*value),
+            Self::String(value) => AzaJson::String(value.lend()),
+        })
+        .into_owned()
     }
 }
 
@@ -97,9 +98,9 @@ impl<'a> AzaJsonNormalizationLookup<'a> {
         Self { values }
     }
 
-    pub(super) fn read(&self, key: &AzaJsonString<'_>) -> Option<AzaJson<'static>> {
+    pub(super) fn read(&self, key: AzaJsonText<'_>) -> Option<AzaJsonDocument<'static>> {
         self.values
-            .get(key)
+            .get(&AzaJsonString::from(key))
             .map(AzaJsonNormalizationLiteral::to_owned_value)
     }
 }

@@ -50,7 +50,7 @@ fn item(input: &Item<'_>, out: &mut Vec<u8>) {
                 AzaJsonSourceFragment::Data { id, text } => {
                     out.push(FRAGMENT_DATA);
                     usize_field(*id, out);
-                    string(text, out);
+                    string(text.lend(), out);
                 }
                 AzaJsonSourceFragment::End {
                     id,

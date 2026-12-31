@@ -832,8 +832,7 @@ fn a_skipped_member_keeps_the_repairs_its_source_earned() {
             .repair(r#"{'a': 'b', 'c': 'd'}"#)
             .expect("repair skipped source")
             .value
-            .text()
-            .as_deref(),
+            .as_str(),
         Some(r#"{"a": "b", "c": "d"}"#)
     );
     let (value, repairs) = skipping_a(r#"{'a': 'b', 'c': 'd'}"#);
@@ -1126,7 +1125,7 @@ fn fragment_layout_loss_keeps_later_records() {
     ] {
         for item in stream.feed(chunk) {
             if let AzaJsonFragment::Data { text: piece, .. } = item.expect("fragment").value {
-                text.push_str(&piece.text().expect("ASCII"));
+                text.push_str(piece.as_str().expect("ASCII"));
             }
         }
     }
@@ -1188,7 +1187,7 @@ fn bounded_numeric_fragments_preserve_later_records_at_every_split() {
                 .iter()
                 .filter_map(|fragment| match fragment {
                     AzaJsonFragment::Data { text, .. } => {
-                        Some(text.text().expect("numeric spelling").into_owned())
+                        Some(text.as_str().expect("numeric spelling").to_owned())
                     }
                     _ => None,
                 })
@@ -1418,7 +1417,7 @@ fn source_radix_tokens_keep_spelling_and_kind_at_every_split() {
                 .iter()
                 .filter_map(|fragment| match fragment {
                     partial_json_repair::AzaJsonSourceFragment::Data { text, .. } => {
-                        Some(text.text().expect("ASCII source"))
+                        Some(text.as_str().expect("ASCII source"))
                     }
                     _ => None,
                 })
@@ -1456,7 +1455,7 @@ fn selected_root_source_survives_candidacy_waits() {
             for item in stream.end() {
                 match item.expect("source recovery").value {
                     partial_json_repair::AzaJsonSourceFragment::Data { text: piece, .. } => {
-                        text.push_str(&piece.text().expect("ASCII"))
+                        text.push_str(piece.as_str().expect("ASCII"))
                     }
                     partial_json_repair::AzaJsonSourceFragment::End { complete, .. } => {
                         ended = complete
@@ -1536,7 +1535,7 @@ fn source_root_literal_releases_before_a_later_container() {
                 if let partial_json_repair::AzaJsonSourceFragment::Data { text: piece, .. } =
                     success.value
                 {
-                    text.push_str(&piece.text().expect("ASCII"));
+                    text.push_str(piece.as_str().expect("ASCII"));
                 }
             }
             Err(failed) => {
@@ -1701,7 +1700,7 @@ fn source_literal_abbreviation_closes_as_a_cut_literal_at_every_split() {
             .iter()
             .filter_map(|fragment| match fragment {
                 partial_json_repair::AzaJsonSourceFragment::Data { text, .. } => {
-                    Some(text.text().expect("ASCII spelling"))
+                    Some(text.as_str().expect("ASCII spelling"))
                 }
                 _ => None,
             })

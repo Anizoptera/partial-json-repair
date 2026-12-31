@@ -169,7 +169,7 @@ fn compare(
                 .map(|v| {
                     if read {
                         let text = v.value.last_leaf().and_then(|leaf| leaf.text());
-                        let walked = crate::jobs::newest_text(v.value.clone());
+                        let walked = crate::jobs::newest_text(v.value);
                         if text != walked {
                             return json!({"lastText": text, "byChildren": walked});
                         }
@@ -178,8 +178,7 @@ fn compare(
                     if schema.is_none() {
                         return pair(canonical_of(&v.value), cut);
                     }
-                    SCHEMA_READING
-                        .with(|r| node(OPTIONS.project_partial(r, v.value.clone(), cut).root()))
+                    SCHEMA_READING.with(|r| node(OPTIONS.project_partial(r, v.value, cut).root()))
                 })
         };
         let fed = items.len() - before;

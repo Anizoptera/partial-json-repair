@@ -200,7 +200,7 @@ pub type AzaJsonNormalizationJsonReport =
 /// An imported reader prevents ordinary normalization from retaining the decoder.
 #[derive(Clone, Copy)]
 pub struct AzaJsonNormalizationJson {
-    pub(crate) read: fn(&AzaJsonString<'_>, bool) -> JsonReading,
+    pub(crate) read: fn(crate::AzaJsonText<'_>, bool) -> JsonReading,
 }
 
 // Keep the rare failure's recovery and location payload off the reader's successful return path.
@@ -245,7 +245,7 @@ impl<'a> From<AzaJson<'a>> for AzaJsonNormalizationReading<'a> {
 /// Borrowed like the outcome readings below; a view copies cheaply, so this only spares a clone.
 impl<'a> From<&AzaJson<'a>> for AzaJsonNormalizationReading<'a> {
     fn from(value: &AzaJson<'a>) -> Self {
-        value.clone().into()
+        (*value).into()
     }
 }
 

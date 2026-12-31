@@ -9,8 +9,7 @@
 //! the earlier one in place where it resolves them) and a cut string's
 //! `cut_suffix`.
 
-use crate::value::{AzaJson, AzaJsonDocument, AzaJsonString};
-use alloc::borrow::Cow;
+use crate::value::{AzaJson, AzaJsonDocument, AzaJsonString, AzaJsonText};
 use alloc::vec::Vec;
 
 /// The open root of a stream, borrowed from the parser. See the module documentation.
@@ -82,7 +81,7 @@ impl<'s> StillOpen<'s> {
         )
     }
 
-    fn text(self, text: AzaJsonString<'s>, pending: usize) -> AzaJsonOpenNode<'s> {
+    fn text(self, text: AzaJsonText<'s>, pending: usize) -> AzaJsonOpenNode<'s> {
         let suffix = self.suffix.bytes();
         // A suffix that joined the half of a character before it stands in the text.
         let split = |bytes: &[u8]| {
@@ -90,15 +89,14 @@ impl<'s> StillOpen<'s> {
             (own - pending.min(own), own, own < bytes.len())
         };
         let (prefix, pending, whole) = match text {
-            AzaJsonString::Text(Cow::Borrowed(text)) => {
+            AzaJsonText::Text(text) => {
                 let (mut to, own, whole) = split(text.as_bytes());
                 while !text.is_char_boundary(to) {
                     to -= 1;
                 }
-                let part = |text| AzaJsonString::Text(Cow::Borrowed(text));
-                (part(&text[..to]), part(&text[to..own]), whole)
+                (text[..to].into(), text[to..own].into(), whole)
             }
-            text => (text, AzaJsonString::EMPTY, false),
+            AzaJsonText::Wtf8(_) => (text, AzaJsonText::EMPTY, false),
         };
         AzaJsonOpenNode::Text {
             prefix,
@@ -106,7 +104,7 @@ impl<'s> StillOpen<'s> {
             suffix: if whole {
                 self.suffix.lend()
             } else {
-                AzaJsonString::EMPTY
+                AzaJsonText::EMPTY
             },
         }
     }
@@ -121,13 +119,13 @@ pub enum AzaJsonOpenNode<'v> {
     /// `cut_suffix` applies). The value is all three joined. Each borrows the parser where it can.
     Text {
         /// Decoded content that later input cannot change.
-        prefix: AzaJsonString<'v>,
+        prefix: AzaJsonText<'v>,
         /// Received text still being judged (a line break, comma, closer or other quote that may
         /// yet end the string), shown as the most likely reading; later input may revise it, so a
         /// display can mark it as unsettled.
-        pending: AzaJsonString<'v>,
+        pending: AzaJsonText<'v>,
         /// The caller's `cut_suffix` when this string is the cut, else empty.
-        suffix: AzaJsonString<'v>,
+        suffix: AzaJsonText<'v>,
     },
     /// An array still being written.
     Array(AzaJsonOpenArray<'v>),
@@ -196,12 +194,12 @@ impl AzaJsonOpenNode<'_> {
     #[must_use]
     pub fn to_owned(&self) -> AzaJsonDocument<'static> {
         match self {
-            Self::Done(value) => owned(value.clone()),
+            Self::Done(value) => owned(*value),
             Self::Text {
                 prefix,
                 pending,
                 suffix,
-            } => AzaJsonDocument::from(AzaJson::String(joined(prefix, pending, suffix))),
+            } => joined(*prefix, *pending, *suffix).into(),
             Self::Array(array) => owned(AzaJson::Array(array.0)),
             Self::Object(object) => owned(AzaJson::Object(object.0)),
         }
@@ -254,7 +252,7 @@ impl<'v> AzaJsonOpenObject<'v> {
 
     /// Members in order. A member being written comes last; where the stream resolves repeated
     /// keys (`AzaJsonDuplicateKeys::Resolve`) it takes an earlier duplicate's position instead.
-    pub fn iter(&self) -> impl Iterator<Item = (AzaJsonString<'v>, AzaJsonOpenNode<'v>)> + 'v {
+    pub fn iter(&self) -> impl Iterator<Item = (AzaJsonText<'v>, AzaJsonOpenNode<'v>)> + 'v {
         let Self(object, open) = *self;
         let (len, members) = (object.len(), object.members().enumerate());
         members.map(move |(at, (key, value))| {
@@ -268,22 +266,22 @@ impl<'v> AzaJsonOpenObject<'v> {
 
 /// `prefix` then `suffix`, keeping lone surrogates: text stays text, units stay units.
 fn joined(
-    prefix: &AzaJsonString<'_>,
-    pending: &AzaJsonString<'_>,
-    suffix: &AzaJsonString<'_>,
+    prefix: AzaJsonText<'_>,
+    pending: AzaJsonText<'_>,
+    suffix: AzaJsonText<'_>,
 ) -> AzaJsonString<'static> {
     if pending.is_empty() {
         return joined_pair(prefix, suffix);
     }
-    joined_pair(&joined_pair(prefix, pending), suffix)
+    joined_pair(joined_pair(prefix, pending).lend(), suffix)
 }
 
-fn joined_pair(prefix: &AzaJsonString<'_>, suffix: &AzaJsonString<'_>) -> AzaJsonString<'static> {
+fn joined_pair(prefix: AzaJsonText<'_>, suffix: AzaJsonText<'_>) -> AzaJsonString<'static> {
     if suffix.is_empty() {
-        return prefix.clone().into_owned();
+        return prefix.into_owned();
     }
     match (prefix, suffix) {
-        (AzaJsonString::Text(text), AzaJsonString::Text(suffix)) => {
+        (AzaJsonText::Text(text), AzaJsonText::Text(suffix)) => {
             let mut out = alloc::string::String::with_capacity(text.len() + suffix.len());
             out.push_str(text);
             out.push_str(suffix);

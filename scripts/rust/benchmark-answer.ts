@@ -18,6 +18,18 @@ export type BenchAnswer = {
   query?: string;
 };
 
+/** Calls whose answer is all that `parse` tells: the value and whether it is complete. */
+const WHOLE_PARSE: ReadonlySet<string> = new Set([
+  "ours",
+  "ours-str",
+  "ours-walked",
+  "ours-each",
+  "ours-gather",
+  "ours-converted",
+  "ours-converted-walked",
+  "ours-converted-each",
+]);
+
 // Pinned file targets come from the original bytes. Preserve exact tags
 // on ordinary recovery, and compare the other engines' emitted digits.
 export function matchesFile(answer: BenchAnswer, value: unknown) {
@@ -32,7 +44,7 @@ export function matchesFile(answer: BenchAnswer, value: unknown) {
   )
     return undefined;
   if (subject === "ours-repair") return matchesRecord(answer, { ok: true, value, complete: true });
-  if ((subject === "ours" || subject === "ours-str") && !buildVariant(spec)) {
+  if (WHOLE_PARSE.has(subject) && !buildVariant(spec)) {
     const target = { ok: true, value, complete: true };
     // Two shortest decimals can denote the same double. Compare numbers
     // as values, retaining canonical markers for out-of-range integers.
@@ -85,12 +97,7 @@ export function matchesRecord(answer: BenchAnswer, expected?: object) {
       ? answer.actual === canonical(target)
       : isDeepStrictEqual(digits(answer.actual), target);
   }
-  const decode = (text: string) =>
-    sourceData(text, {
-      exact: false,
-      nullPrototype: false,
-      converted: subject === "ours-converted",
-    });
+  const decode = (text: string) => sourceData(text, { exact: false, nullPrototype: false });
   if (subject === "ours-write-sorted") {
     if (answer.expected === null) throw new Error("Missing sorted text for " + spec);
     const target = decode(answer.expected);
@@ -197,7 +204,6 @@ export async function benchmarkAnswers(
     env: dir === undefined ? process.env : { ...process.env, BENCH_FILES: dir },
   });
   let fixture: string | undefined;
-  let converted = false;
   let value: unknown;
   const checkQuery = queryJudge((text, target) => {
     try {
@@ -222,12 +228,10 @@ export async function benchmarkAnswers(
           !String(answer.job).endsWith(":" + answer.fixture)
         )
           throw new Error("Benchmark source does not match job " + String(answer.job));
-        const converts = subjectOf(String(answer.job)) === "ours-converted";
-        if (fixture !== answer.fixture || converted !== converts) {
+        if (fixture !== answer.fixture) {
           fixture = answer.fixture;
-          converted = converts;
           const text = await Bun.file(dir + "/" + fixture.slice(5) + ".json").text();
-          value = sourceData(text, { exact: false, nullPrototype: false, converted });
+          value = sourceData(text, { exact: false, nullPrototype: false });
         }
         if ("hits" in answer) {
           const result = checkQuery(answer, value);

@@ -693,6 +693,11 @@ impl AzaJsonEncoding {
     /// and its mark is stripped as a repair.
     #[must_use]
     pub(crate) fn declared_by(bytes: &[u8]) -> Option<Self> {
+        // The first byte of each mark. No JSON text and no UTF-8 begins with one, and four comparisons take
+        // longer than the shortest documents do.
+        if !matches!(bytes.first(), Some(0 | 0xFE | 0xFF)) {
+            return None;
+        }
         Self::MARKS
             .iter()
             .find_map(|(mark, encoding)| bytes.starts_with(mark).then_some(*encoding))

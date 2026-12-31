@@ -106,6 +106,13 @@ const UNCHECKED_CASES = [
   "file/canada",
 ];
 
+/** Parsed and then every value used, the whole job of a caller, in the ways ours offers: numbers converted
+ * when read or while parsing, the values met by calls of the caller's own or by `walk`. One set of rivals
+ * judges all of them. */
+const WALKS_ALL = ["ours-walked", "ours-converted-walked", "ours-each", "ours-converted-each"];
+/** With them the call that makes no document. */
+const USES_ALL = [...WALKS_ALL, "ours-gather"];
+
 const ROWS: string[] = [
   // R9 whole tree and R6 small payloads (the /1024 rows), clean input, beside the leading rival;
   // plus input shapes that reach other paths: number parsing, the iterative walk, the string
@@ -114,8 +121,7 @@ const ROWS: string[] = [
   // Escapes at places no processor learns, as in every long text read once.
   ...each(["ours", "ours-repair"], ["transcript/4194304"]),
   ...fed(["ours-text-stream"], ["transcript/4194304"]),
-  // String-root crossover sweep (`jobs::cases` `sroot`): `parse_converted` borrows a root spelled
-  // without escapes and reads any other into a document.
+  // A lone string at growing sizes (`jobs::cases` `sroot`): where a fixed cost of setting up shows.
   ...each(
     ["ours-converted"],
     [64, 128, 192, 256, 384, 512, 1024].flatMap((n) => [
@@ -208,7 +214,7 @@ const ROWS: string[] = [
   // (`bench-files.ts`), each a different shape (canada number-dense, citm wide objects, twitter
   // Unicode, golang_source deep, lottie mixed, github_events small records, book tiny).
   ...each(
-    ["ours", "ours-converted"],
+    ["ours", "ours-converted", ...USES_ALL],
     ["book", "canada", "citm_catalog", "twitter", "github_events", "golang_source", "lottie"].map(
       (stem) => `file/${stem}`,
     ),
@@ -221,7 +227,7 @@ const ROWS: string[] = [
   // meshes; small log records), so a lever on that operation is judged where it dominates. A
   // general document mixes operations and judges no lever (`rust/AGENTS.md`).
   ...each(
-    ["ours", "ours-converted"],
+    ["ours", "ours-converted", ...USES_ALL],
     [
       "jiter-floats_array",
       "jiter-doubles_array",
@@ -667,6 +673,7 @@ const PARSES = [
 // repair that loses a record, or fills a type the input never spelled, answers differently).
 const COUNTED = new Set([
   "ours-iter",
+  ...USES_ALL,
   "ours-sel-opt-locations",
   "ours-sel-opt-resolve",
   "ours-sel-opt-drop-dangerous",
@@ -782,22 +789,20 @@ const weightOf = (spec: string) => {
   );
   return job * (FOUNDATIONAL.has(subject) ? 5 : 1) * (PERCEPTIBLE.has(subject) ? 2 : 1);
 };
+/** Every parser that converts numbers while it parses and whose whole value a walk can use. */
+const WALKED_BY = [...CRATES, "tinyjson", ...NATIVE_CRATES];
 const RIVALS: Record<string, string[]> = {
   "ours-skip": CRATES.map((name) => name + "-skip"),
   "ours-iter": CRATES.map((name) => name + "-iter"),
   ours: PARSES,
-  // The converting delivery of our parse (numbers converted at parse): every converting strict parser judges it, since they left the
-  // lazy-number `ours` rows (`rivalsOf`).
-  "ours-converted": [
-    "sonic-rs",
-    "simd-json",
-    "serde_json",
-    "jiter",
-    "struson",
-    "tinyjson",
-    "yyjson",
-    "yyjson-fast",
-    "simdjson",
+  // The parse that converts numbers as it goes: every strict parser that does so judges it, since they
+  // left the rows of `ours`, whose numbers stay text until read (`rivalsOf`).
+  "ours-converted": [...WALKED_BY, "yyjson-fast"],
+  ...Object.fromEntries(WALKS_ALL.map((ours) => [ours, WALKED_BY.map((name) => name + "-walked")])),
+  // Whoever keeps no document is judged by everyone who gets the values used, with a document or without.
+  "ours-gather": [
+    ...["sonic-rs", "serde_json", "jiter", "simdjson"].map((name) => name + "-gather"),
+    ...WALKED_BY.map((name) => name + "-walked"),
   ],
   // Unchecked rows (`&str` in, UTF-8 proven by the type): judged only against unchecked rivals.
   "ours-str": ["sonic-rs-str", "serde_json-str"],
@@ -1418,6 +1423,7 @@ const RIVAL_OUTPUT: Record<string, Output> = {
   "deser-incomplete-typed-reparse": "typed-partial",
   "jsonrepair-rs": "text",
   "llm_json-repair": "text",
+  "tinyjson-walked": "values",
   "sonic-rs-write": "text",
   "serde_json-exact-ap": "tree",
   "sonic-rs-exact-ap": "tree",
@@ -1977,7 +1983,7 @@ const cacheFile = `${process.env.TMPDIR ?? "/tmp"}/pjr-insn-cache`;
 // Clock-checked and exact-count loops have different overhead on every call.
 type CountKey = `${"snapshot6" | "rival11"}|${string}`;
 type Cache = Record<CountKey, Count> &
-  Record<`answers2|${CountKey}`, boolean> &
+  Record<`answers|${string}|${CountKey}`, boolean> &
   Record<`absent|${CountKey}`, true> &
   Record<`census|${string}`, Counts> &
   Record<`recovery|${string}`, number | null>;
@@ -2014,6 +2020,21 @@ const keyOf = (spec: string, side: "A" | "B"): CountKey | undefined => {
   }
   return keys[side] === undefined ? undefined : `snapshot6|${keys[side]}|${spec}`;
 };
+
+// A verdict depends on the judge as much as on the build. Without its source in the key, a
+// corrected judge would go on reporting the verdict of the old one.
+const judge = await (async () => {
+  const files = [
+    ...new Bun.Glob("scripts/rust/{benchmark-answer,damaged-benchmark,source-*}.ts").scanSync(repo),
+    "scripts/corpus/canonical.ts",
+    "src/exact-number.ts",
+  ].toSorted();
+  const hasher = new Bun.CryptoHasher("sha256");
+  const bodies = await Promise.all(files.map((file) => Bun.file(`${repo}/${file}`).text()));
+  for (const [i, file] of files.entries()) hasher.update(`${file}\0`).update(bodies[i] ?? "");
+  return hasher.digest("hex").slice(0, 16);
+})();
+const verdictKey = (key: CountKey) => `answers|${judge}|${key}` as const;
 
 const scratch = readOnly ? "" : (await $`mktemp -d -t pjr-insn`.text()).trim();
 // Builds use STABLE paths. Cargo's shared build-dir is keyed by workspace path, so building from a
@@ -2125,7 +2146,7 @@ try {
     if (row.ok !== true || row.sourceMatch === false) return row;
     const key = lean ? undefined : keyOf(spec, side);
     const live = deliveries.get(`${side}|${spec}`);
-    const verdict = live ?? (key === undefined ? undefined : cache.get(`answers2|${key}`));
+    const verdict = live ?? (key === undefined ? undefined : cache.get(verdictKey(key)));
     if (typeof verdict === "boolean") return { ...row, sourceMatch: verdict };
     if (subjectOf(spec) === "ours-reported" && row.sourceMatch === true)
       return { ...row, sourceMatch: undefined };
@@ -2678,7 +2699,7 @@ try {
     )
       continue;
     const key = keyOf(spec, side);
-    const prior = key === undefined ? undefined : cache.get(`answers2|${key}`);
+    const prior = key === undefined ? undefined : cache.get(verdictKey(key));
     if (readOnly || prior !== undefined) continue;
     const variant = buildVariant(spec);
     const id = `${side}|${variant}`;
@@ -2700,7 +2721,7 @@ try {
       if (verdict === undefined) continue;
       deliveries.set(`${side}|${spec}`, verdict);
       const key = keyOf(spec, side);
-      if (key !== undefined) cache.put(`answers2|${key}`, verdict);
+      if (key !== undefined) cache.put(verdictKey(key), verdict);
     }
     cache.publish();
   }

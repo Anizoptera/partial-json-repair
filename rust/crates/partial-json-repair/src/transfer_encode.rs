@@ -76,7 +76,7 @@ fn named(key: &Key<'_>) -> bool {
     let Key::Name(key) = key else {
         return false;
     };
-    let Some(text) = key.text() else {
+    let Some(text) = key.as_str() else {
         return true;
     };
     !text
@@ -110,7 +110,7 @@ fn plan(before: Option<AzaJson<'_>>, after: AzaJson<'_>, writer: &mut Writer) {
         if let Some(previous) = previous {
             match (&previous.value, &node.value) {
                 (AzaJson::String(old), AzaJson::String(text)) => {
-                    writer.text(&new.path(at), old, text);
+                    writer.text(&new.path(at), *old, *text);
                     continue;
                 }
                 (AzaJson::Array(old), AzaJson::Array(items)) => {

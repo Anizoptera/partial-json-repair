@@ -57,7 +57,7 @@ fn aliases_merge_wrappers_and_preserve_undefined_and_empty_values() {
     assert_eq!(object.get("nil"), Some(AzaJson::Null));
     assert!(object.get("missing").is_none());
     assert!(matches!(
-        normalize(&Rule::default(), &AzaJson::Undefined)
+        normalize(&Rule::default(), AzaJson::Undefined)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
@@ -171,14 +171,12 @@ fn deep_borrowed_rule_and_owned_output_have_no_recursive_lifetime_work() {
         nested.close();
     }
     let nested = nested.finish().expect("nested arrays");
-    let source = nested.root().clone();
-    let output = normalize(&RULE, &source);
+    let source = nested.root();
+    let output = normalize(&RULE, source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
-    drop(output);
-    drop(source);
 }
 
 #[test]
@@ -375,7 +373,7 @@ fn unrepresentable_pending_array_positions_do_not_panic_or_erase_other_values() 
     let output = normalize(
         &rule,
         Reading {
-            value: Some(value.clone()),
+            value: Some(value),
             cut: None,
             pending: Some(&pending),
         },
@@ -384,7 +382,7 @@ fn unrepresentable_pending_array_positions_do_not_panic_or_erase_other_values() 
         panic!("array expected")
     };
     assert_eq!(values.len(), 1);
-    assert_eq!(values.get(0), Some(value.clone()));
+    assert_eq!(values.get(0), Some(value));
     assert!(
         output.changes.iter().any(
             |item| item.path == [Step::Index(usize::MAX)] && item.kind == Change::ArrayCapacity
@@ -412,10 +410,10 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
         "", " ", "0x", "+", ".", "1/3", "1__0", "1_", "NaN", "1e", "1,234", "\u{85}1",
     ] {
         let source = AzaJson::String(text.into());
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert_eq!(
             output.value.as_ref().map(AzaJsonDocument::root),
-            Some(source.clone())
+            Some(source)
         );
         assert!(
             output
@@ -437,7 +435,7 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
         ("\u{feff}+2 ", 2.0),
     ] {
         let source = AzaJson::String(text.into());
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert_eq!(
             output.value.as_ref().map(AzaJsonDocument::root),
             Some(AzaJson::Number(AzaJsonNumber::Double(expected))),
@@ -458,9 +456,9 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
         ("0x20000000000001", "9007199254740993"),
     ] {
         let source = AzaJson::String(text.into());
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert!(
-            matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(AzaJsonNumber::Exact(value))) if value == expected)
+            matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(AzaJsonNumber::Exact(value))) if value.as_str() == expected)
         );
     }
     for (text, negative) in [("0e9999", false), ("-0e-9999", true)] {
@@ -469,7 +467,7 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
             matches!(recovered.value.root(), AzaJson::Number(AzaJsonNumber::Double(value)) if value == 0.0 && value.is_sign_negative() == negative)
         );
         let source = AzaJson::String(text.into());
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert!(
             matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(AzaJsonNumber::Double(value))) if value == 0.0 && value.is_sign_negative() == negative)
         );
@@ -480,11 +478,11 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
         ..Rule::default()
     };
     assert_eq!(
-        normalize(&atomic, &source)
+        normalize(&atomic, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     let text = Rule {
         kind: Kind::Convert(&[Convert::String]),
@@ -508,18 +506,18 @@ fn scalar_conversions_preserve_failed_sources_and_exact_numeric_spelling() {
 
 #[test]
 fn text_cleanup_preserves_surrogates_javascript_whitespace_and_pending_numeric_strings() {
-    use partial_json_repair::AzaJsonNormalizationConversion as Convert;
+    use partial_json_repair::{AzaJsonNormalizationConversion as Convert, AzaJsonString};
     let cleanup = Rule {
         kind: Kind::Convert(&[Convert::Trim, Convert::Lowercase]),
         ..Rule::default()
     };
-    let source =
-        AzaJson::String(vec![0xfeff, 0x039f, 0x03a3, 0xd800, 0x039f, 0x03a3, 0xfeff].into());
-    let output = normalize(&cleanup, &source);
+    let source = AzaJsonString::from(vec![0xfeff, 0x039f, 0x03a3, 0xd800, 0x039f, 0x03a3, 0xfeff]);
+    let source = AzaJson::String(source.lend());
+    let output = normalize(&cleanup, source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
         Some(AzaJson::String(
-            vec![0x03bf, 0x03c2, 0xd800, 0x03bf, 0x03c2].into()
+            AzaJsonString::from(vec![0x03bf, 0x03c2, 0xd800, 0x03bf, 0x03c2]).lend()
         ))
     );
     let source = AzaJson::String("\u{0085} A\u{0085}".into());
@@ -528,11 +526,11 @@ fn text_cleanup_preserves_surrogates_javascript_whitespace_and_pending_numeric_s
         ..Rule::default()
     };
     assert_eq!(
-        normalize(&trim, &source)
+        normalize(&trim, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     let number = Rule {
         kind: Kind::Convert(&[Convert::Number]),
@@ -696,7 +694,7 @@ fn means_preserve_exact_inputs_and_extreme_finite_values_without_rounding_them()
         let source_document =
             AzaJsonDocument::array([AzaJson::Number(Number::Exact((*text).into()))]);
         let source = source_document.root();
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         if let Some(expected) = expected {
             assert!(
                 matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(Number::Double(value))) if value.to_bits() == expected.to_bits()),
@@ -705,7 +703,7 @@ fn means_preserve_exact_inputs_and_extreme_finite_values_without_rounding_them()
         } else {
             assert_eq!(
                 output.value.as_ref().map(AzaJsonDocument::root),
-                Some(source.clone()),
+                Some(source),
                 "{text}"
             );
             assert!(
@@ -730,7 +728,7 @@ fn means_preserve_exact_inputs_and_extreme_finite_values_without_rounding_them()
         );
         let source = source_document.root();
         assert_eq!(
-            normalize(&rule, &source)
+            normalize(&rule, source)
                 .value
                 .as_ref()
                 .map(AzaJsonDocument::root),
@@ -739,10 +737,10 @@ fn means_preserve_exact_inputs_and_extreme_finite_values_without_rounding_them()
     }
     let empty_document = AzaJsonDocument::array([]);
     let empty = empty_document.root();
-    let output = normalize(&rule, &empty);
+    let output = normalize(&rule, empty);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(empty.clone())
+        Some(empty)
     );
     assert!(
         output
@@ -836,7 +834,7 @@ fn collections_reindex_accepted_completion_and_average_available_contributors() 
     );
     assert!(output.pending.is_empty());
     let absent = AzaJson::Bool(false);
-    let output = normalize(&rule, &absent);
+    let output = normalize(&rule, absent);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
         Some(AzaJsonDocument::array([]).root())
@@ -878,7 +876,7 @@ fn rounding_matches_javascript_ties_and_retains_negative_zero() {
                 ..Rule::default()
             };
             let source = AzaJson::Number(Number::Double(input));
-            let output = normalize(&rule, &source);
+            let output = normalize(&rule, source);
             assert!(
                 matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(Number::Double(value))) if value.to_bits() == expected.to_bits()),
                 "input {input}, expected {expected}"

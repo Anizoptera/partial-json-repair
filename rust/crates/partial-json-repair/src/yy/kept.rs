@@ -80,18 +80,46 @@ pub(super) enum Noting<'a> {
     /// Where the last one ends, nothing while there is none.
     LastEnd(&'a mut usize),
     Edits(&'a mut Changes),
+    /// For a text its caller gets back as it was if it proves damaged.
+    Originals(&'a mut Originals),
+}
+
+/// What stood in a text where its escapes were taken out: nothing else changes in clean text.
+#[derive(Default)]
+pub(super) struct Originals {
+    bytes: Vec<u8>,
+    /// Where each stretch of them starts in the text, and how long it is.
+    places: Vec<(usize, usize)>,
+}
+
+impl Originals {
+    /// Keeps the string that goes on at `from`, up to its end.
+    pub(super) fn keep(&mut self, text: &[u8], from: usize) {
+        let end = super::end_of_string(text, from).unwrap_or(text.len());
+        self.bytes.extend_from_slice(&text[from..end]);
+        self.places.push((from, end - from));
+    }
+
+    pub(super) fn put_back(&self, text: &mut [u8]) {
+        let mut bytes = &self.bytes[..];
+        for &(from, len) in &self.places {
+            let (original, behind) = bytes.split_at(len);
+            text[from..from + len].copy_from_slice(original);
+            bytes = behind;
+        }
+    }
 }
 
 impl Noting<'_> {
     #[inline(always)]
     pub(super) fn is_wanted(&self) -> bool {
-        !matches!(self, Self::Nothing)
+        !matches!(self, Self::Nothing | Self::Originals(_))
     }
 
     #[inline(always)]
     pub(super) fn note(&mut self, from: usize, to: usize, becomes: Becomes) {
         match self {
-            Self::Nothing => {}
+            Self::Nothing | Self::Originals(_) => {}
             Self::LastEnd(end) => **end = to,
             Self::Edits(changes) => changes.note(from, to, becomes),
         }

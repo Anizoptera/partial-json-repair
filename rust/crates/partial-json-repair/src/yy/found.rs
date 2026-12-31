@@ -163,9 +163,10 @@ impl<'a> Found<'a> {
     /// string written without escapes. The document does not know where any other value ends.
     pub(crate) fn span(&self, hit: &Hit) -> Option<(usize, usize)> {
         let doc = &self.docs[hit.doc];
-        let start = doc.vals[hit.at].payload as usize;
-        match doc.kind(hit.at) {
-            Kind::Number => Some((start, start + doc.bytes(hit.at).len())),
+        let val = doc.vals[hit.at].as_text();
+        let start = val.payload as usize;
+        match val.kind() {
+            Kind::Number => Some((start, start + val.len())),
             Kind::Str => {
                 let (body, end) = (doc.bytes(hit.at), start + doc.bytes(hit.at).len());
                 (self.input.get(start..end) == Some(body) && self.input.get(end) == Some(&b'"'))

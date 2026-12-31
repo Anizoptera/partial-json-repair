@@ -11,7 +11,7 @@ use crate::json_number_syntax::plain_number;
 use crate::number;
 use crate::report::{AzaJsonPathStep, AzaJsonSourcePath, AzaJsonSwitchableRepair};
 use crate::schema::AzaJsonFit;
-use crate::value::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonString, AzaJsonText};
 use alloc::vec::Vec;
 
 /// Which `schema-*` kinds to apply, read once from the parser's switches.
@@ -61,7 +61,7 @@ impl AzaJsonSchema {
     /// before the step is added: entries leave the stack in preorder, siblings in order. A container
     /// pushes its `Close` below its members, so the emitted value closes where the source did.
     fn fit_pass<'a>(
-        &self,
+        &'a self,
         value: AzaJson<'a>,
         how: Fitting,
         walk: &mut super::walk::Walk<'_>,
@@ -78,30 +78,33 @@ impl AzaJsonSchema {
                 continue;
             };
             if let (Some(out), Some(key)) = (out.as_deref_mut(), key) {
-                out.key(key);
+                out.key(key.into());
             }
             path.truncate(depth);
             path.extend(step);
             let Some(node) = node else {
                 if let Some(out) = out.as_deref_mut() {
-                    out.value(value.clone());
+                    out.value(value);
                 }
                 continue;
             };
             // Union branches are chosen by what the value fits after these same repairs.
-            let members = walk.members(node, value.clone(), None);
+            let members = walk.members(node, value, None);
             let depth = path.len();
             match &value {
                 AzaJson::String(text) => {
                     let cast = how
                         .number_cast
-                        .then(|| self.cast(&members, text, how.exact_numbers))
+                        .then(|| self.cast(&members, *text, how.exact_numbers))
                         .flatten();
                     if cast.is_some() {
                         fits.push(fit(SchemaNumberCast, &path, None));
                     }
                     if let Some(out) = out.as_deref_mut() {
-                        out.value(cast.map_or_else(|| value.clone(), AzaJson::Number));
+                        match cast {
+                            Some(number) => out.document(number),
+                            None => out.value(value),
+                        }
                     }
                 }
                 AzaJson::Object(object) => {
@@ -131,7 +134,7 @@ impl AzaJsonSchema {
                     let undeclared = entries.clone().any(|(key, _)| {
                         !declared.iter().any(|(name, _)| key.bytes() == name.bytes())
                     });
-                    let mut kept: Vec<(AzaJsonString<'a>, AzaJson<'a>)> =
+                    let mut kept: Vec<(AzaJsonText<'a>, AzaJson<'a>)> =
                         Vec::with_capacity(entries.len());
                     if undeclared && (how.key_alias || how.key_typo || how.extra_key) {
                         // An exact key always beats an alias: a field the input already spelled
@@ -146,9 +149,9 @@ impl AzaJsonSchema {
                             if declared.iter().any(|(name, _)| key.bytes() == name.bytes()) {
                                 kept.push((key, member));
                             } else if let Some((target, kind)) =
-                                alias(&key, &declared, &spelled, how)
+                                alias(key, &declared, &spelled, how)
                             {
-                                fits.push(fit(kind, &path, Some(target)));
+                                fits.push(fit(kind, &path, Some(target.lend())));
                                 // Two aliases of one field resolve like duplicate keys: the
                                 // first position, the last value. Only an alias can collide,
                                 // since the source keys are already distinct.
@@ -157,22 +160,16 @@ impl AzaJsonSchema {
                                     .find(|(name, _)| name.bytes() == target.bytes())
                                 {
                                     Some(slot) => slot.1 = member,
-                                    None => kept.push((target.clone(), member)),
+                                    None => kept.push((target.lend(), member)),
                                 }
                             } else if how.extra_key && closed {
-                                fits.push(fit(SchemaExtraKey, &path, Some(&key)));
+                                fits.push(fit(SchemaExtraKey, &path, Some(key)));
                             } else {
                                 kept.push((key, member));
                             }
                         }
                     } else {
-                        // Mapped so each key reborrows for `kept`, which also holds schema names; extending with
-                        // `entries` directly fails to shorten the lifetime.
-                        #[expect(
-                            clippy::map_identity,
-                            reason = "the closure is the lifetime coercion"
-                        )]
-                        kept.extend(entries.map(|(key, member)| (key, member)));
+                        kept.extend(entries);
                     }
                     if let Some(out) = out.as_deref_mut() {
                         out.open_as(true, object.null_prototype(), true);
@@ -183,8 +180,8 @@ impl AzaJsonSchema {
                             .iter()
                             .find(|(name, _)| key.bytes() == name.bytes())
                             .map_or(rest, |(_, at)| *at);
-                        let step = AzaJsonPathStep::Key(key.clone().into_owned());
-                        Pass::Visit(child, member, depth, Some(step), Some(key.clone()))
+                        let step = AzaJsonPathStep::Key(key.into_owned());
+                        Pass::Visit(child, member, depth, Some(step), Some(key))
                     }));
                 }
                 AzaJson::Array(items) => {
@@ -199,7 +196,7 @@ impl AzaJsonSchema {
                 }
                 _ => {
                     if let Some(out) = out.as_deref_mut() {
-                        out.value(value.clone());
+                        out.value(value);
                     }
                 }
             }
@@ -213,9 +210,9 @@ impl AzaJsonSchema {
     pub(super) fn cast(
         &self,
         members: &[usize],
-        text: &AzaJsonString<'_>,
+        text: AzaJsonText<'_>,
         exact_numbers: bool,
-    ) -> Option<AzaJsonNumber<'static>> {
+    ) -> Option<AzaJsonDocument<'static>> {
         let mut wanted = 0;
         for &member in members {
             let types = self.checks(member)?.types?;
@@ -227,9 +224,9 @@ impl AzaJsonSchema {
         if wanted & (NUMBER | INTEGER) == 0 {
             return None;
         }
-        let text = text.text().filter(|text| plain_number(text))?;
-        let number = number::read(&text, exact_numbers)?.into_owned();
-        let fits = type_bits(&AzaJson::Number(number.clone())) & wanted != 0;
+        let text = text.as_str().filter(|text| plain_number(text))?;
+        let number = number::read(text, exact_numbers)?;
+        let fits = type_bits(&number.root()) & wanted != 0;
         fits.then_some(number)
     }
 }
@@ -242,7 +239,7 @@ enum Pass<'a> {
         AzaJson<'a>,
         usize,
         Option<AzaJsonPathStep<'static>>,
-        Option<AzaJsonString<'a>>,
+        Option<AzaJsonText<'a>>,
     ),
     Close,
 }
@@ -252,10 +249,10 @@ use AzaJsonSwitchableRepair::{SchemaExtraKey, SchemaKeyAlias, SchemaKeyTypo, Sch
 fn fit(
     kind: AzaJsonSwitchableRepair,
     path: &AzaJsonSourcePath<'static>,
-    key: Option<&AzaJsonString<'_>>,
+    key: Option<AzaJsonText<'_>>,
 ) -> AzaJsonFit {
     let mut path = path.clone();
-    path.extend(key.map(|key| AzaJsonPathStep::Key(key.clone().into_owned())));
+    path.extend(key.map(|key| AzaJsonPathStep::Key(key.into_owned())));
     AzaJsonFit {
         kind,
         path,
@@ -270,7 +267,7 @@ fn fit(
 /// written; any equal candidate, even an ambiguous one, stops the typo rung, which is the weaker
 /// evidence.
 pub(super) fn alias<'s>(
-    key: &AzaJsonString<'_>,
+    key: AzaJsonText<'_>,
     declared: &[(&'s AzaJsonString<'static>, Option<usize>)],
     spelled: &[bool],
     how: Fitting,
@@ -278,12 +275,12 @@ pub(super) fn alias<'s>(
     if !how.key_alias && !how.key_typo {
         return None;
     }
-    let key = normal(&key.text()?);
+    let key = normal(key.as_str()?);
     let open: Vec<(&'s AzaJsonString<'static>, Vec<char>)> = declared
         .iter()
         .zip(spelled)
         .filter(|(_, spelled)| !**spelled)
-        .filter_map(|((name, _), _)| Some((*name, normal(&name.text()?))))
+        .filter_map(|((name, _), _)| Some((*name, normal(name.as_str()?))))
         .collect();
     if open.iter().any(|(_, name)| *name == key) {
         let equal = unique(open.iter().filter(|(_, name)| *name == key));

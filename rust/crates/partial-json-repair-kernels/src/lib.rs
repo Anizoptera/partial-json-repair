@@ -75,7 +75,13 @@ mod wide;
 #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
 pub use avx2::{Wide, Widest};
 pub use count::{lines_and_units, newlines, text_lines_and_units, utf16_units};
-pub use digits::{TEN_TO, digit_prefix, eight_digits, leading_digits};
+pub use digits::{TEN_TO, digit_prefix, eight_digits, leading_digits, short_number};
+#[cfg(all(
+    any(feature = "simd", feature = "simd-index"),
+    target_arch = "aarch64",
+    target_feature = "neon"
+))]
+pub use digits::{nearest_double, token_digits};
 pub use from_utf16::{push_utf16, push_utf16_text};
 pub use push_integer::push_integer;
 pub use push_seen::{Seen, copy_seen, push_seen, push_seen_text, reserve_feed};

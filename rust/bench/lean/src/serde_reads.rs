@@ -1,13 +1,40 @@
-//! The readers behind serde and `parse_converted`: each passes whitespace, strings and numbers with the
-//! same steps as `parse`, in a loop of its own. A change to such a step is counted in all of them.
+//! What a caller does with a value it parsed, and the readers behind serde, which pass whitespace,
+//! strings and numbers with the same steps as `parse` in a loop of their own: a change to such a step is
+//! counted in all of them.
 
-use partial_json_repair::from_slice;
+use partial_json_repair::{AzaJson, AzaJsonNumber, from_slice, parse};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::hint::black_box;
 
-/// A document with its numbers converted.
-pub fn converted(input: &[u8]) -> usize {
-    usize::from(black_box(partial_json_repair::parse_converted(input)).is_some())
+/// A parse and a walk that uses every value: how many there are, plus one.
+pub fn walked(input: &[u8]) -> usize {
+    parse(input).map_or(0, |read| {
+        let mut sum = 0.0;
+        let values = walk(read.value.root(), &mut sum);
+        black_box(sum);
+        values + 1
+    })
+}
+
+fn walk(value: AzaJson<'_>, sum: &mut f64) -> usize {
+    match value {
+        AzaJson::Array(items) => items.iter().map(|item| walk(item, sum)).sum::<usize>() + 1,
+        AzaJson::Object(object) => {
+            let members = object.members().map(|(name, item)| {
+                black_box(name);
+                walk(item, sum)
+            });
+            members.sum::<usize>() + 1
+        }
+        AzaJson::Number(AzaJsonNumber::Double(number)) => {
+            *sum += number;
+            1
+        }
+        other => {
+            black_box(other);
+            1
+        }
+    }
 }
 
 /// A check of a whole document that keeps nothing.

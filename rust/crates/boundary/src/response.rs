@@ -21,7 +21,7 @@ use partial_json_repair::{
     AzaJsonMatch, AzaJsonOutcome, AzaJsonParseError, AzaJsonParseFailure, AzaJsonPathStep,
     AzaJsonPosition, AzaJsonRepair, AzaJsonResource, AzaJsonScalarKind, AzaJsonSelectedSnapshot,
     AzaJsonSpan, AzaJsonStreamEvent, AzaJsonStreamSummary, AzaJsonString, AzaJsonSuccess,
-    AzaJsonUnit, AzaJsonViewFailure, AzaJsonViewResult, AzaJsonViewSnapshot,
+    AzaJsonText, AzaJsonUnit, AzaJsonViewFailure, AzaJsonViewResult, AzaJsonViewSnapshot,
 };
 
 use super::{
@@ -298,7 +298,7 @@ fn fragment(input: &AzaJsonFragment<'_>, out: &mut Vec<u8>) {
         AzaJsonFragment::Data { id, text: data } => {
             out.push(FRAGMENT_DATA);
             usize_field(*id, out);
-            string(data, out);
+            string(data.lend(), out);
         }
         AzaJsonFragment::End {
             id, span, complete, ..
@@ -333,7 +333,7 @@ pub(crate) fn repair_outcome(
     match input {
         Ok(success) => {
             out.push(SUCCESS);
-            string(&success.value, out);
+            string(success.value.lend(), out);
             success_report(success, out);
         }
         Err(failed) => encode_failed(failed, out, failure),
@@ -363,7 +363,9 @@ pub(crate) fn selected_repair_outcome(
     out: &mut Vec<u8>,
 ) {
     match input {
-        Ok(success) => encode_success(success, out, |items, out| matches(items, out, string)),
+        Ok(success) => encode_success(success, out, |items, out| {
+            matches(items, out, |text, out| string(text.lend(), out))
+        }),
         Err(failed) => encode_failed(failed, out, selected_failure),
     }
 }
@@ -571,7 +573,7 @@ fn failure_with<T>(
             out.push(NO_MATCH);
             usize_field(required_keys.len(), out);
             for key in required_keys {
-                string(key, out);
+                string(key.lend(), out);
             }
             recovery(recovered.as_ref(), out, encode);
         }
@@ -614,7 +616,7 @@ fn parse_error(input: &AzaJsonParseError<'_>, out: &mut Vec<u8>) {
     position(&input.at, out);
     usize_field(input.line, out);
     usize_field(input.column, out);
-    string(&input.context, out);
+    string(input.context.lend(), out);
     out.push(u8::from(input.refused.is_some()));
     if let Some(refused) = input.refused {
         text(refused.as_str(), out);
@@ -627,7 +629,7 @@ fn source_path(path: &[AzaJsonPathStep<'_>], out: &mut Vec<u8>) {
         match segment {
             AzaJsonPathStep::Key(key) => {
                 out.push(0);
-                string(key, out);
+                string(key.lend(), out);
             }
             AzaJsonPathStep::Index(index) => {
                 out.push(1);
@@ -659,14 +661,14 @@ fn position(input: &AzaJsonPosition, out: &mut Vec<u8>) {
     }
 }
 
-fn string(input: &AzaJsonString<'_>, out: &mut Vec<u8>) {
+fn string(input: AzaJsonText<'_>, out: &mut Vec<u8>) {
     match input {
-        AzaJsonString::Text(text) => {
+        AzaJsonText::Text(text) => {
             out.push(6);
             bytes(text.as_bytes(), out);
         }
         // A lone surrogate crosses as UTF-16 units, which the JavaScript receiver stores as they are.
-        AzaJsonString::Wtf8(_) => {
+        AzaJsonText::Wtf8(_) => {
             let units: Vec<u16> = input.code_units().collect();
             out.push(7);
             usize_field(units.len(), out);

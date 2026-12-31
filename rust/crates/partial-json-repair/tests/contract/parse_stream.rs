@@ -197,7 +197,7 @@ fn recovered_content_past_the_stream_retained_bound_drops_the_member() {
     // `a` went whole; `b` after it recovered.
     let keys: Vec<_> = object
         .members()
-        .map(|(key, _)| key.text().map(std::borrow::Cow::into_owned))
+        .map(|(key, _)| key.as_str().map(str::to_owned))
         .collect();
     assert_eq!(keys, [Some("b".into())]);
 

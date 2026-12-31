@@ -49,6 +49,7 @@ fn compare(wire: &[u8], native: &AzaJsonParser) -> io::Result<()> {
         max_scalar,
         max_retained,
         exact_numbers,
+        numbers,
         keep_script_escapes,
         safe_text,
         for_writing,

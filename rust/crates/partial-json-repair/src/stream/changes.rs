@@ -9,8 +9,7 @@
 
 use crate::document::view::{yy_string, yy_value};
 use crate::yy::{Doc, Kind, SharedDoc};
-use crate::{AzaJson, AzaJsonPathStep, AzaJsonString};
-use alloc::borrow::Cow;
+use crate::{AzaJson, AzaJsonPathStep, AzaJsonText};
 
 #[cfg(feature = "schema")]
 mod partial;
@@ -47,9 +46,9 @@ pub enum AzaJsonChangeKind<'v> {
     Text {
         /// What came behind the text told before, without the parser's `cut_suffix`; empty when only
         /// its end arrived.
-        added: AzaJsonString<'v>,
+        added: AzaJsonText<'v>,
         /// All of it so far as the view shows it, so with the `cut_suffix` while it is open.
-        text: AzaJsonString<'v>,
+        text: AzaJsonText<'v>,
         /// Whether the text is still writing it.
         open: bool,
     },
@@ -120,7 +119,7 @@ impl<'v> Place<'v> {
         };
         match self.doc {
             Some(doc) if doc.kind(open) == Kind::Object => {
-                AzaJsonPathStep::Key(yy_string(doc, value - 1))
+                AzaJsonPathStep::Key(yy_string(doc, value - 1).into())
             }
             _ => AzaJsonPathStep::Index(index),
         }
@@ -129,10 +128,10 @@ impl<'v> Place<'v> {
 
 /// The bytes `part` of string `at`.
 #[inline]
-fn part_of(doc: &Doc, at: usize, part: core::ops::Range<usize>) -> AzaJsonString<'_> {
+fn part_of(doc: &Doc, at: usize, part: core::ops::Range<usize>) -> AzaJsonText<'_> {
     match doc.text(at) {
-        Some(text) => AzaJsonString::Text(Cow::Borrowed(&text[part])),
-        None => AzaJsonString::Wtf8(Cow::Borrowed(&doc.bytes(at)[part])),
+        Some(text) => AzaJsonText::Text(&text[part]),
+        None => AzaJsonText::Wtf8(&doc.bytes(at)[part]),
     }
 }
 

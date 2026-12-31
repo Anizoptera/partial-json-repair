@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use super::{Doc, FLAGS, Kind, SharedDoc, Val, foreseen, holds_children};
 use crate::document::key_index::{PROBE_LIMIT, mix, same_name};
+use crate::number::NumberRead;
 
 /// A walk over so few members costs less than a table does.
 pub(crate) const FEW: usize = 16;
@@ -540,40 +541,42 @@ impl SharedDoc {
     /// any other value.
     #[inline(always)]
     pub(crate) fn double_at(&self, at: usize) -> Option<f64> {
+        self.number_at(at).as_double()
+    }
+
+    /// What number `at` reads as, for a caller who looked for it; no double for any other value.
+    #[inline(always)]
+    pub(crate) fn number_at(&self, at: usize) -> NumberRead {
         let known = self.places.table(self).map(|table| &table.of[at]);
         if let Some(double) = known.map(|known| f64::from_bits(known.get()))
             && !double.is_nan()
         {
-            return Some(double);
+            return NumberRead::double(double);
         }
         if self.kind(at) != Kind::Number {
-            return self.written_double(at);
+            if self.kind(at) == Kind::Double {
+                return NumberRead::double(self.double(at));
+            }
+            return self.written_number(at);
         }
-        let double = self.short_integer(at).or_else(|| self.any_double(at));
-        if let (Some(known), Some(double)) = (known, double) {
+        let read = self.number_reads(self.vals[at]);
+        if let (Some(known), Some(double)) = (known, read.as_double()) {
             known.number(double);
         }
-        double
+        read
     }
 
-    /// Double `at` of a value that was built, or of a word JSON has not.
+    /// Number `at` of a value that was built, one no double holds, or a word JSON has not.
     #[cold]
     #[inline(never)]
-    fn written_double(&self, at: usize) -> Option<f64> {
-        match self.kind(at) {
+    fn written_number(&self, at: usize) -> NumberRead {
+        let double = match self.kind(at) {
             Kind::Float => Some(f64::from_bits(self.number_bits(at))),
             Kind::NonJson => self.non_json(at).number(),
+            Kind::Kept => return self.vals[at].read(),
             _ => None,
-        }
-    }
-
-    /// Never through memory: what a call writes there keeps all a lookup found from staying in registers.
-    #[inline(never)]
-    fn any_double(&self, at: usize) -> Option<f64> {
-        match self.number_value(at) {
-            crate::AzaJsonNumber::Double(double) => Some(double),
-            crate::AzaJsonNumber::Exact(_) => None,
-        }
+        };
+        double.map_or(NumberRead::UNKNOWN, NumberRead::double)
     }
 
     /// Where item `nth` of the value at `at` stands, if that is a list and holds that many.
@@ -741,15 +744,13 @@ mod tests {
         }
     }
 
-    /// Every integer of up to eight digits at the ends of each length, and what is none.
+    /// Every integer of up to eight digits at the ends of each length, and other short spellings.
     #[test]
-    fn a_short_integer_reads_as_its_digits() {
+    fn a_short_number_reads_as_its_digits() {
         let tens = (0..9).map(|digits| 10_u32.pow(digits));
         let near =
             tens.flat_map(|ten| [ten - 1, ten, ten + 1, ten / 3 * 2, ten.wrapping_mul(7) / 9]);
-        let whole = near
-            .filter(|&n| n < 100_000_000)
-            .map(|n| (format!("{n}"), Some(f64::from(n))));
+        let whole = near.filter(|&n| n < 100_000_000).map(|n| format!("{n}"));
         let other = [
             "-1",
             "-0",
@@ -761,15 +762,9 @@ mod tests {
             "-1234567",
             "12345.67",
         ];
-        let other = other.map(|text| (String::from(text), None));
-        for (text, short) in whole.chain(other) {
+        for text in whole.chain(other.map(String::from)) {
             let list = format!("[{text}]");
             let read = crate::parse(&*list).unwrap().value;
-            assert_eq!(
-                read.yy_doc().expect("read in place").short_integer(1),
-                short,
-                "{text}"
-            );
             let crate::AzaJson::Array(items) = read.root() else {
                 panic!("{text}")
             };
@@ -839,7 +834,7 @@ mod tests {
                 .feed(format!("{{\"id\":{nth},\"in\":[{nth}]}},").as_bytes())
                 .count();
             let view = stream.view().unwrap().expect("a view");
-            let root = view.value.clone();
+            let root = view.value;
             let ids = root.get("ids").expect("shown");
             let mut held = 0;
             while let Some(item) = ids.item(held) {
@@ -858,7 +853,7 @@ mod tests {
             let _ = stream
                 .feed([&b"plain te"[..], b"xt \\n", "\u{e9}".as_bytes()][nth % 3])
                 .count();
-            let root = stream.view().unwrap().expect("a view").value.clone();
+            let root = stream.view().unwrap().expect("a view").value;
             let ids = root.get("ids").expect("shown");
             for at in 0..=200 {
                 let item = ids.item(at).expect("shown");

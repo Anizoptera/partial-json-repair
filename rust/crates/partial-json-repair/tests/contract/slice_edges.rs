@@ -30,7 +30,7 @@ fn digest(parser: &AzaJsonParser, input: &str, pad: usize) -> (Digest, usize, Op
     let repaired = parser
         .repair(input)
         .ok()
-        .and_then(|done| done.value.text().map(|text| text.trim_start().to_owned()));
+        .and_then(|done| done.value.as_str().map(|text| text.trim_start().to_owned()));
     let (digest, errors) = match parser.parse(input) {
         Ok(done) => (
             Digest::Done(done.value.into_owned(), {
@@ -171,7 +171,7 @@ fn refusal_context_reads_past_the_edge() {
     let context = |input: &str| match parser.parse(input) {
         Err(failed) => match failed.failure {
             AzaJsonParseFailure::PolicyRefused { issue, .. } => {
-                issue.context.text().map(String::from)
+                issue.context.as_str().map(String::from)
             }
             _ => None,
         },

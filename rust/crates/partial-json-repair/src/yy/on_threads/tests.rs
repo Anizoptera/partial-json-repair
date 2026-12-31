@@ -10,8 +10,17 @@ const THREADS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 fn told(doc: &Doc) -> String {
     let mut told = String::new();
     for at in 0..doc.values() {
+        if doc.kind(at) == super::Kind::Double {
+            assert_eq!(doc.number(at).parse(), Ok(doc.double(at)));
+            told += &format!("Number {:?}\n", doc.number(at));
+            continue;
+        }
+        if doc.kind(at) == super::Kind::Number {
+            told += &format!("Number {:?}\n", doc.number(at));
+            continue;
+        }
         told += &format!("{:?} {} {}", doc.kind(at), doc.len(at), doc.next(at));
-        if matches!(doc.kind(at), super::Kind::Str | super::Kind::Number) {
+        if doc.kind(at) == super::Kind::Str {
             told += &format!(" {:?} {}", doc.bytes(at), doc.lone_surrogate(at));
         }
         told.push('\n');
@@ -22,7 +31,10 @@ fn told(doc: &Doc) -> String {
 /// Reads `text` cut at `at` and compares. Whether the pieces made the document.
 fn read_at(text: &str, at: &[usize], max_depth: usize) -> bool {
     let one = super::super::parse_text(text, max_depth).map(|doc| told(&doc));
-    let read = read_cut(text.as_bytes(), at, max_depth, true, THREADS).map(|doc| told(&doc));
+    let read = read_cut::<false>(text.as_bytes(), at, max_depth, true, THREADS);
+    let converted = read_cut::<true>(text.as_bytes(), at, max_depth, true, THREADS);
+    let [read, converted] = [read, converted].map(|read| read.map(|doc| told(&doc)));
+    assert_eq!(converted, read, "{text} cut at {at:?}");
     if let Some(read) = &read {
         assert_eq!(one.as_ref(), Some(read), "{text} cut at {at:?}");
     }
@@ -149,9 +161,9 @@ fn more_values_than_expected_are_all_kept() {
 fn malformed_utf8_is_left_to_the_reader_that_mends_it() {
     let mut text = br#"["a long enough text to be read by blocks: x","b",1]"#.to_vec();
     let at = [0, commas(core::str::from_utf8(&text).unwrap())[0]];
-    assert!(read_cut(&text, &at, 128, false, THREADS).is_some());
+    assert!(read_cut::<false>(&text, &at, 128, false, THREADS).is_some());
     text[43] = 0xff;
-    assert!(read_cut(&text, &at, 128, false, THREADS).is_none());
+    assert!(read_cut::<false>(&text, &at, 128, false, THREADS).is_none());
 }
 
 #[test]
@@ -190,7 +202,7 @@ fn time_by_number_of_threads() {
     for threads in [2, 4, 8, 12, 16] {
         let threads = NonZeroUsize::new(threads).unwrap();
         let time = least(alloc::boxed::Box::new(|| {
-            super::parse_on_threads(text.as_bytes(), 512, true, threads)
+            super::parse_on_threads::<false>(text.as_bytes(), 512, true, threads)
         }));
         let times = one.as_secs_f64() / time.as_secs_f64();
         std::println!("{threads} threads: {time:?}, {times:.1} times");

@@ -6,7 +6,7 @@ use partial_json_repair::{
     AzaJsonNormalizationConversionFailure as Failure, AzaJsonNormalizationField as Field,
     AzaJsonNormalizationKind as Kind, AzaJsonNormalizationRule as Rule,
     AzaJsonNormalizationState as State, AzaJsonNumber as Number, AzaJsonParseFailure,
-    AzaJsonStreamParser, JSON, normalize, parse,
+    AzaJsonStreamParser, AzaJsonString, JSON, normalize, parse,
 };
 
 fn decoded() -> Rule<'static> {
@@ -109,10 +109,13 @@ fn decoded_completion_controls_later_conversion_and_preserves_utf16() {
         Some(AzaJson::Number(Number::Double(123.0)))
     );
     let text: Vec<u16> = "\"\\ud800\"".encode_utf16().collect();
-    let output = normalize(&decoded(), AzaJson::String(text.into()));
+    let output = normalize(
+        &decoded(),
+        AzaJson::String(AzaJsonString::from(text).lend()),
+    );
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(AzaJson::String(vec![0xd800].into()))
+        Some(AzaJson::String(AzaJsonString::from(vec![0xd800]).lend()))
     );
     let raw = parse("[1,2").expect("open array");
     let mean = Rule {
@@ -143,10 +146,10 @@ fn decoded_failure_retains_original_cause_without_duplicating_its_recovery() {
             .is_some_and(|reports| reports.last() == Some(&Err(cause.clone())))
     }));
     let source = AzaJson::String("no candidate here".into());
-    let output = normalize(&decoded(), &source);
+    let output = normalize(&decoded(), source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     let change = output
         .changes
@@ -165,11 +168,11 @@ fn decoded_failure_retains_original_cause_without_duplicating_its_recovery() {
         ..Rule::default()
     };
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
 }
 

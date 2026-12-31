@@ -35,7 +35,7 @@ export const WIRE_FIELDS = {
 export type WireField = keyof typeof WIRE_FIELDS;
 
 /** Parser settings fixed by the binding. */
-export const FIXED_BY_BINDING = ["duplicate_keys", "for_writing"] as const;
+export const FIXED_BY_BINDING = ["duplicate_keys", "for_writing", "numbers"] as const;
 
 export const DIAGNOSTICS_TAGS = ["off", "on", "all"] as const;
 export const DANGEROUS_KEY_TAGS = ["keep", "drop", "reject"] as const;

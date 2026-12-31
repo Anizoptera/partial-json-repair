@@ -30,7 +30,7 @@ use serde::de::{
 use serde::forward_to_deserialize_any;
 
 use crate::report::{AzaJsonPathStep, AzaJsonSourcePath};
-use crate::value::{AzaJson, AzaJsonItems, AzaJsonMembers, AzaJsonNumber, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonItems, AzaJsonMembers, AzaJsonNumber, AzaJsonText};
 
 #[cfg(feature = "std")]
 mod read;
@@ -92,9 +92,9 @@ impl<'a> AzaJson<'a> {
     ) -> Result<AzaJsonConverted<'a, T>, AzaJsonConversionFailure<'a>> {
         // Try strict conversion first to avoid a full surrogate walk on ordinary input.
         // Only a surrogate refusal triggers the checked replacement pass.
-        match decode(self.clone(), false, ValueText).map_err(Unfit::told) {
+        match decode(self, false, ValueText).map_err(Unfit::told) {
             Err(failure) if failure.message == LONE_SURROGATE => {
-                let replaced = lone_surrogates(self.clone())?;
+                let replaced = lone_surrogates(self)?;
                 let value = T::deserialize(Node {
                     value: self,
                     lossy: true,
@@ -138,10 +138,10 @@ pub(crate) fn convert_source<'source, T: de::Deserialize<'source>>(
     // Share the same serde walk as a held value; only which string storage may be lent changes.
     let text = SourceText(input, copy_base);
     let converted =
-        decode::<T, _>(value.clone(), false, text).map_err(|failure| failure.told().into_owned());
+        decode::<T, _>(value, false, text).map_err(|failure| failure.told().into_owned());
     match converted {
         Err(failure) if replace && failure.message == LONE_SURROGATE => {
-            let replaced = lone_surrogates(value.clone())
+            let replaced = lone_surrogates(value)
                 .map_err(AzaJsonConversionFailure::into_owned)?
                 .into_iter()
                 .map(|path| path.into_iter().map(AzaJsonPathStep::into_owned).collect())
@@ -166,7 +166,7 @@ fn decode<'v, 'de, T: de::Deserialize<'de>, B: BorrowText<'v, 'de>>(
     text: B,
 ) -> Result<T, Unfit<'de>> {
     let node = |resolve| Node {
-        value: value.clone(),
+        value,
         lossy,
         resolve,
         text,
@@ -191,9 +191,9 @@ fn lone_surrogates<'a>(
         Items(core::iter::Enumerate<AzaJsonItems<'a>>),
         Members(AzaJsonMembers<'a>),
     }
-    let lone = |s: &AzaJsonString<'_>| match s {
-        AzaJsonString::Wtf8(_) => true,
-        AzaJsonString::Text(_) => false,
+    let lone = |s: &AzaJsonText<'_>| match s {
+        AzaJsonText::Wtf8(_) => true,
+        AzaJsonText::Text(_) => false,
     };
     let mut found = Vec::new();
     let mut path: AzaJsonSourcePath<'a> = Vec::new();
@@ -241,7 +241,7 @@ fn lone_surrogates<'a>(
             },
             Level::Members(members) => match members.next() {
                 Some((key, member)) => {
-                    path.push(AzaJsonPathStep::Key(key.clone()));
+                    path.push(AzaJsonPathStep::Key(key.into()));
                     if lone(&key) {
                         found.push(path.clone());
                     }
@@ -383,9 +383,9 @@ impl<'v, B> Node<'v, B> {
             AzaJson::Bool(b) => visitor.visit_bool(b),
             AzaJson::Number(AzaJsonNumber::Double(n)) => visit_double(n, asked, visitor),
             AzaJson::Number(AzaJsonNumber::Exact(text)) => {
-                visit_exact(text::text(self.text, &text), asked, visitor)
+                visit_exact(text::text(self.text, text.as_str()), asked, visitor)
             }
-            AzaJson::String(s) => text_value(&s, self.lossy, self.text)?.deserialize_any(visitor),
+            AzaJson::String(s) => text_value(s, self.lossy, self.text)?.deserialize_any(visitor),
             AzaJson::Array(items) => visitor.visit_seq(Elements {
                 iter: items.iter(),
                 at: 0,
@@ -496,16 +496,16 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
 ///
 /// UTF-16 requires an owned conversion. An unpaired surrogate is refused by name unless `lossy`,
 /// which [`AzaJson::deserialize`] sets only after listing every replacement.
-fn text_value<'x, 'v: 'x, 'de, B: BorrowText<'v, 'de>>(
-    text: &'x AzaJsonString<'v>,
+fn text_value<'v, 'de, B: BorrowText<'v, 'de>>(
+    text: AzaJsonText<'v>,
     lossy: bool,
     borrowing: B,
-) -> Result<Text<'x, 'de>, Unfit<'de>> {
+) -> Result<Text<'v, 'de>, Unfit<'de>> {
     match text {
-        AzaJsonString::Text(t) => Ok(text::text(borrowing, t)),
+        AzaJsonText::Text(t) => Ok(text::text(borrowing, t)),
         // `Wtf8` holds a lone surrogate, so only the lossy conversion has a Rust string for it.
-        AzaJsonString::Wtf8(_) if lossy => Ok(Text::Owned(text.lossy_text().into_owned())),
-        AzaJsonString::Wtf8(_) => Err(lone_surrogate()),
+        AzaJsonText::Wtf8(_) if lossy => Ok(Text::Owned(text.lossy_text().into_owned())),
+        AzaJsonText::Wtf8(_) => Err(lone_surrogate()),
     }
 }
 
@@ -527,10 +527,8 @@ fn unexpected<'x>(value: &'x AzaJson<'_>) -> Unexpected<'x> {
         AzaJson::Bool(b) => Unexpected::Bool(*b),
         AzaJson::Number(AzaJsonNumber::Double(n)) => Unexpected::Float(*n),
         AzaJson::Number(AzaJsonNumber::Exact(text)) => Unexpected::Other(text),
-        AzaJson::String(AzaJsonString::Text(t)) => Unexpected::Str(t),
-        AzaJson::String(AzaJsonString::Wtf8(_)) => {
-            Unexpected::Other("string with a lone surrogate")
-        }
+        AzaJson::String(AzaJsonText::Text(t)) => Unexpected::Str(t),
+        AzaJson::String(AzaJsonText::Wtf8(_)) => Unexpected::Other("string with a lone surrogate"),
         AzaJson::Array(_) => Unexpected::Seq,
         AzaJson::Object(_) => Unexpected::Map,
     }
@@ -544,7 +542,7 @@ fn unexpected<'x>(value: &'x AzaJson<'_>) -> Unexpected<'x> {
 /// only from its canonical spelling: `"42"` and `"true"`, never `"042"`, `"+42"` or `"4.2e1"`. Two
 /// different JSON keys therefore never become one map key, which inferring numbers loosely would do.
 fn tag<'v, 'de, B: BorrowText<'v, 'de>, S: DeserializeSeed<'de>>(
-    key: &AzaJsonString<'v>,
+    key: AzaJsonText<'v>,
     lossy: bool,
     borrowing: B,
     seed: S,
@@ -680,7 +678,7 @@ fn visit_object<'v, 'de, B: BorrowText<'v, 'de>, V: Visitor<'de>>(
 #[inline(never)]
 fn resolved_members<'v>(
     object: &crate::value::AzaJsonObject<'v>,
-) -> Option<Vec<(AzaJsonString<'v>, AzaJson<'v>)>> {
+) -> Option<Vec<(AzaJsonText<'v>, AzaJson<'v>)>> {
     let (doc, at, reads) = object.0.0.open();
     let once = yy::resolved(doc, at)?;
     let members = once.into_iter().map(|(key, value)| {
@@ -696,9 +694,9 @@ struct Members<'v, B> {
     iter: AzaJsonMembers<'v>,
     /// Set when the object repeats a key; read instead of `iter`.
     /// Boxed so the common case adds one word to each recursion level's frame.
-    resolved: Option<alloc::boxed::Box<alloc::vec::IntoIter<(AzaJsonString<'v>, AzaJson<'v>)>>>,
+    resolved: Option<alloc::boxed::Box<alloc::vec::IntoIter<(AzaJsonText<'v>, AzaJson<'v>)>>>,
     /// The member whose key was just read, held until its value is asked for.
-    entry: Option<(AzaJsonString<'v>, AzaJson<'v>)>,
+    entry: Option<(AzaJsonText<'v>, AzaJson<'v>)>,
     lossy: bool,
     resolve: bool,
     text: B,
@@ -718,9 +716,9 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> MapAccess<'de> for Members<'v, B> {
         let Some(entry) = next else {
             return Ok(None);
         };
-        let key = entry.0.clone();
+        let key = entry.0;
         self.entry = Some(entry);
-        tag(&key, self.lossy, self.text, seed).map(Some)
+        tag(key, self.lossy, self.text, seed).map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -736,7 +734,7 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> MapAccess<'de> for Members<'v, B> {
             text: self.text,
         })
         // Owned: the failure outlives the value whose key this is. Built only on failure.
-        .map_err(|failure| failure.under(AzaJsonPathStep::Key(entry.0.clone().into_owned())))
+        .map_err(|failure| failure.under(AzaJsonPathStep::Key(entry.0.into_owned())))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -750,7 +748,7 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> MapAccess<'de> for Members<'v, B> {
 
 /// One enum variant: its tag, and the payload when the tag came from an object member.
 struct Variant<'v, B> {
-    tag: AzaJsonString<'v>,
+    tag: AzaJsonText<'v>,
     value: Option<AzaJson<'v>>,
     lossy: bool,
     resolve: bool,
@@ -765,7 +763,7 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> EnumAccess<'de> for Variant<'v, B> {
         self,
         seed: V,
     ) -> Result<(V::Value, Self), Self::Error> {
-        Ok((tag(&self.tag, self.lossy, self.text, seed)?, self))
+        Ok((tag(self.tag, self.lossy, self.text, seed)?, self))
     }
 }
 
@@ -998,20 +996,8 @@ assert_eq!((read.value.value.port, repaired), (8080, true));
             }
             && self.clean_route_eligible(bytes)
             && let utf8 = matches!(input, crate::AzaJsonInput::Text(_))
-            && let Some(value) = fill::fill::<T>(
-                bytes,
-                crate::yy::on_demand::Allowed {
-                    max_depth: self.max_depth.get(),
-                    utf8,
-                    // Both are repairs: a caller who refuses them or asks for a report is told.
-                    raw_controls: self.repair_broken && !self.diagnostics.reporting(),
-                    trailing_commas: !self.diagnostics.reporting()
-                        && self
-                            .recover
-                            .allows(crate::AzaJsonSwitchableRepair::TrailingComma),
-                    malformed_unread: self.mends_malformed_untold(),
-                },
-            )
+            && let Some(value) =
+                fill::fill::<T>(bytes, crate::yy::on_demand::Allowed::untold(self, utf8))
             && self.leaves_json(bytes)
         {
             return Ok(self.clean_value(

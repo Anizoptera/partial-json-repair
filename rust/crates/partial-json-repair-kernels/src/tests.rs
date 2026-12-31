@@ -770,6 +770,104 @@ fn leading_digits_read_what_one_by_one_reads() {
     }
 }
 
+/// Tokens of every length with a point at every place or none, and with an exponent: the number the standard
+/// library reads, or none.
+#[test]
+fn a_whole_token_reads_as_the_standard_library_reads_it() {
+    let digits = *b"90817263540987650123";
+    for (len, turn) in (1..=20).flat_map(|len| (0..4).map(move |turn| (len, turn))) {
+        let mut token = digits;
+        token.rotate_left(turn);
+        let token = &token[..len];
+        let whole = (token[0] != b'0' || len == 1).then(|| (token.to_vec(), Some(0)));
+        let points = (1..len.saturating_sub(1)).filter(|&at| token[0] != b'0' || at == 1);
+        let points = points.map(|at| {
+            let mut token = token.to_vec();
+            token[at] = b'.';
+            (token, Some(len - at - 1))
+        });
+        let exponents = (1..len.saturating_sub(1)).filter(|&at| token[0] != b'0' || at == 1);
+        let exponents = exponents.map(|at| {
+            let mut token = token.to_vec();
+            token[at] = if turn & 1 == 0 { b'e' } else { b'E' };
+            (token, None)
+        });
+        for (token, places) in whole.into_iter().chain(points).chain(exponents) {
+            let text = core::str::from_utf8(&token).expect("ASCII");
+            // What stands around the token is none of it.
+            for around in [0, b',', b'7', b'.', b'e', 0xff] {
+                if len <= 8 {
+                    let mut first = [around; 8];
+                    first[..len].copy_from_slice(&token);
+                    let expected: Option<f64> = places.map(|_| text.parse().expect("a number"));
+                    assert_eq!(crate::short_number(&first, len), expected, "{text}");
+                }
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                if len > 1 {
+                    let mut window = [around; 32];
+                    window[32 - len..].copy_from_slice(&token);
+                    let digits = text.replace('.', "");
+                    let expected = places.filter(|_| digits.len() <= 19);
+                    let expected = expected.map(|places| (digits.parse().expect("digits"), places));
+                    assert_eq!(crate::token_digits(&window, len), expected, "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// Digits behind a point, as many and as close to the middle between two doubles as they come, give the
+/// double the standard library reads, or none.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[test]
+fn a_fraction_is_the_nearest_double() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut told = 0;
+    let mut check = |digits: u64, places: usize| {
+        let spelled = alloc::format!("{digits}e-{places}");
+        let nearest: f64 = spelled.parse().expect("a number");
+        let got = crate::nearest_double(digits, places);
+        assert!(got.is_none_or(|got| got == nearest), "{spelled}: {got:?}");
+        told += usize::from(got.is_some());
+        got.is_some()
+    };
+    for places in 0..=21 {
+        for round in 0..20_000 {
+            let digits = (random() >> (round % 62)) % 10_000_000_000_000_000_000;
+            check(digits, places);
+            // The nearest there is to the middle between a double and the next one.
+            let double = digits as f64 / 10_f64.powi(places as i32);
+            let ten_to = 10_u128.pow(places as u32);
+            let (low, high) = (double, f64::from_bits(double.to_bits() + 1));
+            if let Some(shift) = (52..90).find(|&n| low * 2_f64.powi(n) >= 9_007_199_254_740_992.0)
+                && places > 0
+            {
+                let middle = (low * 2_f64.powi(shift)) as u128 + (high * 2_f64.powi(shift)) as u128;
+                if let Some(product) = middle.checked_mul(ten_to) {
+                    let near = (product >> (shift + 1)) as u64;
+                    for digits in near.saturating_sub(1)..=near.min(u64::MAX >> 1) + 1 {
+                        check(digits, places);
+                    }
+                }
+            }
+        }
+    }
+    // Right in the middle: no double is the nearest, so none is named.
+    for places in 1..=3 {
+        for step in 0..1000 {
+            let odd = (1_u64 << 53) + 1 + 2 * step;
+            assert!(!check(odd * 5_u64.pow(places as u32), places));
+        }
+    }
+    assert!(told > 300_000, "only {told} were told");
+}
+
 /// Text put in double quotes is the same whether a part of it fits a register or not, and what stood
 /// before stays, also where the space for it has to grow.
 #[test]

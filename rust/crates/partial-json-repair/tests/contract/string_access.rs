@@ -1,6 +1,6 @@
 //! String access must preserve code units and never present lone surrogates as valid UTF-8.
 
-use partial_json_repair::{AzaJson, AzaJsonDocument, AzaJsonString, parse};
+use partial_json_repair::{AzaJson, AzaJsonDocument, AzaJsonString, AzaJsonText, parse};
 
 #[cfg(all(feature = "safe-text", feature = "report"))]
 #[test]
@@ -184,10 +184,7 @@ fn string_access_preserves_pairs_and_lone_surrogates() {
         };
         assert_eq!(value.as_str(), text);
         assert_eq!(value.code_units().collect::<Vec<_>>(), units);
-        assert_eq!(
-            value.clone().into_owned().code_units().collect::<Vec<_>>(),
-            units
-        );
+        assert_eq!(value.into_owned().code_units().collect::<Vec<_>>(), units);
     }
 }
 
@@ -221,7 +218,7 @@ fn long_strings_borrow_across_checkpoints() {
     };
     // Whole input reads in one pass (the yy reader copies each string once into its document), so
     // the text is whole and was never re-copied per slice.
-    let Some(AzaJson::String(AzaJsonString::Text(read))) = object.get("a") else {
+    let Some(AzaJson::String(AzaJsonText::Text(read))) = object.get("a") else {
         panic!("text");
     };
     assert_eq!(read, body.as_str());
@@ -231,7 +228,7 @@ fn long_strings_borrow_across_checkpoints() {
         panic!("object");
     };
     // UTF-16 input converts once into the one string type; the checkpoints must not copy it again.
-    let Some(AzaJson::String(AzaJsonString::Text(read))) = object.get("a") else {
+    let Some(AzaJson::String(AzaJsonText::Text(read))) = object.get("a") else {
         panic!("UTF-16 text converts to text");
     };
     assert_eq!(read, body.as_str());

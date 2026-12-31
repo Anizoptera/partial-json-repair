@@ -14,7 +14,7 @@ impl<'v> Remaining<'v> {
         match self {
             Self::Array(items) => items.next(),
             Self::Object(members) => members.next().map(|(key, value)| {
-                string(&key, out);
+                string(key, out);
                 value
             }),
         }
@@ -40,7 +40,7 @@ pub(super) fn encode(input: AzaJson<'_>, out: &mut Vec<u8>) {
                 out.push(5);
                 bytes(text.as_bytes(), out);
             }
-            AzaJson::String(text) => string(&text, out),
+            AzaJson::String(text) => string(text, out),
             AzaJson::Array(items) => {
                 out.push(8);
                 usize_field(items.len(), out);

@@ -27,21 +27,18 @@ fn literal_alternatives_keep_ordered_ties_and_overlapping_matches_in_both_encodi
             kind: Kind::Convert(&[Convert::Split(&split)]),
             ..Rule::default()
         };
-        let expected_document = AzaJsonDocument::array(
-            expected
-                .iter()
-                .map(|part| AzaJson::String((*part).to_owned().into())),
-        );
+        let expected_document =
+            AzaJsonDocument::array(expected.iter().map(|part| AzaJson::String((*part).into())));
         let expected = expected_document.root();
         for text in [
             AzaJsonString::from(text),
             text.encode_utf16().collect::<Vec<_>>().into(),
         ] {
-            let source = AzaJson::String(text);
-            let output = normalize(&rule, &source);
+            let source = AzaJson::String(text.lend());
+            let output = normalize(&rule, source);
             assert_eq!(
                 output.value.as_ref().map(AzaJsonDocument::root),
-                Some(expected.clone())
+                Some(expected)
             );
             assert!(output.pending.is_empty());
         }
@@ -62,7 +59,7 @@ fn empty_and_surrogate_separators_obey_utf16_code_unit_semantics() {
     let source = AzaJson::String("😀".into());
     let expected = parse(r#"["\ud83d","\ude00"]"#).expect("lone-unit parts");
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
@@ -82,7 +79,7 @@ fn empty_and_surrogate_separators_obey_utf16_code_unit_semantics() {
     };
     let expected = parse(r#"["","\ude00"]"#).expect("remaining low surrogate");
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),

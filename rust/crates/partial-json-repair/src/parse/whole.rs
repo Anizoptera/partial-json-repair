@@ -920,7 +920,10 @@ impl CleanLines {
             if let Some(damaged) = &mut damaged {
                 damaged.known.lines_begin();
             }
-            crate::yy::read_lines(text, lines, read, left, damaged)
+            match options.converting() {
+                Some(converting) => (converting.lines)(text, lines, read, left, damaged),
+                None => crate::yy::read_lines::<false>(text, lines, read, left, damaged),
+            }
         };
         // Before any setting reads a key.
         #[cfg(feature = "safe-text")]
@@ -3221,8 +3224,7 @@ impl AzaJsonParser {
                     limit: self.max_errors.get(),
                     at: Some(whole.position(last.start)),
                     recovered: Some(AzaJsonRecovery {
-                        value: crate::AzaJson::String(whole.slice(0..whole.text.bytes.len()))
-                            .into(),
+                        value: whole.slice(0..whole.text.bytes.len()).into(),
                         completion: AzaJsonCompletion::default(),
                     }),
                 },

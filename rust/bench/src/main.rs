@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use partial_json_repair::AzaJsonParser;
 
+mod gather;
 mod jobs;
 #[cfg(target_os = "macos")]
 #[expect(
@@ -37,12 +38,22 @@ mod select_proto;
 mod threads;
 mod trees;
 mod typed_struct;
-mod yy_typed;
 
 // The schema included by `typed_struct` names `alloc`, as the no_std core it comes from does.
 extern crate alloc;
 
 static OPTIONS: LazyLock<AzaJsonParser> = LazyLock::new(AzaJsonParser::default);
+/// The parser of a caller who goes on to use the numbers.
+static CONVERTING: LazyLock<AzaJsonParser> = LazyLock::new(|| converting(AzaJsonParser::default()));
+/// The same for a caller who wants correct JSON alone, as strict parsers read it.
+static CONVERTING_STRICT: LazyLock<AzaJsonParser> =
+    LazyLock::new(|| converting(AzaJsonParser::strict()));
+fn converting(parser: AzaJsonParser) -> AzaJsonParser {
+    AzaJsonParser {
+        numbers: partial_json_repair::AzaJsonNumbers::WHILE_PARSING,
+        ..parser
+    }
+}
 /// The parser a caller who will write the document uses (`for_writing`): the write jobs parse with it.
 static WRITE_OPTIONS: LazyLock<AzaJsonParser> = LazyLock::new(|| AzaJsonParser {
     for_writing: true,
@@ -481,9 +492,11 @@ fn jiter(input: &[u8]) -> usize {
     usize::from(jiter::JsonValue::parse(input, false).is_ok())
 }
 
-/// The returned variant identifies the delivering reader. The count includes all attempts.
 fn ours_converted(input: &[u8]) -> usize {
-    usize::from(black_box(partial_json_repair::parse_converted(input)).is_some())
+    usize::from(black_box(CONVERTING.parse(input)).is_ok())
+}
+fn ours_converted_strict(input: &[u8]) -> usize {
+    usize::from(black_box(CONVERTING_STRICT.parse(input)).is_ok())
 }
 
 fn json5(input: &[u8]) -> usize {
@@ -519,6 +532,9 @@ fn simd_borrowed(input: &[u8]) -> usize {
 #[cfg(pjr_native)]
 unsafe extern "C" {
     fn pjr_yyjson_parse(input: *const u8, len: usize) -> usize;
+    fn pjr_yyjson_walked(input: *const u8, len: usize, used: *mut Digest) -> bool;
+    fn pjr_simdjson_walked(input: *const u8, len: usize, used: *mut Digest) -> bool;
+    fn pjr_simdjson_gather(input: *const u8, len: usize, used: *mut Digest) -> bool;
     fn pjr_simdjson_dom_parse(input: *const u8, len: usize) -> usize;
     fn pjr_yyjson_parse_raw(input: *const u8, len: usize) -> usize;
     fn pjr_yyjson_fast(input: *const u8, len: usize) -> usize;
@@ -729,7 +745,7 @@ const SUBJECTS: &[Subject] = &subjects![
         name: "sonic-rs-rawnumber",
         run: sonic_rawnumber,
     },
-    // Our parse with numbers converted at parse, declared as its own row so converting rivals judge a converting delivery (insn.ts CV-number-delivery).
+    // The parse that converts numbers as it goes (`AzaJsonNumbers::WHILE_PARSING`), a row of its own: rivals that convert judge it (`insn.ts` `rivalsOf`).
     Subject {
         name: "ours-converted",
         run: ours_converted,
@@ -2026,6 +2042,79 @@ fn profile(subject: &str, case: &str) {
         Subject {
             name: "jiter-iter",
             run: jobs::iter_jiter,
+        },
+        // Parsed, and then every value used: what a parse leaves for later is paid here.
+        Subject {
+            name: "ours-walked",
+            run: ours_walked,
+        },
+        Subject {
+            name: "ours-converted-walked",
+            run: ours_converted_walked,
+        },
+        Subject {
+            name: "ours-each",
+            run: ours_each,
+        },
+        Subject {
+            name: "ours-converted-each",
+            run: ours_converted_each,
+        },
+        // The same uses with no document made.
+        Subject {
+            name: "ours-gather",
+            run: gather::ours,
+        },
+        Subject {
+            name: "sonic-rs-gather",
+            run: gather::sonic,
+        },
+        Subject {
+            name: "serde_json-gather",
+            run: gather::serde_json,
+        },
+        Subject {
+            name: "jiter-gather",
+            run: gather::jiter,
+        },
+        #[cfg(pjr_native)]
+        Subject {
+            name: "simdjson-gather",
+            run: simdjson_gather,
+        },
+        Subject {
+            name: "sonic-rs-walked",
+            run: sonic_walked,
+        },
+        Subject {
+            name: "simd-json-walked",
+            run: simd_walked,
+        },
+        Subject {
+            name: "serde_json-walked",
+            run: serde_walked,
+        },
+        Subject {
+            name: "jiter-walked",
+            run: jiter_walked,
+        },
+        Subject {
+            name: "struson-walked",
+            run: struson_walked,
+        },
+        Subject {
+            name: "tinyjson-walked",
+            run: tinyjson_walked,
+        },
+        #[cfg(pjr_native)]
+        Subject {
+            name: "yyjson-walked",
+            run: yyjson_walked,
+        },
+        #[cfg(pjr_native)]
+        Subject {
+            name: "simdjson-walked",
+            run: simdjson_walked,
         },
         Subject {
             name: "jiter-typed",
@@ -3855,17 +3944,6 @@ fn profile(subject: &str, case: &str) {
     if let Some(complete) = jobs::skip_evidence(subject, &doc, answer) {
         judged.push_str(&format!(r#","wholeSkip":{complete}"#));
     }
-    if subject == "ours-converted" {
-        // Inspect the result outside timing. Reconstructing dispatch from the first byte
-        // would miss a declined container or an escaped string routed to another reader.
-        use partial_json_repair::Converted;
-        let reader = match partial_json_repair::parse_converted(&doc) {
-            Some(Converted::Text(_)) => "borrowed text",
-            Some(Converted::Document(_)) => "yy",
-            None => "refused",
-        };
-        judged.push_str(&format!(r#","deliveredBy":"{reader}""#));
-    }
     if std::env::var_os("PJR_LEAST").is_some() {
         let least = rusage::least(|| {
             black_box(run(black_box(doc.as_slice())));
@@ -4300,6 +4378,7 @@ fn main() {
 /// Traversal workload only. Equal totals survive reordered records and changed values,
 /// so throughput qualifies each reader separately against the expected document.
 #[derive(Debug, Default, PartialEq)]
+#[repr(C)]
 struct Digest {
     nodes: u64,
     /// Total bytes of every string, key or value. Catches a truncated or skipped string.
@@ -4315,7 +4394,7 @@ impl Digest {
 }
 
 mod walk {
-    use partial_json_repair::{AzaJson as Ours, AzaJsonNumber, AzaJsonString};
+    use partial_json_repair::{AzaJson as Ours, AzaJsonText};
     use sonic_rs::{JsonContainerTrait as _, JsonValueTrait as _};
 
     use crate::Digest;
@@ -4326,23 +4405,36 @@ mod walk {
             Ours::Array(items) => items.iter().for_each(|i| ours(i, d)),
             Ours::Object(o) => {
                 for (k, value) in o.members() {
-                    string(&k, d);
+                    string(k, d);
                     ours(value, d);
                 }
             }
-            Ours::String(s) => string(&s, d),
-            Ours::Number(AzaJsonNumber::Double(n)) => d.sum += n,
-            // An exact number is kept as digits precisely because a double would round it; adding
-            // its rounded value back is only for the digest, never for a result.
-            Ours::Number(AzaJsonNumber::Exact(text)) => d.sum += text.parse::<f64>().unwrap_or(0.0),
+            Ours::String(s) => string(s, d),
+            // Every rival rounds what no double holds, so ours does here too.
+            Ours::Number(n) => d.sum += n.nearest(),
             Ours::Null | Ours::Undefined | Ours::Bool(_) => {}
         }
     }
 
-    fn string(s: &AzaJsonString<'_>, d: &mut Digest) {
+    /// The same by the walk a caller need not write.
+    pub fn each(v: Ours<'_>, d: &mut Digest) {
+        v.walk().for_each(|met| {
+            d.node();
+            if let Some(key) = met.key {
+                string(key, d);
+            }
+            match met.value {
+                Ours::String(s) => string(s, d),
+                Ours::Number(n) => d.sum += n.nearest(),
+                _ => {}
+            }
+        });
+    }
+
+    fn string(s: AzaJsonText<'_>, d: &mut Digest) {
         d.text += match s {
-            AzaJsonString::Text(t) => t.len() as u64,
-            AzaJsonString::Wtf8(b) => b.len() as u64,
+            AzaJsonText::Text(t) => t.len() as u64,
+            AzaJsonText::Wtf8(b) => b.len() as u64,
         };
     }
 
@@ -4430,10 +4522,16 @@ mod walk {
     }
 }
 
-fn digest_ours(input: &[u8]) -> Option<Digest> {
-    let value = OPTIONS.parse(input).ok()?.value;
+fn digest_ours(input: &[u8], parser: &AzaJsonParser) -> Option<Digest> {
+    let value = parser.parse(input).ok()?.value;
     let mut d = Digest::default();
     walk::ours(value.root(), &mut d);
+    Some(d)
+}
+fn digest_each(input: &[u8], parser: &AzaJsonParser) -> Option<Digest> {
+    let value = parser.parse(input).ok()?.value;
+    let mut d = Digest::default();
+    walk::each(value.root(), &mut d);
     Some(d)
 }
 fn digest_serde(input: &[u8]) -> Option<Digest> {
@@ -4486,29 +4584,63 @@ fn digest_sonic(input: &[u8]) -> Option<Digest> {
     Some(d)
 }
 
+/// How many values a walk met, plus one, with all it added up kept in the call.
+fn used(walk: Option<Digest>) -> usize {
+    black_box(walk).map_or(0, |d| d.nodes as usize + 1)
+}
 fn ours_walked(input: &[u8]) -> usize {
-    digest_ours(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_ours(input, &OPTIONS))
+}
+fn ours_converted_walked(input: &[u8]) -> usize {
+    used(digest_ours(input, &CONVERTING))
+}
+fn ours_each(input: &[u8]) -> usize {
+    used(digest_each(input, &OPTIONS))
+}
+fn ours_converted_each(input: &[u8]) -> usize {
+    used(digest_each(input, &CONVERTING))
+}
+#[cfg(pjr_native)]
+fn yyjson_walked(input: &[u8]) -> usize {
+    let mut d = Digest::default();
+    // SAFETY: as `yyjson`; the digest has the layout of the one in the shim.
+    let read = unsafe { pjr_yyjson_walked(input.as_ptr(), input.len(), &raw mut d) };
+    used(read.then_some(d))
+}
+#[cfg(pjr_native)]
+fn simdjson_walked(input: &[u8]) -> usize {
+    let mut d = Digest::default();
+    // SAFETY: as `yyjson_walked`.
+    let read = unsafe { pjr_simdjson_walked(input.as_ptr(), input.len(), &raw mut d) };
+    used(read.then_some(d))
+}
+#[cfg(pjr_native)]
+fn simdjson_gather(input: &[u8]) -> usize {
+    let mut d = Digest::default();
+    // SAFETY: as `yyjson_walked`.
+    let read = unsafe { pjr_simdjson_gather(input.as_ptr(), input.len(), &raw mut d) };
+    used(read.then_some(d))
 }
 fn serde_walked(input: &[u8]) -> usize {
-    digest_serde(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_serde(input))
 }
 fn jiter_walked(input: &[u8]) -> usize {
-    digest_jiter(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_jiter(input))
 }
 fn json5_walked(input: &[u8]) -> usize {
-    digest_json5(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_json5(input))
 }
 fn struson_walked(input: &[u8]) -> usize {
-    digest_struson(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_struson(input))
 }
 fn tinyjson_walked(input: &[u8]) -> usize {
-    digest_tinyjson(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_tinyjson(input))
 }
 fn simd_walked(input: &[u8]) -> usize {
-    digest_simd(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_simd(input))
 }
 fn sonic_walked(input: &[u8]) -> usize {
-    digest_sonic(input).map_or(0, |d| d.nodes as usize + 1)
+    used(digest_sonic(input))
 }
 
 const WALKED: &[Subject] = &subjects![

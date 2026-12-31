@@ -871,6 +871,10 @@ pub fn float_from_parts(
     // `parse_float` sends every truncated one through Eisel-Lemire twice and often the
     // long-mantissa re-read (1.7x the cycles on `jiter-long_significand_floats`).
     if trunc && exponent > -307 && exponent < 288 {
+        if let Some(raw) = parse_truncated_normal_fast(exponent, significant) {
+            let f = f64::from_u64_bits(raw);
+            return Some(if negative { -f } else { f });
+        }
         if let (Some(a), Some(b)) = (
             parse_floating_normal_fast(exponent, significant),
             parse_floating_normal_fast(exponent, significant + 1),
@@ -1040,15 +1044,14 @@ fn parse_float_generic<T: RawFloat>(
 #[inline(always)]
 pub fn parse_floating_normal_fast(exp10: i32, man: u64) -> Option<u64> {
     let (mut hi, lo, hi2, add, bits);
-    let mut exp2: i32;
     let mut exact = false;
     let idx = exp10 + 342;
     let sig2_ext = POWER_OF_FIVE_128[idx as usize].1;
     let sig2 = POWER_OF_FIVE_128[idx as usize].0;
 
-    let mut lz = man.leading_zeros();
+    let lz = man.leading_zeros();
     let sig1 = man << lz;
-    exp2 = ((217706 * exp10 - 4128768) >> 16) - lz as i32;
+    let exp2 = ((217706 * exp10 - 4128768) >> 16) - lz as i32;
 
     (lo, hi) = lemire::full_multiplication(sig1, sig2);
 
@@ -1066,27 +1069,53 @@ pub fn parse_floating_normal_fast(exp10: i32, man: u64) -> Option<u64> {
         }
     }
 
-    if exact {
-        lz = if hi < (1u64 << 63) { 1 } else { 0 };
-        hi <<= lz;
-        exp2 -= lz as i32;
-        exp2 += 64;
+    exact.then(|| rounded(hi, exp2))
+}
 
-        let round_up = (hi & (1u64 << (64 - 54))) > 0;
-        hi = hi.wrapping_add(if round_up { 1u64 << (64 - 54) } else { 0 });
-
-        if hi < (1u64 << (64 - 54)) {
-            hi = 1u64 << 63;
-            exp2 += 1;
-        }
-
-        hi >>= F64_BITS - F64_SIG_FULL_BITS;
-        exp2 += F64_BITS as i32 - F64_SIG_FULL_BITS as i32 + F64_SIG_BITS as i32;
-        exp2 += F64_EXP_BIAS;
-        let raw = ((exp2 as u64) << F64_SIG_BITS) | (hi & F64_SIG_MASK);
-        return Some(raw);
+/// The bits of the double nearest to every number from `man * 10^exp10` to `(man + 1) * 10^exp10`, by one
+/// product: a number whose digits behind `man` were left out has it, whatever they are. `None` where it does
+/// not decide, one time in fifty or less. `man` has nineteen digits, `exp10` lies between -307 and 287.
+///
+/// The two ends of that range are so close that they nearly always share all bits a rounding looks at, so to
+/// ask for each by itself does the same work twice.
+#[inline(always)]
+pub fn parse_truncated_normal_fast(exp10: i32, man: u64) -> Option<u64> {
+    /// The bits below the one that rounds, whichever of the two highest bits is the first set.
+    const BELOW: u64 = (1 << (64 - 54 - 1)) - 1;
+    let lz = man.leading_zeros();
+    let power = POWER_OF_FIVE_128[(exp10 + 342) as usize].0;
+    let (_, hi) = lemire::full_multiplication(man << lz, power);
+    // Up to here `man + 1` adds, for the power is below 2^64, and one more for the bits cut off the power.
+    let further = (1 << lz) + 1;
+    // Neither end of the range carries into the bit that rounds, and none is a tie.
+    let below = hi & BELOW;
+    if (below == 0) | (below + further >= BELOW) {
+        return None;
     }
-    None
+    let exp2 = ((217706 * exp10 - 4128768) >> 16) - lz as i32;
+    Some(rounded(hi, exp2))
+}
+
+/// The bits of the double nearest to a product whose upper half is `hi`, where that decides.
+#[inline(always)]
+fn rounded(mut hi: u64, mut exp2: i32) -> u64 {
+    let lz = if hi < (1u64 << 63) { 1 } else { 0 };
+    hi <<= lz;
+    exp2 -= lz;
+    exp2 += 64;
+
+    let round_up = (hi & (1u64 << (64 - 54))) > 0;
+    hi = hi.wrapping_add(if round_up { 1u64 << (64 - 54) } else { 0 });
+
+    if hi < (1u64 << (64 - 54)) {
+        hi = 1u64 << 63;
+        exp2 += 1;
+    }
+
+    hi >>= F64_BITS - F64_SIG_FULL_BITS;
+    exp2 += F64_BITS as i32 - F64_SIG_FULL_BITS as i32 + F64_SIG_BITS as i32;
+    exp2 += F64_EXP_BIAS;
+    ((exp2 as u64) << F64_SIG_BITS) | (hi & F64_SIG_MASK)
 }
 
 #[inline(always)]

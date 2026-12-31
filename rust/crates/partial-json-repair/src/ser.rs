@@ -25,7 +25,7 @@ use core::fmt::{self, Display};
 use serde::ser::{self, Serialize};
 
 use crate::de::number::{ask, gives_digits};
-use crate::value::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString, AzaJsonText};
 
 mod own;
 use own::{NumberToken, Tree};
@@ -778,9 +778,9 @@ impl Serialize for AzaJson<'_> {
             }
             Self::Number(AzaJsonNumber::Double(n)) => serializer.serialize_f64(*n),
             Self::Number(AzaJsonNumber::Exact(digits)) => {
-                serializer.serialize_newtype_struct(EXACT_TOKEN, digits.as_ref())
+                serializer.serialize_newtype_struct(EXACT_TOKEN, digits.as_str())
             }
-            Self::String(text) => serialize_text(text, serializer),
+            Self::String(text) => serialize_text(*text, serializer),
             Self::Array(crate::value::AzaJsonArray(crate::document::view::Items(place)))
             | Self::Object(crate::value::AzaJsonObject(crate::document::view::Members(place))) => {
                 let (doc, at, _) = place.open();
@@ -802,7 +802,9 @@ impl Serialize for YyNode<'_> {
         use crate::yy::Kind;
         let Self(doc, at) = *self;
         match doc.kind(at) {
-            Kind::Number => serializer.serialize_newtype_struct(OWN, &NumberToken(doc.number(at))),
+            Kind::Number | Kind::Double | Kind::Kept => {
+                serializer.serialize_newtype_struct(OWN, &NumberToken(doc.number(at)))
+            }
             Kind::Str => match doc.text(at) {
                 Some(text) => serializer.serialize_str(text),
                 // A lone surrogate is written as `serialize_text` writes any.
@@ -873,10 +875,7 @@ fn write_yy(out: &mut String, pretty: Option<usize>, doc: &crate::yy::Doc, root:
         };
         // Our writer never fails.
         let _ = match doc.kind(at) == crate::yy::Kind::Str && doc.lone_surrogate(at) {
-            true => serialize_text(
-                &AzaJsonString::Wtf8(alloc::borrow::Cow::Borrowed(doc.bytes(at))),
-                &mut writer,
-            ),
+            true => serialize_text(AzaJsonText::Wtf8(doc.bytes(at)), &mut writer),
             false => YyNode(doc, at).serialize(&mut writer),
         };
     });
@@ -896,16 +895,16 @@ impl Serialize for AzaJsonDocument<'_> {
     }
 }
 
-pub(crate) struct Text<'t, 'a>(pub(crate) &'t AzaJsonString<'a>);
+pub(crate) struct Text<'a>(pub(crate) AzaJsonText<'a>);
 
-impl Serialize for Text<'_, '_> {
+impl Serialize for Text<'_> {
     fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize_text(self.0, serializer)
     }
 }
 
 fn serialize_text<S: ser::Serializer>(
-    text: &AzaJsonString<'_>,
+    text: AzaJsonText<'_>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&text.lossy_text())
@@ -941,7 +940,7 @@ struct Build {
 }
 
 impl Build {
-    fn leaf(&mut self, value: AzaJson<'static>) -> Result<(), AzaJsonSerializeError> {
+    fn leaf(&mut self, value: AzaJson<'_>) -> Result<(), AzaJsonSerializeError> {
         self.builder.value(value);
         Ok(())
     }
@@ -961,11 +960,7 @@ impl Build {
         // the written digits answers: a double where it holds the value (2^127 does), else exact.
         let mut digits = String::new();
         write_integer(&mut digits, negative, magnitude);
-        let number = crate::number::rfc_number(digits.as_bytes()).map_or_else(
-            || AzaJsonNumber::Exact(digits.clone().into()),
-            |number| number.value(&digits, false),
-        );
-        self.leaf(AzaJson::Number(number))
+        self.leaf(AzaJson::Number(crate::number::proven(&digits)))
     }
 
     /// Opens `{"variant":` for a tuple or struct variant; `end` closes both levels.
@@ -1046,14 +1041,13 @@ impl<'b> ser::Serializer for &'b mut Build {
         self.leaf(AzaJson::Number(AzaJsonNumber::Double(v)))
     }
     fn serialize_char(self, v: char) -> Result<(), Self::Error> {
-        self.leaf(AzaJson::String(AzaJsonString::from(String::from(v))))
+        self.serialize_str(v.encode_utf8(&mut [0; 4]))
     }
     fn serialize_str(self, v: &str) -> Result<(), Self::Error> {
-        let owned = String::from(v);
         if core::mem::take(&mut self.raw) {
-            self.leaf(AzaJson::Number(AzaJsonNumber::Exact(owned.into())))
+            self.leaf(AzaJson::Number(AzaJsonNumber::Exact(v.into())))
         } else {
-            self.leaf(AzaJson::String(AzaJsonString::from(owned)))
+            self.leaf(AzaJson::String(v.into()))
         }
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<(), Self::Error> {
@@ -1371,9 +1365,9 @@ impl<'de> serde::de::Visitor<'de> for Visit<'_> {
     }
     fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<(), E> {
         match partial_json_repair_kernels::utf8_text(v) {
-            Some(digits) if self.1 => forward((self.0).leaf(AzaJson::Number(
-                AzaJsonNumber::Exact(String::from(digits).into()),
-            ))),
+            Some(digits) if self.1 => {
+                forward((self.0).leaf(AzaJson::Number(AzaJsonNumber::Exact(digits.into()))))
+            }
             _ => Err(E::invalid_type(serde::de::Unexpected::Bytes(v), &self)),
         }
     }

@@ -42,7 +42,7 @@ fn array(items: impl IntoIterator<Item = AzaJsonDocument<'static>>) -> AzaJsonDo
 }
 
 fn text(value: &str) -> AzaJsonDocument<'static> {
-    AzaJson::String(value.to_owned().into()).into()
+    AzaJsonString::from(value.to_owned()).into()
 }
 
 fn typed(name: &str) -> AzaJsonDocument<'static> {
@@ -135,7 +135,7 @@ fn with(
         };
         out.open_object();
         for (key, member) in members.members() {
-            out.key(key.clone());
+            out.key(key.into());
             out.value(member);
         }
         out.key(keyword.to_owned().into());

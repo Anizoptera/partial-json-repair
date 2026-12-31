@@ -439,7 +439,7 @@ impl Doc {
             return;
         }
         let mut text = self.owned_string(at);
-        text.push(suffix);
+        text.push(suffix.lend());
         let lone = if text.as_str().is_some() { 0 } else { LONE };
         self.vals[at] = Val {
             tag: (text.bytes().len() as u64) << 8 | Kind::Str as u64 | u64::from(lone),

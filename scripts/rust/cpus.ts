@@ -119,6 +119,10 @@ const CALLS = [
   "path=statuses.*.user.name:twitter",
   "ours-last-parse:twitter",
   "ours-write:twitter",
+  // Numbers are converted when a value is used, on each processor by steps of its own.
+  "ours-walked:canada",
+  "ours-walked:numbers",
+  "ours-walked:twitter",
   // Into a value read before: one path, then a thousand records by place and by name.
   "ours-pointer:twitter",
   "ours-items:twitter",
@@ -309,8 +313,9 @@ const time = async () => {
   );
 };
 
-/** What one call costs, the same to a few thousandths of a percent under any load (`least` in
- * `rust/bench/lean/src/rusage.rs`). */
+/** What one call costs (`least` in `rust/bench/lean/src/rusage.rs`). For this machine's own processor
+ * it repeats to a few thousandths of a percent under any load. Translated x86 code does not: one program
+ * counted twice can differ by several percent. */
 interface Cost {
   readonly insn: number;
   readonly cycles: number;
@@ -326,8 +331,8 @@ const everyCall = (cases: string) => [
         [
           "ours:",
           // Loops of their own around the same steps: what `parse` gains, these have lost.
-          "ours-converted:",
           "ours-iter:",
+          "ours-walked:",
           "ours-repair:",
           "ours-stream:|@4096",
           "ours-stream:|@16",
@@ -341,6 +346,10 @@ const everyCall = (cases: string) => [
 const LEVEL = 0.0005;
 /** How often a call that looks dearer is counted again. */
 const TURNS = 12;
+/** The same program counted again and again lands on both sides of its middle count, so another whose
+ * every count lies above that middle is dearer. One whose least count lies below it may be the same. */
+const dearer = (after: Cost, before: readonly number[]) =>
+  after.insn > middle(before) * (1 + LEVEL);
 const least = (a: Cost, b: Cost): Cost => ({
   insn: Math.min(a.insn, b.insn),
   cycles: Math.min(a.cycles, b.cycles),
@@ -376,27 +385,31 @@ const here = async (commit: string, named: readonly string[]) => {
     if (code !== 0) throw new Error(`${call}: ${err}`);
     return JSON.parse(out) as Cost;
   };
-  const calls = named.length > 0 ? named : everyCall(cases);
+  // `insn.ts` writes a published file `file/<name>`, here it is the name alone.
+  const calls =
+    named.length > 0 ? named.map((call) => call.replace(":file/", ":")) : everyCall(cases);
   const left = [...calls.entries()];
-  const lines: { text: string; most: number; fewest: number }[] = [];
+  const lines: { text: string; most: number; fewest: number; worse: boolean }[] = [];
   const refused: string[] = [];
   // A few at a time: more would only wait for each other.
   const work = async () => {
     for (let next = left.shift(); next !== undefined; next = left.shift()) {
       const [nth, call] = next;
       const pairs: [Cost, Cost][] = [];
+      let worse = false;
       for (const [before, after] of programs) {
         // oxlint-disable-next-line no-await-in-loop -- one program at a time: both at once would slow each other
         let pair: [Cost, Cost] = [await cost(before, call), await cost(after, call)];
-        // Fresh memory and the translation of x86 move some counts by a few percent, and only upwards.
-        // What costs more after many turns of both programs does so by itself.
-        for (let turn = 0; turn < TURNS && pair[1].insn > pair[0].insn * (1 + LEVEL); turn++)
-          pair = [
-            // oxlint-disable-next-line no-await-in-loop -- as above
-            least(pair[0], await cost(before, call)),
-            // oxlint-disable-next-line no-await-in-loop -- as above
-            least(pair[1], await cost(after, call)),
-          ];
+        const counted = [pair[0].insn];
+        // Fresh memory and the translation of x86 move some counts by a few percent.
+        for (let turn = 0; turn < TURNS && pair[1].insn > pair[0].insn * (1 + LEVEL); turn++) {
+          // oxlint-disable-next-line no-await-in-loop -- as above
+          const again = await cost(before, call);
+          counted.push(again.insn);
+          // oxlint-disable-next-line no-await-in-loop -- as above
+          pair = [least(pair[0], again), least(pair[1], await cost(after, call))];
+        }
+        worse ||= dearer(pair[1], counted);
         pairs.push(pair);
       }
       // A file no value stands in is no work to compare.
@@ -414,6 +427,7 @@ const here = async (commit: string, named: readonly string[]) => {
         text: `\`${call}\` ${text.join("; x86 ")}`,
         most: differs ? Infinity : Math.max(...ratios),
         fewest: Math.min(...ratios),
+        worse: worse || differs,
       };
     }
   };
@@ -424,12 +438,15 @@ const here = async (commit: string, named: readonly string[]) => {
     if (refused.length > 0) throw new Error(`no answer: ${refused.join(" ")}`);
     return;
   }
-  const worse = all.filter(({ most }) => most > 1 + LEVEL).toSorted((a, b) => b.most - a.most);
+  const byMost = all.filter(({ most }) => most > 1 + LEVEL).toSorted((a, b) => b.most - a.most);
+  const worse = byMost.filter((line) => line.worse);
+  const unsettled = byMost.filter((line) => !line.worse);
   const better = all.filter(({ most, fewest }) => most <= 1 + LEVEL && fewest < 1 - LEVEL);
   console.log(
-    `WORSE ${worse.length}, better ${better.length}, of ${all.length} calls; ${refused.length} without an answer`,
+    `WORSE ${worse.length}, better ${better.length}, within what the old program varies by ${unsettled.length}, of ${all.length} calls; ${refused.length} without an answer`,
   );
   for (const { text } of worse) console.log(`worse ${text}`);
+  for (const { text } of unsettled) console.log(`unsettled ${text}`);
   for (const { text } of better.toSorted((a, b) => a.fewest - b.fewest).slice(0, 12))
     console.log(`better ${text}`);
   if (worse.length > 0) process.exitCode = 1;

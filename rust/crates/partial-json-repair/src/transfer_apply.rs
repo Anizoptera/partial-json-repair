@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::transfer_graph::{Graph, Id, Members, Name, Node, Pending, Text};
 use crate::transfer_protocol::{COPY, LENGTH, LINK, REMOVE, REPLACE, TEXT};
-use crate::{AzaJson, AzaJsonArray, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonArray, AzaJsonNumber, AzaJsonText};
 
 type Checked<T> = Result<T, &'static str>;
 pub(crate) fn array<'a>(value: AzaJson<'a>) -> Checked<AzaJsonArray<'a>> {
@@ -24,7 +24,7 @@ pub(crate) fn array<'a>(value: AzaJson<'a>) -> Checked<AzaJsonArray<'a>> {
 pub(crate) fn field<'a>(items: AzaJsonArray<'a>, index: usize) -> Checked<AzaJson<'a>> {
     items.get(index).ok_or("The transfer tuple is too short.")
 }
-fn string<'a>(value: AzaJson<'a>) -> Checked<AzaJsonString<'a>> {
+fn string<'a>(value: AzaJson<'a>) -> Checked<AzaJsonText<'a>> {
     if let AzaJson::String(text) = value {
         Ok(text)
     } else {
@@ -154,7 +154,7 @@ fn path(encoded: AzaJson<'_>, cursor: &mut Vec<Name>) -> Checked<Vec<Name>> {
     }
     let mut keys = cursor[..keep].to_vec();
     for key in parts.iter().skip(1) {
-        keys.push(Arc::new(string(key)?.clone().into_owned()));
+        keys.push(Arc::new(string(key)?.into_owned()));
     }
     cursor.clone_from(&keys);
     Ok(keys)
@@ -378,8 +378,8 @@ impl Stage<'_> {
         for entry in table.iter() {
             let node = array(entry)?;
             let kind = string(node.get(0).ok_or("The value node has no kind.")?)?;
-            let kind = kind.text().ok_or("The value kind is not text.")?;
-            let value = match (kind.as_ref(), node.len()) {
+            let kind = kind.as_str().ok_or("The value kind is not text.")?;
+            let value = match (kind, node.len()) {
                 ("null", 1) => Node::Null,
                 ("undefined", 1) => Node::Undefined,
                 ("boolean", 2) => {
@@ -394,19 +394,19 @@ impl Stage<'_> {
                 ("number", 2) => {
                     let text = string(field(node, 1)?)?;
                     let text = text
-                        .text()
+                        .as_str()
                         .ok_or("A number spelling cannot contain a surrogate.")?;
-                    Node::Double(number(&text)?)
+                    Node::Double(number(text)?)
                 }
                 ("exact", 2) => {
                     let text = string(field(node, 1)?)?;
                     let text = text
-                        .text()
+                        .as_str()
                         .ok_or("An exact number spelling cannot contain a surrogate.")?;
-                    if !crate::json_number_syntax::plain_number(&text) {
+                    if !crate::json_number_syntax::plain_number(text) {
                         return Err("The exact value needs a JSON number token.");
                     }
-                    Node::Exact(Arc::from(text.as_ref()))
+                    Node::Exact(Arc::from(text))
                 }
                 ("array", 3) => Node::Array {
                     length: extent(field(node, 1)?)?,
@@ -433,7 +433,7 @@ impl Stage<'_> {
                     if entry.len() != 2 {
                         return Err("A member needs a key and node reference.");
                     }
-                    let key = Arc::new(string(field(entry, 0)?)?.clone().into_owned());
+                    let key = Arc::new(string(field(entry, 0)?)?.into_owned());
                     let value = *ids
                         .get(natural(field(entry, 1)?)?)
                         .ok_or("A member references a missing node.")?;

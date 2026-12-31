@@ -1,6 +1,5 @@
 //! Borrow applied values, including graph links the owned JSON tree cannot represent.
 
-use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -66,7 +65,7 @@ impl<'a> AzaJsonTransferValue<'a> {
     pub fn as_number(self) -> Option<AzaJsonNumber<'a>> {
         match self.node() {
             Node::Double(value) => Some(AzaJsonNumber::Double(*value)),
-            Node::Exact(text) => Some(AzaJsonNumber::Exact(Cow::Borrowed(text))),
+            Node::Exact(text) => Some(AzaJsonNumber::Exact((&**text).into())),
             _ => None,
         }
     }
@@ -172,7 +171,7 @@ impl<'a> AzaJsonTransferValue<'a> {
     fn object_entry(self, key: &'a AzaJsonString<'static>, id: Id) -> (AzaJsonPathStep<'a>, Self) {
         let key = key.lend();
         (
-            AzaJsonPathStep::Key(key),
+            AzaJsonPathStep::Key(key.into()),
             Self {
                 graph: self.graph,
                 id,

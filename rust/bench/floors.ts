@@ -214,6 +214,12 @@ const EVENT: Step = {
   cost: 6,
   why: "a table automaton step per grammar event, no node written (search-rare evidence: about 6 reachable)",
 };
+const USE: Step = {
+  step: "use each value",
+  unit: "value",
+  cost: 6,
+  why: "one load of the entry, a branch on its kind, an addition and the step to the next entry; the end of a list or object is known from its count. Invalid if a walk is counted below it",
+};
 const KEY_TEST: Step = {
   step: "test each key",
   unit: "key",
@@ -371,6 +377,13 @@ export const STEPS = {
   str: PARSE,
   // Numbers converted while parsing: the conversion is part of writing each number node.
   converted: PARSE,
+  // Parsed, then every value used once: a load, a test of its kind and what is done with it.
+  walked: [...PARSE, USE],
+  "converted-walked": [...PARSE, USE],
+  each: [...PARSE, USE],
+  "converted-each": [...PARSE, USE],
+  // The same uses while the text is read: nothing is written.
+  gather: [...SCAN, EVENT, USE, REPAIR],
   exact: [...PARSE, EXACT],
   nested: [...PARSE, REPARSE_NESTED],
   typed: [...SCAN, FILL],
@@ -537,6 +550,11 @@ export const OUTPUT: Record<keyof typeof STEPS, Output> = {
   str: "tree",
   // The parse with numbers converted at parse (insn.ts `ours-converted`).
   converted: "tree",
+  walked: "values",
+  "converted-walked": "values",
+  each: "values",
+  "converted-each": "values",
+  gather: "values",
   exact: "tree",
   nested: "tree",
   "typed-reply": "typed",

@@ -28,10 +28,10 @@ fn ranges_reject_bad_declarations_and_preserve_ineligible_source() {
         ..Rule::default()
     };
     let source = AzaJson::Number(Number::Double(2.0));
-    let output = normalize(&rule, &source);
+    let output = normalize(&rule, source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     assert!(output.changes.iter().any(|entry| entry.kind
         == partial_json_repair::AzaJsonNormalizationChangeKind::ConversionFailed(
@@ -39,7 +39,7 @@ fn ranges_reject_bad_declarations_and_preserve_ineligible_source() {
         )));
     let source = AzaJson::Number(Number::Double(0.5));
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
@@ -63,7 +63,7 @@ fn scaling_survives_finite_extremes_and_keeps_endpoint_signed_zero() {
             ..Rule::default()
         };
         let source = AzaJson::Number(Number::Double(input));
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert!(
             matches!(output.value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(Number::Double(value))) if value.to_bits() == expected.to_bits()),
             "input {input}, expected {expected}"
@@ -81,7 +81,7 @@ fn scaling_survives_finite_extremes_and_keeps_endpoint_signed_zero() {
         };
         let source = AzaJson::Number(Number::Double(input));
         assert!(
-            matches!(normalize(&rule, &source).value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(Number::Double(value))) if value.to_bits() == expected.to_bits())
+            matches!(normalize(&rule, source).value.as_ref().map(AzaJsonDocument::root), Some(AzaJson::Number(Number::Double(value))) if value.to_bits() == expected.to_bits())
         );
     }
 }

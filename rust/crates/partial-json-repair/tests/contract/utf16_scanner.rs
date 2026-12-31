@@ -2,7 +2,7 @@
 
 use partial_json_repair::{
     AzaJson, AzaJsonDangerousKeyPolicy, AzaJsonParser, AzaJsonPathSegment, AzaJsonString,
-    AzaJsonUtf16, canonical_of,
+    AzaJsonText, AzaJsonUtf16, canonical_of,
 };
 
 #[test]
@@ -57,7 +57,7 @@ fn lone_units_are_never_replaced() {
     let source = [0x22, 0xd800, 0x61, 0xdc00, 0x22];
     let source_utf16 = AzaJsonUtf16::new(&source);
     let read = parser.parse(&source_utf16).expect("raw units");
-    let AzaJson::String(value @ AzaJsonString::Wtf8(_)) = read.value.root() else {
+    let AzaJson::String(value @ AzaJsonText::Wtf8(_)) = read.value.root() else {
         panic!("expected lossless string");
     };
     assert_eq!(value.code_units().collect::<Vec<_>>(), &source[1..4]);

@@ -69,12 +69,13 @@ impl<'d> Stands<'d> {
 
     /// The text of a string or number; the inner `None` for a value that is kept without a place.
     fn own_place(&self, at: usize) -> Option<Option<Range<usize>>> {
-        let start = self.doc.vals[at].payload as usize;
-        match self.doc.kind(at) {
+        let val = self.doc.vals[at].as_text();
+        let start = val.payload as usize;
+        match val.kind() {
             Kind::Str if self.undamaged => {
                 Some(Some(start - 1..closing_quote(self.json, start)? + 1))
             }
-            Kind::Number if self.undamaged => Some(Some(start..start + self.doc.bytes(at).len())),
+            Kind::Number if self.undamaged => Some(Some(start..start + val.len())),
             Kind::Str => {
                 // Damage may have ended it before a quote, so the text has to spell all of it.
                 let open = start.checked_sub(1)?;
@@ -88,7 +89,7 @@ impl<'d> Stands<'d> {
                 self.framed(own).map(Some)
             }
             Kind::Number => {
-                let text = self.doc.bytes(at);
+                let text = self.doc.bytes_of(val);
                 let end = start + text.len();
                 if self.json.get(start..end) != Some(text) {
                     return None;

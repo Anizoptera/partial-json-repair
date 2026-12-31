@@ -74,6 +74,7 @@ export function writerControls(
   const controls = {
     duplicate_keys: "TypeScript parse resolves repeated members at their first position",
     for_writing: "A native optimization hint must preserve the encoded result",
+    numbers: "A native optimization hint must preserve the encoded result",
   } satisfies Record<(typeof FIXED_BY_BINDING)[number], string>;
   emit("writer input", {
     text,
@@ -92,8 +93,8 @@ export function writerControls(
     });
     for (const duplicate_keys of ["Keep", "Resolve"]) {
       const expected = duplicate_keys === "Keep" ? text : resolved;
-      for (const for_writing of [false, true]) {
-        const prefix = [form, duplicate_keys, for_writing, ""].join(" ");
+      for (const hint of ["none", "for_writing", "numbers"]) {
+        const prefix = [form, duplicate_keys, hint, ""].join(" ");
         const index = lines.findIndex((line) => line.startsWith(prefix));
         const actual = index < 0 ? undefined : lines.splice(index, 1)[0]?.slice(prefix.length);
         emit(
@@ -102,7 +103,7 @@ export function writerControls(
             : actual === expected
               ? "writer matched"
               : "writer differs",
-          { side: "Rust", form, duplicate_keys, for_writing, expected, actual },
+          { side: "Rust", form, duplicate_keys, hint, expected, actual },
         );
       }
     }

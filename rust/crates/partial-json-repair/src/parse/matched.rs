@@ -1015,7 +1015,7 @@ mod tests {
         let reads = Reads::of(&parser);
         let lines = inputs.join("\n");
         let mut roots = Vec::new();
-        let (batch, _) = crate::yy::read_lines(
+        let (batch, _) = crate::yy::read_lines::<false>(
             lines.as_bytes(),
             crate::yy::Lines {
                 first: true,

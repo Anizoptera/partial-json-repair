@@ -518,7 +518,7 @@ mod tests {
         else {
             panic!("cancelled quoted root lost its prefix");
         };
-        assert!(!text.text().expect("valid source text").is_empty());
+        assert!(!text.as_str().expect("valid source text").is_empty());
         let body = "\\n猫".repeat(8193);
         let source = format!(r#"["{body}"]"#);
         let AzaJsonProgress::Paused(next) =
@@ -529,7 +529,7 @@ mod tests {
         let recovered = next.cancel().recovered.expect("partial array");
         let prefix = recovered.root().item(0).expect("partial string");
         let text = prefix.text().expect("valid prefix");
-        assert!(text.starts_with("\n猫") && "\n猫".repeat(8193).starts_with(&*text));
+        assert!(text.starts_with("\n猫") && "\n猫".repeat(8193).starts_with(text));
         let source = format!("{{\"{}\":1}}", "k".repeat(8193));
         let AzaJsonProgress::Paused(next) =
             parser.operation(source.as_str()).step(NonZeroUsize::MIN)

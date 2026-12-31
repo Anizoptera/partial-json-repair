@@ -114,7 +114,7 @@ mod tests {
         };
         *met += 1;
         assert_eq!(canonical_of(&place.value()), canonical_of(value));
-        assert_eq!(place.text(), value.text().as_deref());
+        assert_eq!(place.text(), value.text());
         let double = match value {
             AzaJson::Number(crate::AzaJsonNumber::Double(double)) => Some(*double),
             _ => None,

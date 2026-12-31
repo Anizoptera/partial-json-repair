@@ -14,7 +14,10 @@
 //! closed one holds how many values stand in it, not where they stand, so only those that reach from
 //! piece to piece are touched again when the pieces are put together ([`join`]).
 
-use super::{Doc, Kind, NONE, PAD, Reader, Stop, Val, Want, holds_children, kind_of, values_about};
+use super::{
+    Doc, Kind, NONE, PAD, Reader, Stop, Val, Want, end_of_string, holds_children, kind_of,
+    lone_quote, values_about,
+};
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
@@ -131,26 +134,6 @@ fn behind_a_comma(text: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-/// Whether no backslash takes the quote at `at` for text.
-fn lone_quote(text: &[u8], at: usize) -> bool {
-    let slashes = text[..at].iter().rev().take_while(|&&byte| byte == b'\\');
-    slashes.count() % 2 == 0
-}
-
-/// Behind the quote that ends the string whose text starts at `at`.
-fn end_of_string(text: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        at += partial_json_repair_kernels::find(text.get(at..)?, b"\"");
-        if at >= text.len() {
-            return None;
-        }
-        if lone_quote(text, at) {
-            return Some(at + 1);
-        }
-        at += 1;
-    }
-}
-
 /// Which kind of container the comma before `text` parts the values of: a string with a colon behind it
 /// is a key.
 fn kind_around(text: &[u8]) -> Option<Kind> {
@@ -169,7 +152,7 @@ impl Piece {
     /// Reads `source`, copied into `room`, which has `PAD` more bytes. `first`: the text starts with it.
     /// `utf8`: it is known to be text. `vals` is a buffer for its values. `None`: it is damaged, or a cut
     /// was wrong.
-    fn read(
+    fn read<const CONVERT: bool>(
         source: &[u8],
         room: &mut [MaybeUninit<u8>],
         first: bool,
@@ -203,7 +186,7 @@ impl Piece {
         // Most values take more.
         vals.reserve(source.len() / 4 + 4);
         vals.push(Val { tag: 0, payload: 0 });
-        let mut reader = Reader::<false, false>::whole(base, end, &mut vals, depth, false);
+        let mut reader = Reader::<CONVERT, false, false>::whole(base, end, &mut vals, depth, false);
         let mut cur = reader.ws(base);
         let stop = loop {
             let read = match kind {
@@ -405,8 +388,11 @@ impl<'v> Laid<'v> {
 
 /// The values of a piece whose text starts at `behind`, without the one that stands for the container
 /// around.
-fn moved(vals: &[Val], behind: usize) -> impl Iterator<Item = Val> {
+fn moved<const CONVERT: bool>(vals: &[Val], behind: usize) -> impl Iterator<Item = Val> {
     vals[1..].iter().map(move |val| {
+        if CONVERT && val.is_converted() {
+            return val.converted_behind(behind);
+        }
         let in_text = matches!(kind_of(val.tag), Kind::Str | Kind::Number);
         Val {
             tag: val.tag,
@@ -421,7 +407,7 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// [`parse_known`](super::parse_known) on up to `threads` threads, for text worth it. `None` tells nothing
 /// of the text.
-pub(crate) fn parse_on_threads(
+pub(crate) fn parse_on_threads<const CONVERT: bool>(
     input: &[u8],
     max_depth: usize,
     utf8: bool,
@@ -430,10 +416,10 @@ pub(crate) fn parse_on_threads(
     if threads.get() == 1 {
         return None;
     }
-    read_cut(input, &cuts(input, PIECE), max_depth, utf8, threads)
+    read_cut::<CONVERT>(input, &cuts(input, PIECE), max_depth, utf8, threads)
 }
 
-fn read_cut(
+fn read_cut<const CONVERT: bool>(
     input: &[u8],
     cuts: &[usize],
     max_depth: usize,
@@ -463,7 +449,7 @@ fn read_cut(
     share(threads, count, |nth| {
         let vals = lock(&spare).pop().unwrap_or_default();
         let mut room = lock(&rooms[nth]);
-        let piece = Piece::read(source(nth), &mut room, nth == 0, vals, max_depth, utf8);
+        let piece = Piece::read::<CONVERT>(source(nth), &mut room, nth == 0, vals, max_depth, utf8);
         let Some(piece) = piece else {
             return false;
         };
@@ -473,7 +459,7 @@ fn read_cut(
             let Some(Turn { nth, vals, room }) = lock(&laid).turn() else {
                 return true;
             };
-            for (place, val) in room.iter_mut().zip(moved(&vals, behind(nth))) {
+            for (place, val) in room.iter_mut().zip(moved::<CONVERT>(&vals, behind(nth))) {
                 place.write(val);
             }
             lock(&spare).push(vals);
@@ -491,7 +477,7 @@ fn read_cut(
     // There were more values than expected.
     vals.reserve_exact(read[next..].iter().map(|piece| piece.count).sum());
     for (nth, piece) in read.iter().enumerate().skip(next) {
-        vals.extend(moved(&piece.vals, behind(nth)));
+        vals.extend(moved::<CONVERT>(&piece.vals, behind(nth)));
     }
     let closed = join(&read, max_depth)?;
     for (at, val) in closed {

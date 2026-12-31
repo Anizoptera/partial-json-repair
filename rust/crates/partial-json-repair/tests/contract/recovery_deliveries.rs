@@ -114,7 +114,7 @@ fn recovery_deliveries_json5() {
         }
         let fixed = OPTIONS.repair(input).unwrap();
         check_stepped(case, input, &fixed);
-        check(&fixed.value.text().unwrap(), fixed.completion);
+        check(fixed.value.as_str().unwrap(), fixed.completion);
     }
 }
 

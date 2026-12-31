@@ -111,6 +111,14 @@ subject!(
 subject!(jiter, "jiter through its `serde` feature.", |input| {
     jiter::serde::from_slice(input)
 });
-subject!(port_yy, "A yy document, then the type.", |input| {
-    crate::yy_typed::from_slice(input)
-});
+subject!(
+    port_yy,
+    "A document with its numbers converted, then the type.",
+    |input| {
+        crate::CONVERTING
+            .parse(input)
+            .ok()
+            .and_then(|read| Some(read.value.deserialize::<T>().ok()?.value))
+            .ok_or(())
+    }
+);

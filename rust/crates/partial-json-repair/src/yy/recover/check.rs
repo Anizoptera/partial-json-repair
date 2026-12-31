@@ -216,6 +216,13 @@ pub(crate) fn is_json_to(json: &[u8], key: usize, max_depth: usize) -> bool {
 
 /// A member of an object: where its key opens and closes, where its value starts, and what ended the
 /// one before it: the comma, or the opener for the first.
+#[cfg_attr(
+    not(feature = "merge"),
+    allow(
+        dead_code,
+        reason = "only merging asks where the parts of a member stand"
+    )
+)]
 pub(crate) struct Member {
     pub(crate) after: usize,
     pub(crate) quote: usize,

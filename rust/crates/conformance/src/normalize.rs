@@ -11,7 +11,7 @@ use partial_json_repair::{
     AzaJsonNormalizationField, AzaJsonNormalizationKind, AzaJsonNormalizationLiteral,
     AzaJsonNormalizationLookup, AzaJsonNormalizationReading, AzaJsonNormalizationRule,
     AzaJsonNormalizationScale, AzaJsonNormalizationSource, AzaJsonNormalizationSplit,
-    AzaJsonNormalizationState, AzaJsonNumber, AzaJsonPathStep, AzaJsonString, AzaJsonSuccess, JSON,
+    AzaJsonNormalizationState, AzaJsonNumber, AzaJsonPathStep, AzaJsonSuccess, AzaJsonText, JSON,
     canonical_of, normalize,
 };
 
@@ -47,11 +47,11 @@ fn pair(value: Option<AzaJson<'static>>) -> [f64; 2] {
 /// A source path: a key string or an array of keys and indices.
 fn path(value: AzaJson<'static>) -> &'static [AzaJsonPathStep<'static>] {
     match value {
-        AzaJson::String(key) => Box::leak(Box::new([AzaJsonPathStep::Key(key.clone())])),
+        AzaJson::String(key) => Box::leak(Box::new([AzaJsonPathStep::Key(key.into())])),
         AzaJson::Array(steps) => steps
             .iter()
             .map(|step| match step {
-                AzaJson::String(key) => AzaJsonPathStep::Key(key.clone()),
+                AzaJson::String(key) => AzaJsonPathStep::Key(key.into()),
                 other => AzaJsonPathStep::Index(number(other) as usize),
             })
             .collect::<Vec<_>>()
@@ -85,10 +85,10 @@ fn conversion(value: AzaJson<'static>) -> AzaJsonNormalizationConversion<'static
         _ => None,
     };
     if let AzaJson::String(kind) = value {
-        return simple(&kind.text().expect("a seed kind")).expect("a known conversion");
+        return simple(kind.as_str().expect("a seed kind")).expect("a known conversion");
     }
     let kind = member(&value, "kind").and_then(|kind| match kind {
-        AzaJson::String(kind) => kind.text().map(|text| text.into_owned()),
+        AzaJson::String(kind) => kind.as_str(),
         _ => None,
     });
     let kind = kind.expect("a conversion object names its kind");
@@ -99,7 +99,7 @@ fn conversion(value: AzaJson<'static>) -> AzaJsonNormalizationConversion<'static
         )
         .expect("seed bounds are valid")
     };
-    match kind.as_str() {
+    match kind {
         "lookup" => {
             let Some(AzaJson::Object(table)) = member(&value, "values") else {
                 panic!("lookup values must be an object");
@@ -108,11 +108,11 @@ fn conversion(value: AzaJson<'static>) -> AzaJsonNormalizationConversion<'static
                 let literal = match literal {
                     AzaJson::Null => AzaJsonNormalizationLiteral::Null,
                     AzaJson::Bool(b) => AzaJsonNormalizationLiteral::Bool(b),
-                    AzaJson::Number(n) => AzaJsonNormalizationLiteral::Number(n.clone()),
-                    AzaJson::String(s) => AzaJsonNormalizationLiteral::String(s.clone()),
+                    AzaJson::Number(n) => AzaJsonNormalizationLiteral::Number(n),
+                    AzaJson::String(s) => AzaJsonNormalizationLiteral::String(s.into()),
                     _ => panic!("lookup values are scalars"),
                 };
-                (key.clone(), literal)
+                (key, literal)
             });
             C::Lookup(leak(AzaJsonNormalizationLookup::new(entries)))
         }
@@ -126,24 +126,24 @@ fn conversion(value: AzaJson<'static>) -> AzaJsonNormalizationConversion<'static
         "clamp" => C::Clamp(bounds()),
         "within" => C::Within(bounds()),
         "round" => match member(&value, "mode").and_then(|mode| match mode {
-            AzaJson::String(mode) => mode.text().map(|text| text.into_owned()),
+            AzaJson::String(mode) => mode.as_str(),
             _ => None,
         }) {
-            Some(mode) if mode == "floor" => C::Floor,
-            Some(mode) if mode == "ceil" => C::Ceil,
+            Some("floor") => C::Floor,
+            Some("ceil") => C::Ceil,
             _ => C::Round,
         },
         "join" => match member(&value, "separator") {
-            Some(AzaJson::String(separator)) => C::Join(leak(separator.clone())),
+            Some(AzaJson::String(separator)) => C::Join(leak(separator.into())),
             _ => panic!("join separator is a string"),
         },
         "split" => {
-            let parts: Vec<AzaJsonString<'static>> = match member(&value, "separator") {
-                Some(AzaJson::String(one)) => vec![one.clone()],
+            let parts: Vec<AzaJsonText<'static>> = match member(&value, "separator") {
+                Some(AzaJson::String(one)) => vec![one],
                 Some(AzaJson::Array(many)) => many
                     .iter()
                     .map(|part| match part {
-                        AzaJson::String(part) => part.clone(),
+                        AzaJson::String(part) => part,
                         _ => panic!("split separators are strings"),
                     })
                     .collect(),
@@ -181,7 +181,7 @@ fn rule(value: AzaJson<'static>) -> AzaJsonNormalizationRule<'static> {
             fields
                 .members()
                 .map(|(name, field)| AzaJsonNormalizationField {
-                    name: name.clone(),
+                    name: name.into(),
                     rule: leak(rule(field)),
                 })
                 .collect::<Vec<_>>()
@@ -243,7 +243,7 @@ pub(crate) fn observe(
     seed: &AzaJson<'_>,
     parsed: &Result<AzaJsonSuccess<'_, AzaJsonDocument<'_>>, impl Sized>,
 ) -> String {
-    let seed = leak(AzaJsonDocument::from(seed.clone()).into_owned());
+    let seed = leak(AzaJsonDocument::from(*seed).into_owned());
     let rule = leak(rule(seed.root()));
     let normalized = match parsed {
         Ok(success) => normalize(

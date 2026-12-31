@@ -5,7 +5,7 @@ use super::{
     ARRAY, AzaJsonSchema, AzaJsonUnrecognizedKeyword, BOOLEAN, Checks, INTEGER, NULL, NUMBER, Node,
     OBJECT, STRING,
 };
-use crate::value::{AzaJson, AzaJsonArray, AzaJsonDocument, AzaJsonString};
+use crate::value::{AzaJson, AzaJsonArray, AzaJsonDocument, AzaJsonString, AzaJsonText};
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -22,7 +22,7 @@ pub(super) fn build(schema: &AzaJson<'_>) -> AzaJsonSchema {
         unrecognized: Vec::new(),
         pending: Vec::new(),
     };
-    compiler.reserve(schema.clone(), None);
+    compiler.reserve(*schema, None);
     while let Some((at, schema)) = compiler.pending.pop() {
         compiler.fill(at, schema);
     }
@@ -47,7 +47,7 @@ pub(super) fn build(schema: &AzaJson<'_>) -> AzaJsonSchema {
                 compiler.unrecognized.push(AzaJsonUnrecognizedKeyword {
                     keyword: "$ref".to_owned(),
                     pointer,
-                    value: AzaJson::String(target.into()).into(),
+                    value: AzaJsonString::from(target).into(),
                 });
             }
         }
@@ -154,7 +154,7 @@ fn percent_decode(text: &str) -> Option<String> {
 
 /// Appends one JSON Pointer reference token: `key` as text (an unpaired surrogate read as `MALFORMED_BYTE` per byte),
 /// with `~` and `/` escaped.
-fn push_token(out: &mut String, key: &AzaJsonString<'_>) {
+fn push_token(out: &mut String, key: AzaJsonText<'_>) {
     out.push('/');
     for c in key.lossy_text().chars() {
         match c {
@@ -172,13 +172,13 @@ fn push_token(out: &mut String, key: &AzaJsonString<'_>) {
 /// pointer up front cost most of a compile's allocations.
 struct Link<'s> {
     parent: usize,
-    keyword: AzaJsonString<'s>,
+    keyword: AzaJsonText<'s>,
     inside: Inside<'s>,
 }
 
 enum Inside<'s> {
     Value,
-    Member(AzaJsonString<'s>),
+    Member(AzaJsonText<'s>),
     Item(usize),
 }
 
@@ -260,7 +260,7 @@ impl<'s> Compiler<'s> {
         self.unrecognized.push(AzaJsonUnrecognizedKeyword {
             keyword: keyword.to_owned(),
             pointer,
-            value: AzaJsonDocument::from(value.clone()).into_owned(),
+            value: AzaJsonDocument::from(*value).into_owned(),
         });
     }
 
@@ -275,10 +275,10 @@ impl<'s> Compiler<'s> {
         }
         let mut out = String::new();
         for link in path.iter().rev() {
-            push_token(&mut out, &link.keyword);
+            push_token(&mut out, link.keyword);
             match &link.inside {
                 Inside::Value => {}
-                Inside::Member(name) => push_token(&mut out, name),
+                Inside::Member(name) => push_token(&mut out, *name),
                 Inside::Item(index) => {
                     use core::fmt::Write;
                     let _ = write!(out, "/{index}");
@@ -317,15 +317,14 @@ impl<'s> Compiler<'s> {
         let mut nullable = false;
         let mut additional_items = None;
         for (key, value) in object.members() {
-            let Some(keyword) = key.text() else {
+            let Some(keyword) = key.as_str() else {
                 let name = key.lossy_text().into_owned();
                 self.unrecognized(&name, at, &value);
                 continue;
             };
-            let keyword: &str = &keyword;
             let here = || Link {
                 parent: at,
-                keyword: key.clone(),
+                keyword: key,
                 inside: Inside::Value,
             };
             // `false` lists the keyword as unrecognized: information for the caller, never a refusal.
@@ -337,51 +336,50 @@ impl<'s> Compiler<'s> {
                     .then(|| nullable = matches!(value, AzaJson::Bool(true)))
                     .is_some(),
                 "properties" => self
-                    .members(value.clone(), at, &key)
+                    .members(value, at, key)
                     .map(|list| checks.properties = list)
                     .is_some(),
                 "required" => names(&value).map(|list| checks.required = list).is_some(),
                 "additionalProperties" => {
-                    checks.additional = Some(self.reserve(value.clone(), Some(here())));
+                    checks.additional = Some(self.reserve(value, Some(here())));
                     true
                 }
-                "items" => match value.clone() {
+                "items" => match value {
                     // Draft-07 tuple form, the same meaning as 2020-12 `prefixItems`.
                     AzaJson::Array(schemas) => {
-                        checks.prefix = self.list(schemas, at, &key);
+                        checks.prefix = self.list(schemas, at, key);
                         true
                     }
                     _ => {
-                        checks.items = Some(self.reserve(value.clone(), Some(here())));
+                        checks.items = Some(self.reserve(value, Some(here())));
                         true
                     }
                 },
                 "additionalItems" => {
-                    additional_items = Some(self.reserve(value.clone(), Some(here())));
+                    additional_items = Some(self.reserve(value, Some(here())));
                     true
                 }
-                "prefixItems" => match value.clone() {
+                "prefixItems" => match value {
                     AzaJson::Array(schemas) => {
-                        checks.prefix = self.list(schemas, at, &key);
+                        checks.prefix = self.list(schemas, at, key);
                         true
                     }
                     _ => false,
                 },
                 "enum" => match value {
                     AzaJson::Array(_) => {
-                        checks.enumeration =
-                            Some(AzaJsonDocument::from(value.clone()).into_owned());
+                        checks.enumeration = Some(AzaJsonDocument::from(value).into_owned());
                         true
                     }
                     _ => false,
                 },
                 "const" => {
-                    checks.constant = Some(AzaJsonDocument::from(value.clone()).into_owned());
+                    checks.constant = Some(AzaJsonDocument::from(value).into_owned());
                     true
                 }
-                "allOf" | "anyOf" | "oneOf" => match value.clone() {
+                "allOf" | "anyOf" | "oneOf" => match value {
                     AzaJson::Array(schemas) if !schemas.is_empty() => {
-                        let list = self.list(schemas, at, &key);
+                        let list = self.list(schemas, at, key);
                         match canonical(keyword) {
                             "allOf" => checks.all_of = list,
                             "anyOf" => checks.any_of = list,
@@ -393,12 +391,12 @@ impl<'s> Compiler<'s> {
                 },
                 "$ref" => match &value {
                     AzaJson::String(target) => target
-                        .text()
-                        .map(|target| self.refs.push((at, target.into_owned())))
+                        .as_str()
+                        .map(|target| self.refs.push((at, target.to_owned())))
                         .is_some(),
                     _ => false,
                 },
-                "$defs" | "definitions" => self.members(value.clone(), at, &key).is_some(),
+                "$defs" | "definitions" => self.members(value, at, key).is_some(),
                 "x-atomic" => matches!(value, AzaJson::Bool(_))
                     .then(|| checks.atomic = matches!(value, AzaJson::Bool(true)))
                     .is_some(),
@@ -427,7 +425,7 @@ impl<'s> Compiler<'s> {
         &mut self,
         schemas: AzaJsonArray<'s>,
         parent: usize,
-        keyword: &AzaJsonString<'s>,
+        keyword: AzaJsonText<'s>,
     ) -> Vec<usize> {
         schemas
             .iter()
@@ -435,7 +433,7 @@ impl<'s> Compiler<'s> {
             .map(|(index, schema)| {
                 let link = Link {
                     parent,
-                    keyword: keyword.clone(),
+                    keyword,
                     inside: Inside::Item(index),
                 };
                 self.reserve(schema, Some(link))
@@ -449,7 +447,7 @@ impl<'s> Compiler<'s> {
         &mut self,
         value: AzaJson<'s>,
         parent: usize,
-        keyword: &AzaJsonString<'s>,
+        keyword: AzaJsonText<'s>,
     ) -> Option<Vec<(AzaJsonString<'static>, usize)>> {
         let AzaJson::Object(object) = value else {
             return None;
@@ -460,8 +458,8 @@ impl<'s> Compiler<'s> {
                 .map(|(name, schema)| {
                     let link = Link {
                         parent,
-                        keyword: keyword.clone(),
-                        inside: Inside::Member(name.clone()),
+                        keyword,
+                        inside: Inside::Member(name),
                     };
                     let node = self.reserve(schema, Some(link));
                     (name.into_owned(), node)
@@ -568,8 +566,8 @@ fn type_set(value: &AzaJson<'_>) -> Option<u8> {
         let AzaJson::String(name) = name else {
             return None;
         };
-        let name = name.text()?;
-        Some(match normal(&name, &mut [0; 48]) {
+        let name = name.as_str()?;
+        Some(match normal(name, &mut [0; 48]) {
             "null" | "none" | "nil" => NULL,
             "boolean" | "bool" => BOOLEAN,
             "object" | "dict" | "map" | "record" => OBJECT,
@@ -595,7 +593,7 @@ fn names(value: &AzaJson<'_>) -> Option<Vec<AzaJsonString<'static>>> {
     names
         .iter()
         .map(|name| match name {
-            AzaJson::String(name) => Some(name.clone().into_owned()),
+            AzaJson::String(name) => Some(name.into_owned()),
             _ => None,
         })
         .collect()

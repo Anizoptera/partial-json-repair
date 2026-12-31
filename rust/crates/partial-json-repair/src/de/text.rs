@@ -1,6 +1,5 @@
 //! Lend text only from storage that outlives the caller's converted value.
 
-use alloc::borrow::Cow;
 use alloc::string::String;
 use serde::de::value::{BorrowedStrDeserializer, StrDeserializer, StringDeserializer};
 use serde::de::{Deserializer, Visitor};
@@ -32,26 +31,15 @@ pub(super) trait BorrowText<'v, 'de>: Copy {
     fn lend(self, text: &'v str) -> Option<&'de str>;
 }
 
-/// The one place a string's storage decides lending: lent text asks the policy, and text the value
-/// owns outright (a string the caller built) is visited in passing.
-#[expect(
-    clippy::ptr_arg,
-    reason = "the Cow variant decides lending, so `&str` would lose it"
-)]
-pub(super) fn text<'x, 'v: 'x, 'de>(
-    policy: impl BorrowText<'v, 'de>,
-    text: &'x Cow<'v, str>,
-) -> Text<'x, 'de> {
-    match text {
-        Cow::Borrowed(text) => policy
-            .lend(text)
-            .map_or(Text::Transient(text), Text::Borrowed),
-        Cow::Owned(text) => Text::Transient(text),
-    }
+/// `text` as the policy lends it, else visited in passing.
+pub(super) fn text<'v, 'de>(policy: impl BorrowText<'v, 'de>, text: &'v str) -> Text<'v, 'de> {
+    policy
+        .lend(text)
+        .map_or(Text::Transient(text), Text::Borrowed)
 }
 
 /// The caller holds the value, so everything it lends (decoded strings included) outlives the
-/// converted value. A string the value owns outright (one the caller built) is visited in passing.
+/// converted value.
 #[derive(Clone, Copy)]
 pub(super) struct ValueText;
 

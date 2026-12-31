@@ -82,14 +82,12 @@ pub(crate) struct SourceScalar<'a> {
 impl<'a> SourceScalar<'a> {
     /// The value, where it borrows all it says.
     pub(crate) fn of(value: &crate::AzaJson<'a>) -> Option<Self> {
-        use crate::{AzaJson, AzaJsonString};
+        use crate::{AzaJson, AzaJsonText};
         let (text, tag) = match value {
             AzaJson::Null => ("null", BARE),
             AzaJson::Bool(true) => ("true", BARE),
             AzaJson::Bool(false) => ("false", BARE),
-            AzaJson::String(AzaJsonString::Text(alloc::borrow::Cow::Borrowed(text)))
-                if text.len() <= usize::MAX >> 3 =>
-            {
+            AzaJson::String(AzaJsonText::Text(text)) if text.len() <= usize::MAX >> 3 => {
                 (*text, STRING)
             }
             _ => return None,
@@ -134,7 +132,7 @@ impl<'a> SourceScalar<'a> {
                 }
             }
             b"true" | b"false" | b"null" => (partial_json_repair_kernels::utf8_text(token)?, BARE),
-            [b'-' | b'0'..=b'9', ..] if crate::number::rfc_number(token)?.len == token.len() => (
+            [b'-' | b'0'..=b'9', ..] if crate::number::rfc_number(token)? == token.len() => (
                 partial_json_repair_kernels::utf8_text(token)?,
                 if options.exact_numbers { DIGITS } else { BARE },
             ),
@@ -205,6 +203,29 @@ impl<'d> Place<'d> {
         // SAFETY: `in_yy` made the address from a reference that lasts for `'d`.
         let document = unsafe { &*document };
         (document, self.at, Reads::from_bits(owner.addr()))
+    }
+
+    /// The value here, looked up once with no bounds check: a walk over all values paid more for two to
+    /// four checks a value than for the rest of its step.
+    ///
+    /// A place is made where a value stands. The one exception, the place behind the last child, is never
+    /// read: whoever walks counts the children.
+    #[inline(always)]
+    pub(crate) fn val(self) -> crate::yy::Val {
+        // SAFETY: as above; the indices are those the reader wrote into the document, which is lent.
+        unsafe { self.open().0.val(self.at) }
+    }
+
+    /// The text of string `v`, which is the value here.
+    #[inline(always)]
+    pub(crate) fn string(self, v: crate::yy::Val) -> crate::AzaJsonText<'d> {
+        // SAFETY: `v` is a string of this document.
+        let bytes = unsafe { self.open().0.spelled(v) };
+        if v.lone_surrogate() {
+            return crate::AzaJsonText::Wtf8(bytes);
+        }
+        // SAFETY: the reader keeps a string that is no UTF-8 only where it says so, which was asked.
+        crate::AzaJsonText::Text(unsafe { core::str::from_utf8_unchecked(bytes) })
     }
 }
 

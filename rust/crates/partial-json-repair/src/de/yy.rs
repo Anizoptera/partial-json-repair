@@ -64,7 +64,7 @@ impl<'v, B> Yy<'v, B> {
     {
         let Self { doc, at, .. } = self;
         // A field for a number is served by a number, so it carries no code for anything else.
-        if asked.is_number() && doc.kind(at) != Kind::Number {
+        if asked.is_number() && !matches!(doc.kind(at), Kind::Number | Kind::Double | Kind::Kept) {
             return self.give_other(asked, visitor);
         }
         match doc.kind(at) {
@@ -76,10 +76,16 @@ impl<'v, B> Yy<'v, B> {
                 Some(text) => lent(self.text, text).deserialize_any(visitor),
                 None => self.give_other(asked, visitor),
             },
-            Kind::Number if self.reads.exact || asked == Asked::Text => {
+            Kind::Number | Kind::Double | Kind::Kept
+                if self.reads.exact || asked == Asked::Text =>
+            {
                 self.give_digits(asked, visitor)
             }
-            Kind::Number => match doc.plain_number(at) {
+            kind @ (Kind::Number | Kind::Double | Kind::Kept) => match match kind {
+                Kind::Double => doc.plain_double_as_written(at),
+                Kind::Kept => doc.plain_kept(at),
+                _ => doc.plain_number(at),
+            } {
                 Some((Kind::Uint, bits)) => visitor.visit_u64(bits),
                 Some((Kind::Int, bits)) => visitor.visit_i64(bits.cast_signed()),
                 Some((_, bits)) => visitor.visit_f64(f64::from_bits(bits)),
@@ -495,14 +501,11 @@ mod tests {
             let parsed = parser.parse(input).expect("clean input").value;
             let root = parsed.root();
             let out = alloc::vec![
-                format!("{:?}", Vec::<Record>::deserialize(root.clone())),
-                format!(
-                    "{:?}",
-                    BTreeMap::<String, Vec<u8>>::deserialize(root.clone())
-                ),
-                format!("{:?}", Vec::<Option<f64>>::deserialize(root.clone())),
-                format!("{:?}", serde_json::Value::deserialize(root.clone())),
-                format!("{:?}", Vec::<Kind>::deserialize(root.clone())),
+                format!("{:?}", Vec::<Record>::deserialize(root)),
+                format!("{:?}", BTreeMap::<String, Vec<u8>>::deserialize(root)),
+                format!("{:?}", Vec::<Option<f64>>::deserialize(root)),
+                format!("{:?}", serde_json::Value::deserialize(root)),
+                format!("{:?}", Vec::<Kind>::deserialize(root)),
                 format!("{:?}", <(u8, f32)>::deserialize(root)),
             ];
             crate::parse::YY_OFF.with(|o| o.set(false));

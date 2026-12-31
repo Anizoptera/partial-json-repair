@@ -46,7 +46,7 @@ fn bracket_lines(text: &str) -> Vec<usize> {
     core::iter::once(0).chain(lines).collect()
 }
 
-fn settings() -> Vec<AzaJsonParser> {
+pub(in crate::parse) fn settings() -> Vec<AzaJsonParser> {
     alloc::vec![
         AzaJsonParser::default(),
         AzaJsonParser {
@@ -211,8 +211,9 @@ fn one_value_on_threads_is_the_answer_of_one_reader() {
         "\"a,\"".repeat(200_000),
     ];
     texts.push(whole.replace("[1,", "[1 , "));
-    let by_pieces =
-        |text: &str| crate::yy::on_threads::parse_on_threads(text.as_bytes(), 512, true, THREADS);
+    let by_pieces = |text: &str| {
+        crate::yy::on_threads::parse_on_threads::<false>(text.as_bytes(), 512, true, THREADS)
+    };
     assert!(texts[..2].iter().all(|text| by_pieces(text).is_some()));
     for text in &texts {
         for options in settings() {

@@ -39,8 +39,8 @@ pub(crate) fn corpus_texts() -> Vec<String> {
                         .iter()
                         .map(|chunk| match chunk {
                             partial_json_repair::AzaJson::String(
-                                partial_json_repair::AzaJsonString::Text(text),
-                            ) => Some(text.clone().into_owned()),
+                                partial_json_repair::AzaJsonText::Text(text),
+                            ) => Some(text.to_owned()),
                             _ => None,
                         })
                         .collect::<Option<String>>()
@@ -49,8 +49,8 @@ pub(crate) fn corpus_texts() -> Vec<String> {
                     // A text holding a lone surrogate cannot be fed as UTF-8 bytes; the byte rows of the
                     // corpus and the encoding tests cover those.
                     Some(partial_json_repair::AzaJson::String(
-                        partial_json_repair::AzaJsonString::Text(text),
-                    )) => Some(text.into_owned()),
+                        partial_json_repair::AzaJsonText::Text(text),
+                    )) => Some(text.to_owned()),
                     _ => None,
                 },
                 _ => None,
@@ -187,7 +187,7 @@ fn children<'v>(
     partial_json_repair::AzaJson<'v>,
 )> {
     use partial_json_repair::{AzaJson, AzaJsonPathStep as Step};
-    let mut found = vec![(Vec::new(), root.clone())];
+    let mut found = vec![(Vec::new(), *root)];
     for _ in 0..levels {
         let mut next = Vec::new();
         for (path, value) in found {

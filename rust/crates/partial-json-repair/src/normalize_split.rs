@@ -1,8 +1,7 @@
 //! Split literal text without regex syntax, repeated suffix scans or surrogate loss.
 
 use super::normalize_types::AzaJsonNormalizationConversionFailure as Failure;
-use crate::{AzaJson, AzaJsonDocument, AzaJsonString};
-use alloc::borrow::ToOwned;
+use crate::{AzaJson, AzaJsonBuilder, AzaJsonDocument, AzaJsonString, AzaJsonText};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -39,27 +38,21 @@ impl<'a> AzaJsonNormalizationSplit<'a> {
         })
     }
 
-    pub(super) fn read(&self, text: &AzaJsonString<'_>) -> AzaJsonDocument<'static> {
+    pub(super) fn read(&self, text: AzaJsonText<'_>) -> AzaJsonDocument<'static> {
         if self.separators.is_empty() {
-            return AzaJsonDocument::array([AzaJson::String(text.clone().into_owned())]);
+            return list([text]);
         }
         if self.separators.len() == 1 {
             let separator = &self.separators[0];
             if separator.code_units().next().is_none() {
-                return AzaJsonDocument::array(
-                    text.code_units()
-                        .map(|unit| AzaJson::String(vec![unit].into())),
-                );
+                return list_of_units(text.code_units().map(|unit| [unit]));
             }
-            if let (AzaJsonString::Text(text), AzaJsonString::Text(separator)) = (text, separator) {
-                return AzaJsonDocument::array(
-                    text.split(separator.as_ref())
-                        .map(|part| AzaJson::String(part.to_owned().into())),
-                );
+            if let (AzaJsonText::Text(text), AzaJsonString::Text(separator)) = (text, separator) {
+                return list(text.split(separator.as_ref()).map(AzaJsonText::Text));
             }
         }
         if self.utf8
-            && let AzaJsonString::Text(text) = text
+            && let AzaJsonText::Text(text) = text
         {
             let separators = self
                 .separators
@@ -69,32 +62,45 @@ impl<'a> AzaJsonNormalizationSplit<'a> {
                     AzaJsonString::Wtf8(_) => None,
                 });
             // Nonempty UTF-8 needles match only at character boundaries, so these slices stay valid.
-            return AzaJsonDocument::array(split(text.as_bytes(), separators, |range| {
-                AzaJson::String(text[range].to_owned().into())
-            }));
+            let parts = split(text.as_bytes(), separators);
+            return list(parts.into_iter().map(|part| AzaJsonText::Text(&text[part])));
         }
         let units = code_units(text);
-        let separators: Vec<_> = self.separators.iter().map(code_units).collect();
-        AzaJsonDocument::array(split(
-            &units,
-            separators.iter().map(Vec::as_slice),
-            |range| AzaJson::String(units[range].to_vec().into()),
-        ))
+        let separators: Vec<_> = self
+            .separators
+            .iter()
+            .map(|text| code_units(text.lend()))
+            .collect();
+        let parts = split(&units, separators.iter().map(Vec::as_slice));
+        list_of_units(parts.into_iter().map(|part| &units[part]))
     }
+}
+
+fn list<'t>(parts: impl IntoIterator<Item = AzaJsonText<'t>>) -> AzaJsonDocument<'static> {
+    AzaJsonDocument::array(parts.into_iter().map(AzaJson::String)).into_owned()
+}
+
+fn list_of_units(parts: impl IntoIterator<Item = impl AsRef<[u16]>>) -> AzaJsonDocument<'static> {
+    let mut out = AzaJsonBuilder::default();
+    out.open_array();
+    for part in parts {
+        out.text(part.as_ref().into());
+    }
+    out.close();
+    out.finish().unwrap_or_else(|| AzaJson::Null.into())
 }
 
 // Splitting outside UTF-8 mode works on UTF-16 units, as JavaScript does: a separator can match
 // half of a surrogate pair there, which a byte split could not.
-fn code_units(text: &AzaJsonString<'_>) -> Vec<u16> {
+fn code_units(text: AzaJsonText<'_>) -> Vec<u16> {
     text.code_units().collect()
 }
 
 fn split<'a, 'b, Unit: Eq + 'b>(
     text: &'a [Unit],
     separators: impl IntoIterator<Item = &'b [Unit]>,
-    mut piece: impl FnMut(Range<usize>) -> AzaJson<'static>,
-) -> Vec<AzaJson<'static>> {
-    // Each cursor scans forward once; emit pieces directly instead of retaining all matches.
+) -> Vec<Range<usize>> {
+    // Each cursor scans forward once and keeps only its next match.
     let mut searches: Vec<_> = separators
         .into_iter()
         .map(|separator| Matches::new(text, separator).peekable())
@@ -108,7 +114,7 @@ fn split<'a, 'b, Unit: Eq + 'b>(
             .filter_map(|(index, search)| search.peek().map(|&(start, end)| (start, index, end)))
             .min();
         let Some((at, _, end)) = next else { break };
-        parts.push(piece(start..at));
+        parts.push(start..at);
         start = end;
         // Keep each cursor's next match. Absent alternatives never rescan another suffix.
         for search in &mut searches {
@@ -117,7 +123,7 @@ fn split<'a, 'b, Unit: Eq + 'b>(
             }
         }
     }
-    parts.push(piece(start..text.len()));
+    parts.push(start..text.len());
     parts
 }
 

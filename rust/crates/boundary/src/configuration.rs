@@ -85,6 +85,8 @@ rust_only! {
     duplicate_keys: partial_json_repair::AzaJsonDuplicateKeys = partial_json_repair::AzaJsonDuplicateKeys::Resolve,
     // No host passes it, so a foreign call parses untagged.
     for_writing: bool = false,
+    // A JavaScript number is converted once by the host whatever the parse did.
+    numbers: partial_json_repair::AzaJsonNumbers = partial_json_repair::AzaJsonNumbers::WHEN_READ,
 }
 
 /// One header field's little-endian byte form; `read` gets a slice starting at the field.
@@ -266,6 +268,7 @@ pub(crate) fn decode(input: &[u8]) -> Result<Configuration, u8> {
             max_retained: limit(max_retained)?,
             exact_numbers: flag(exact_numbers)?,
             for_writing: rust_only.for_writing,
+            numbers: rust_only.numbers,
             object_only: flag(object_only)?,
             required_keys: required,
             skip: skipped.into(),

@@ -4,7 +4,7 @@ use super::normalize_types::{
     AzaJsonNormalizationConversion as Conversion, AzaJsonNormalizationConversionFailure as Failure,
     AzaJsonNormalizationJsonReport,
 };
-use crate::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+use crate::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString, AzaJsonText};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -48,7 +48,7 @@ pub(super) fn convert(
     for step in steps {
         let value: &AzaJson<'_> = &match &converted {
             Some(value) => value.root(),
-            None => input.clone(),
+            None => *input,
         };
         // Eligibility follows the current value, not the original shape. A partial
         // mean is useful; digits made from unfinished joined text are not settled.
@@ -65,8 +65,10 @@ pub(super) fn convert(
                 let AzaJson::String(text) = value else {
                     continue;
                 };
-                let reading =
-                    (reader.read)(text, !matches!(input_completion, InputCompletion::Complete));
+                let reading = (reader.read)(
+                    *text,
+                    !matches!(input_completion, InputCompletion::Complete),
+                );
                 let reading = match reading {
                     Ok(Some(reading)) => reading,
                     Ok(None) => return Ok(Converted::Withheld),
@@ -107,7 +109,7 @@ pub(super) fn convert(
                 let AzaJson::String(key) = value else {
                     return Err(Failure::WrongType);
                 };
-                lookup.read(key).ok_or(Failure::UnmappedValue)?.into()
+                lookup.read(*key).ok_or(Failure::UnmappedValue)?
             }
             Conversion::Split(split) => {
                 let AzaJson::String(text) = value else {
@@ -116,7 +118,7 @@ pub(super) fn convert(
                 completion = CompletionShape::Split {
                     prefix_stable: stable_prefix && split.prefix_stable,
                 };
-                split.read(text)
+                split.read(*text)
             }
             Conversion::Entries => {
                 let AzaJson::Object(object) = value else {
@@ -134,12 +136,12 @@ pub(super) fn convert(
                 };
                 completion = CompletionShape::Scalar;
                 stable_prefix = false;
-                AzaJson::String(super::normalize_text::join(values, separator)?).into()
+                super::normalize_text::join(values, separator.lend())?.into()
             }
             Conversion::Number => match value {
                 AzaJson::Number(_) => continue,
                 AzaJson::String(text) => {
-                    let text = text.text().ok_or(Failure::NumberSyntax)?;
+                    let text = text.as_str().ok_or(Failure::NumberSyntax)?;
                     let text = text.trim_matches(|c: char| {
                         crate::chars::is_ws(u32::from(c))
                             || crate::chars::is_extra_whitespace(u32::from(c))
@@ -155,12 +157,7 @@ pub(super) fn convert(
                     {
                         return Err(Failure::NumberSyntax);
                     }
-                    AzaJson::Number(
-                        crate::number::read(text, false)
-                            .ok_or(Failure::NumberSyntax)?
-                            .into_owned(),
-                    )
-                    .into()
+                    crate::number::read(text, false).ok_or(Failure::NumberSyntax)?
                 }
                 _ => return Err(Failure::NumberSyntax),
             },
@@ -168,11 +165,11 @@ pub(super) fn convert(
                 if matches!(value, AzaJson::String(_)) {
                     continue;
                 }
-                AzaJson::String(scalar_text(value)?.into()).into()
+                AzaJsonString::from(scalar_text(value)?).into()
             }
             Conversion::Trim => match value {
-                AzaJson::String(text) => match trim(text) {
-                    Some(text) => AzaJson::String(text).into(),
+                AzaJson::String(text) => match trim(*text) {
+                    Some(text) => text.into(),
                     None => continue,
                 },
                 _ => return Err(Failure::WrongType),
@@ -180,7 +177,7 @@ pub(super) fn convert(
             Conversion::Lowercase => match value {
                 AzaJson::String(text) => {
                     stable_prefix = false;
-                    AzaJson::String(lowercase(text)).into()
+                    lowercase(*text).into()
                 }
                 _ => return Err(Failure::WrongType),
             },
@@ -233,7 +230,7 @@ pub(super) fn convert(
         converted = Some(next);
     }
     Ok(Converted::Value {
-        value: converted.unwrap_or_else(|| input.clone().detach()),
+        value: converted.unwrap_or_else(|| (*input).detach()),
         completion,
         json,
     })
@@ -277,7 +274,7 @@ fn scalar_text(value: &AzaJson<'_>) -> Result<String, Failure> {
         AzaJson::Null => "null".into(),
         AzaJson::Undefined => "undefined".into(),
         AzaJson::Bool(value) => if *value { "true" } else { "false" }.into(),
-        AzaJson::Number(AzaJsonNumber::Exact(text)) => text.as_ref().into(),
+        AzaJson::Number(AzaJsonNumber::Exact(text)) => text.as_str().into(),
         AzaJson::Number(AzaJsonNumber::Double(value)) => {
             if value.is_nan() {
                 "NaN".into()
@@ -305,9 +302,9 @@ fn space(unit: u32) -> bool {
     matches!(unit, 0x0009..=0x000d | 0x0020 | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff)
 }
 
-fn trim(text: &AzaJsonString<'_>) -> Option<AzaJsonString<'static>> {
+fn trim(text: AzaJsonText<'_>) -> Option<AzaJsonString<'static>> {
     match text {
-        AzaJsonString::Text(text) => {
+        AzaJsonText::Text(text) => {
             let trimmed = text.trim_matches(|character| space(u32::from(character)));
             if trimmed.len() == text.len() {
                 None
@@ -315,7 +312,7 @@ fn trim(text: &AzaJsonString<'_>) -> Option<AzaJsonString<'static>> {
                 Some(AzaJsonString::Text(Cow::Owned(trimmed.to_owned())))
             }
         }
-        AzaJsonString::Wtf8(_) => {
+        AzaJsonText::Wtf8(_) => {
             let units: Vec<u16> = text.code_units().collect();
             let start = units
                 .iter()
@@ -334,10 +331,10 @@ fn trim(text: &AzaJsonString<'_>) -> Option<AzaJsonString<'static>> {
     }
 }
 
-fn lowercase(text: &AzaJsonString<'_>) -> AzaJsonString<'static> {
+fn lowercase(text: AzaJsonText<'_>) -> AzaJsonString<'static> {
     match text {
-        AzaJsonString::Text(text) => text.to_lowercase().into(),
-        AzaJsonString::Wtf8(_) => {
+        AzaJsonText::Text(text) => text.to_lowercase().into(),
+        AzaJsonText::Wtf8(_) => {
             // A lone surrogate is a casing boundary, not replacement-character data.
             let mut output = Vec::new();
             let mut run = String::new();

@@ -280,13 +280,16 @@ impl AzaJsonParser {
             // Raw control characters are looked up by their place, which the pieces do not keep.
             && self.repair_broken
             && self.may_read_clean(text)
-            && let Some(doc) = crate::yy::on_threads::parse_on_threads(
-                text,
-                self.max_depth.get(),
-                utf8.is_some(),
-                threads,
-            )
-            && let Some(read) = self.delivered(text, doc)
+            && let Some(doc) = {
+                let (depth, utf8) = (self.max_depth.get(), utf8.is_some());
+                match self.converting() {
+                    Some(converting) => (converting.on_threads)(text, depth, utf8, threads),
+                    None => crate::yy::on_threads::parse_on_threads::<false>(
+                        text, depth, utf8, threads,
+                    ),
+                }
+            }
+            && let Some(read) = self.delivered(text, crate::yy::DocHandle::new(doc))
         {
             return Ok(read);
         }
@@ -348,4 +351,4 @@ impl AzaJsonParser {
 
 #[cfg(test)]
 #[path = "threads/tests.rs"]
-mod tests;
+pub(super) mod tests;

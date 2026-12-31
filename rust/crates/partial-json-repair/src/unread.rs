@@ -152,7 +152,7 @@ fn with_variants(
     path: &[AzaJsonPathStep<'static>],
 ) -> AzaJsonSourcePath<'static> {
     let mut whole = Vec::with_capacity(path.len());
-    let mut at = Some(root.clone());
+    let mut at = Some(*root);
     for step in path {
         while let Some(crate::AzaJson::Object(object)) = &at
             && object.len() == 1

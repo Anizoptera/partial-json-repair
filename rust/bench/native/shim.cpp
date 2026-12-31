@@ -685,3 +685,142 @@ size_t pjr_simdjson_get(const uint8_t *input, size_t len, const char *ptr, size_
 }
 
 }  // extern "C"
+
+// Parse, then use every value, as `walk` in `main.rs` does: count the values, add up the bytes of each
+// text and key, and sum the numbers. Recursive, as a caller writes it.
+namespace {
+struct Digest {
+  uint64_t nodes, text;
+  double sum;
+};
+
+void walk(yyjson_val *value, Digest &d) {
+  d.nodes++;
+  switch (yyjson_get_type(value)) {
+    case YYJSON_TYPE_ARR: {
+      size_t at, count;
+      yyjson_val *item;
+      yyjson_arr_foreach(value, at, count, item) walk(item, d);
+      break;
+    }
+    case YYJSON_TYPE_OBJ: {
+      size_t at, count;
+      yyjson_val *key, *member;
+      yyjson_obj_foreach(value, at, count, key, member) {
+        d.text += yyjson_get_len(key);
+        walk(member, d);
+      }
+      break;
+    }
+    case YYJSON_TYPE_STR: d.text += yyjson_get_len(value); break;
+    case YYJSON_TYPE_NUM: d.sum += yyjson_get_num(value); break;
+    default: break;
+  }
+}
+
+void walk(simdjson::dom::element value, Digest &d) {
+  using simdjson::dom::element_type;
+  d.nodes++;
+  switch (value.type()) {
+    case element_type::ARRAY:
+      for (auto item : simdjson::dom::array(value)) walk(item, d);
+      break;
+    case element_type::OBJECT:
+      for (auto member : simdjson::dom::object(value)) {
+        d.text += member.key.size();
+        walk(member.value, d);
+      }
+      break;
+    case element_type::STRING: d.text += std::string_view(value).size(); break;
+    case element_type::DOUBLE: d.sum += double(value); break;
+    case element_type::INT64: d.sum += double(int64_t(value)); break;
+    case element_type::UINT64: d.sum += double(uint64_t(value)); break;
+    default: break;
+  }
+}
+
+template <typename Value>
+bool each(Value &&value, Digest &d) {
+  using simdjson::ondemand::json_type;
+  d.nodes++;
+  json_type type;
+  if (value.type().get(type) != simdjson::SUCCESS) return false;
+  switch (type) {
+    case json_type::array: {
+      simdjson::ondemand::array items;
+      if (value.get_array().get(items) != simdjson::SUCCESS) return false;
+      for (auto item : items) {
+        simdjson::ondemand::value inner;
+        if (item.get(inner) != simdjson::SUCCESS || !each(inner, d)) return false;
+      }
+      return true;
+    }
+    case json_type::object: {
+      simdjson::ondemand::object members;
+      if (value.get_object().get(members) != simdjson::SUCCESS) return false;
+      for (auto member : members) {
+        std::string_view key;
+        simdjson::ondemand::value inner;
+        if (member.unescaped_key().get(key) != simdjson::SUCCESS ||
+            member.value().get(inner) != simdjson::SUCCESS)
+          return false;
+        d.text += key.size();
+        if (!each(inner, d)) return false;
+      }
+      return true;
+    }
+    case json_type::string: {
+      std::string_view text;
+      if (value.get_string().get(text) != simdjson::SUCCESS) return false;
+      d.text += text.size();
+      return true;
+    }
+    case json_type::number: {
+      double number;
+      if (value.get_double().get(number) != simdjson::SUCCESS) return false;
+      d.sum += number;
+      return true;
+    }
+    case json_type::boolean: {
+      bool truth;
+      return value.get_bool().get(truth) == simdjson::SUCCESS;
+    }
+    default: {
+      bool null;
+      return value.is_null().get(null) == simdjson::SUCCESS && null;
+    }
+  }
+}
+}  // namespace
+
+extern "C" {
+bool pjr_yyjson_walked(const uint8_t *input, size_t len, Digest *used) {
+  yyjson_doc *doc = yyjson_read(reinterpret_cast<const char *>(input), len, 0);
+  if (doc == nullptr) return false;
+  walk(yyjson_doc_get_root(doc), *used);
+  yyjson_doc_free(doc);
+  return true;
+}
+
+bool pjr_simdjson_walked(const uint8_t *input, size_t len, Digest *used) {
+  thread_local simdjson::dom::parser parser;
+  simdjson::dom::element root;
+  if (parser.parse(input, len, true).get(root) != simdjson::SUCCESS) return false;
+  walk(root, *used);
+  return true;
+}
+
+// The same with no document in between, by its On-Demand reader, from a padded copy as `pjr_simdjson_get`.
+bool pjr_simdjson_gather(const uint8_t *input, size_t len, Digest *used) {
+  thread_local simdjson::ondemand::parser parser;
+  simdjson::padded_string padded(reinterpret_cast<const char *>(input), len);
+  simdjson::ondemand::document doc;
+  bool scalar;
+  if (parser.iterate(padded).get(doc) != simdjson::SUCCESS ||
+      doc.is_scalar().get(scalar) != simdjson::SUCCESS)
+    return false;
+  if (scalar) return each(doc, *used) && doc.at_end();
+  simdjson::ondemand::value root;
+  return doc.get_value().get(root) == simdjson::SUCCESS && each(root, *used) && doc.at_end();
+}
+}  // extern "C"

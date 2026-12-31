@@ -55,7 +55,7 @@ impl AzaJsonSchemaCache {
         // Read outside the lock, so other threads using this parser are not held up meanwhile.
         let reading = Arc::new(AzaJsonSchema::compile(schema));
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = AzaJsonDocument::from(schema.clone()).into_owned();
+        let known = AzaJsonDocument::from(*schema).into_owned();
         kept.insert(0, (known, Arc::clone(&reading)));
         kept.truncate(CAPACITY);
         reading

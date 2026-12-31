@@ -27,12 +27,13 @@ fn joining_collapses_item_completion_and_keeps_lone_surrogates() {
             .all(|entry| entry.path.is_empty() && entry.state == State::Open)
     );
     assert!(!output.pending.is_empty());
+    let lone = AzaJsonString::from(vec![0xd800]);
     let source_document = AzaJsonDocument::array([
         AzaJson::String("first".into()),
-        AzaJson::String(vec![0xd800].into()),
+        AzaJson::String(lone.lend()),
     ]);
     let source = source_document.root();
-    let output = normalize(&rule, &source);
+    let output = normalize(&rule, source);
     let Some(AzaJson::String(text)) = output.value.as_ref().map(AzaJsonDocument::root) else {
         panic!("joined string")
     };

@@ -2,7 +2,7 @@
 //! declaration list so omitting a subject never looks like a successful run.
 use super::Record;
 use crate::{OPTIONS, all_cases};
-use partial_json_repair::{Converted, canonical_of, yy};
+use partial_json_repair::{canonical_of, yy};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -104,6 +104,7 @@ fn yy_value(doc: &yy::Doc, at: usize, out: &mut String) {
         Kind::Float => write!(out, "{:?}", f64::from_bits(doc.number_bits(at))).unwrap(),
         Kind::Number => out.push_str(doc.number(at)),
         Kind::NonJson => unreachable!("only recovery reads such a literal"),
+        Kind::Double | Kind::Kept => unreachable!("only a parse asked for it converts numbers"),
         Kind::Str => write!(out, "{}", json!(doc.text(at).unwrap())).unwrap(),
         Kind::Object | Kind::Array => {
             let object = matches!(doc.kind(at), Kind::Object);
@@ -274,7 +275,7 @@ pub(crate) fn replay(
                 else {
                     return None;
                 };
-                Some(canonical_of(&OPTIONS.parse(raw.text()?.as_ref())))
+                Some(canonical_of(&OPTIONS.parse(raw.as_str()?)))
             });
             result.unwrap_or_else(|| r#"{"ok":false}"#.into())
         }
@@ -305,7 +306,10 @@ pub(crate) fn replay(
                 }
             }
         }
-        "ours" => canonical_of(&OPTIONS.parse(bytes)),
+        "ours" | "ours-walked" | "ours-each" | "ours-gather" => canonical_of(&OPTIONS.parse(bytes)),
+        "ours-converted" | "ours-converted-walked" | "ours-converted-each" => {
+            canonical_of(&crate::CONVERTING.parse(bytes))
+        }
         "ours-malformed" => {
             let input = super::malformed(bytes);
             let target = bytes::damaged_transcript(&input);
@@ -472,19 +476,10 @@ pub(crate) fn replay(
                 "serde_json-typed" => serde_json::from_slice::<Vec<Record>>(bytes)
                     .ok()
                     .map(|v| json!(v)),
-                "ours-converted" | "port-yy" => {
-                    let tree = if subject == "port-yy" {
-                        yy::parse(bytes, usize::MAX).map(Converted::Document)
-                    } else {
-                        partial_json_repair::parse_converted(bytes)
-                    };
+                "port-yy" => {
                     let mut out = String::new();
-                    match tree {
-                        Some(Converted::Text(text)) => out = json!(text).to_string(),
-                        Some(Converted::Document(doc)) => {
-                            yy_value(&doc, yy::Doc::ROOT, &mut out);
-                        }
-                        None => (),
+                    if let Some(doc) = yy::parse(bytes, usize::MAX) {
+                        yy_value(&doc, yy::Doc::ROOT, &mut out);
                     }
                     let actual = if out.is_empty() {
                         r#"{"ok":false}"#.into()

@@ -52,7 +52,7 @@ impl<T> fmt::Display for AzaJsonParseFailure<'_, T> {
                 )?;
                 // The refused text itself, so a logged message shows what was refused without the
                 // source at hand. Left out when the context holds a lone surrogate, which no `str` prints.
-                if let Some(near) = issue.context.text() {
+                if let Some(near) = issue.context.as_str() {
                     write!(f, " near {near:?}")?;
                 }
                 match issue.refused {

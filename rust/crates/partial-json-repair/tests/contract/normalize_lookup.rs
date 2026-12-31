@@ -31,7 +31,7 @@ fn lookup_keeps_falsy_exact_and_utf16_literals_as_actual_values() {
         ("exact", "9007199254740993"),
     ] {
         let source = AzaJson::String(key.into());
-        let output = normalize(&rule, &source);
+        let output = normalize(&rule, source);
         assert_eq!(
             output.value.as_ref().map(AzaJsonDocument::root),
             Some(parse(expected).expect("expected scalar").value.root())
@@ -43,9 +43,10 @@ fn lookup_keeps_falsy_exact_and_utf16_literals_as_actual_values() {
         kind: Kind::Convert(&[Convert::Lookup(&lookup)]),
         ..Rule::default()
     };
-    let source = AzaJson::String(vec![0xd800].into());
+    let source = AzaJsonString::from(vec![0xd800]);
+    let source = AzaJson::String(source.lend());
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
@@ -72,17 +73,17 @@ fn lookup_waits_for_tokens_and_failed_cleanup_keeps_the_original_source() {
     );
     let source = AzaJson::String(" START ".into());
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),
         Some(AzaJson::String("ready".into()))
     );
     let source = AzaJson::String(" UNKNOWN ".into());
-    let output = normalize(&rule, &source);
+    let output = normalize(&rule, source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     assert!(
         output
@@ -96,10 +97,10 @@ fn lookup_waits_for_tokens_and_failed_cleanup_keeps_the_original_source() {
         kind: Kind::Convert(&[Convert::Lookup(&lookup)]),
         ..Rule::default()
     };
-    let output = normalize(&rule, &source);
+    let output = normalize(&rule, source);
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
-        Some(source.clone())
+        Some(source)
     );
     assert!(
         output
@@ -120,7 +121,7 @@ fn lookup_accepts_independent_key_and_value_owners_without_lending_output() {
             kind: Kind::Convert(&[Convert::Lookup(&lookup)]),
             ..Rule::default()
         };
-        normalize(&rule, &source)
+        normalize(&rule, source)
     };
     assert_eq!(
         output.value.as_ref().map(AzaJsonDocument::root),
@@ -132,7 +133,7 @@ fn lookup_accepts_independent_key_and_value_owners_without_lending_output() {
         ..Rule::default()
     };
     assert_eq!(
-        normalize(&rule, &source)
+        normalize(&rule, source)
             .value
             .as_ref()
             .map(AzaJsonDocument::root),

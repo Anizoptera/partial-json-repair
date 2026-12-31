@@ -24,9 +24,11 @@
 //! test stays only where the value depends on it (where a token ends, whether a byte sequence is
 //! text), which is why control bytes inside strings are kept as text.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::chars::{CommentEnd, comment_end};
+use crate::number::{Holds, NumberRead};
 use kept::Becomes;
 
 #[cfg(feature = "select")]
@@ -42,7 +44,6 @@ pub(crate) mod found;
 mod kept;
 pub(crate) mod members;
 pub(crate) mod names;
-#[cfg(any(feature = "serde", feature = "record-shape"))]
 pub(crate) mod on_demand;
 #[cfg(feature = "std")]
 pub(crate) mod on_threads;
@@ -52,6 +53,7 @@ mod places;
 mod shared;
 pub(crate) use batch::{Batch, Line};
 pub(crate) use places::Name;
+use shared::spare_buffers;
 pub(crate) use shared::{DocHandle, SharedDoc};
 pub(crate) mod precedent;
 /// Damaged and cut input, read into the same document.
@@ -79,6 +81,12 @@ const NOESC: u8 = 0x40;
 /// no backslash, and the writer looks for control bytes only. Free to every read: the scan stops at
 /// both, and the flag is part of the constant the read writes.
 const QUOTELESS: u8 = 0x20;
+/// The same bit on a [`Kind::Float`] that [`fast_number`] answers: that double holds the number.
+const HELD: u8 = LONE;
+/// As [`HELD`]: no double does.
+const LOST: u8 = NOESC;
+/// Where the flags of a [`Kind::Kept`] stand, which are its [`Holds`].
+const HOLDS: u32 = FLAGS.trailing_zeros();
 /// What a kind byte holds beside the kind.
 const FLAGS: u8 = LONE | NOESC | QUOTELESS;
 
@@ -140,14 +148,20 @@ pub enum Kind {
     Array = 6,
     /// An object: its members are key string then value, in order.
     Object = 7,
-    /// A non-negative integer that fits `u64`, converted at parse ([`parse_converted`] only).
+    /// A non-negative integer that fits `u64`: an answer of [`fast_number`], which no document holds.
     Uint = 8,
-    /// A negative integer that fits `i64`, converted at parse ([`parse_converted`] only).
+    /// A negative integer that fits `i64`, as the one before.
     Int = 9,
-    /// Any other number, as the nearest double ([`parse_converted`]), or any number of a built value.
+    /// Any number of a built value, or any other answer of [`fast_number`]: the nearest double.
     Float = 10,
     /// `undefined`, `NaN` or an infinity (`scalars::NonJson`), which only recovery reads.
     NonJson = 11,
+    /// A number a double holds exactly, converted as it was read ([`crate::AzaJsonNumbers`]), and where its
+    /// text stands ([`Val::converted`]).
+    Double = 12,
+    /// A number no double holds, looked at as it was read. Beside its text it keeps the integer it is or the
+    /// nearest double, which the flags tell apart ([`Val::read`]).
+    Kept = 13,
 }
 
 /// One 16-byte value. `tag`: kind in the low byte, above it the byte length of a string or
@@ -155,10 +169,128 @@ pub enum Kind {
 /// string's or number's bytes in the document text, or a container's subtree size in values
 /// (itself included). During a read an open container links to its parent. In a
 /// growing document the stack owns those links and `NONE` means the current end.
+///
+/// A [`Kind::Double`] or [`Kind::Kept`] holds what it was read as in `payload`. Its text is told by the tag alone:
+/// the length in the second byte, the offset in the six above.
 #[derive(Clone, Copy, Debug)]
 pub struct Val {
     tag: u64,
     payload: u64,
+}
+
+impl Val {
+    /// `double`, spelled by the `len` bytes at `place`. `None`: the tag has no room for that length.
+    #[inline(always)]
+    fn converted(double: f64, len: u64, place: u64) -> Option<Self> {
+        (len <= 0xff).then_some(Self {
+            tag: place << 16 | len << 8 | Kind::Double as u64,
+            payload: double.to_bits(),
+        })
+    }
+
+    /// A number no double holds, spelled by the `len` bytes at `place`. `None`: nothing is known of it, or the tag
+    /// has no room for that length.
+    #[inline(always)]
+    fn kept(read: NumberRead, len: u64, place: u64) -> Option<Self> {
+        (len <= 0xff && read.holds != Holds::Unknown).then_some(Self {
+            tag: place << 16 | len << 8 | (read.holds as u64) << HOLDS | Kind::Kept as u64,
+            payload: read.bits(),
+        })
+    }
+
+    /// What a [`Kind::Kept`] was read as.
+    #[inline(always)]
+    pub(crate) fn read(self) -> NumberRead {
+        debug_assert!(self.kind() == Kind::Kept);
+        let holds = match self.tag as u8 >> HOLDS {
+            1 => Holds::Whole,
+            2 => Holds::Negative,
+            _ => Holds::Nearest,
+        };
+        NumberRead::from_bits(holds, self.payload)
+    }
+
+    /// Whether the tag tells where the text of the number stands: [`Kind::Double`] and [`Kind::Kept`].
+    #[inline(always)]
+    fn is_converted(self) -> bool {
+        self.tag as u8 & !FLAGS >= Kind::Double as u8
+    }
+
+    /// A converted number whose text was moved `by` bytes on.
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    fn converted_behind(self, by: usize) -> Self {
+        Self {
+            tag: self.tag + ((by as u64) << 16),
+            ..self
+        }
+    }
+
+    /// What [`fast_number`] answered as the double an ordinary view gives, where nothing of the number is
+    /// lost in it: the rule is that of `number::proven`.
+    #[inline(always)]
+    #[expect(clippy::cast_precision_loss, reason = "at most 2^53, so exact")]
+    fn exact_double(self) -> Option<f64> {
+        /// Every integer up to here is a double.
+        const EXACT: u64 = 1 << 53;
+        match self.tag as u8 {
+            kind if kind & !HELD == Kind::Float as u8 => {
+                let double = f64::from_bits(self.payload);
+                (kind & HELD != 0 || crate::number::has_fraction(double)).then_some(double)
+            }
+            kind if kind == Kind::Uint as u8 => {
+                (self.payload <= EXACT).then_some(self.payload as f64)
+            }
+            kind if kind == Kind::Int as u8 => {
+                let size = self.payload.wrapping_neg();
+                (size <= EXACT).then_some(-(size as f64))
+            }
+            _ => None,
+        }
+    }
+
+    /// The kind of a value a document holds.
+    #[inline(always)]
+    pub(crate) fn kind(self) -> Kind {
+        let kind = self.tag as u8 & !FLAGS;
+        debug_assert!(kind == kind_of(self.tag) as u8, "a value of kind {kind}");
+        // SAFETY: a reader writes the values of a document, and each from a `Kind`. [`kind_of`] is for a
+        // number that may have been declined: mapping what stands for none cost every step of a walk
+        // four instructions.
+        unsafe { core::mem::transmute::<u8, Kind>(kind) }
+    }
+
+    /// The double of a [`Kind::Float`] or [`Kind::Double`].
+    #[inline(always)]
+    pub(crate) fn double(self) -> f64 {
+        debug_assert!(matches!(self.kind(), Kind::Float | Kind::Double));
+        f64::from_bits(self.payload)
+    }
+
+    /// How many children a container has: members, for an object.
+    #[inline(always)]
+    pub(crate) fn len(self) -> usize {
+        (self.tag >> 8) as usize
+    }
+
+    /// Whether a string holds a lone surrogate.
+    #[inline(always)]
+    pub(crate) fn lone_surrogate(self) -> bool {
+        self.tag as u8 & LONE != 0
+    }
+
+    /// The same value with a converted number as the text it was read from, the form every step knows
+    /// that moves, copies or repairs values.
+    #[inline(always)]
+    fn as_text(self) -> Self {
+        if !self.is_converted() {
+            return self;
+        }
+        Self {
+            tag: self.tag & 0xff00 | Kind::Number as u64,
+            payload: self.tag >> 16,
+        }
+    }
 }
 
 /// A parsed document: the padded, unescaped text and the values in preorder (root first).
@@ -186,15 +318,13 @@ impl Doc {
     #[must_use]
     #[inline(always)]
     pub fn kind(&self, at: usize) -> Kind {
-        let kind = self.vals[at].tag as u8 & !FLAGS;
-        debug_assert!(
-            kind == kind_of(self.vals[at].tag) as u8,
-            "a value of kind {kind}"
-        );
-        // SAFETY: a reader writes the values of a document, and each from a `Kind`. [`kind_of`] is for a
-        // number that may have been declined: mapping what stands for none cost every step of a walk
-        // four instructions.
-        unsafe { core::mem::transmute::<u8, Kind>(kind) }
+        self.vals[at].kind()
+    }
+
+    /// Value `at` as it is stored.
+    #[inline(always)]
+    pub(crate) fn stored(&self, at: usize) -> Val {
+        self.vals[at]
     }
 
     /// Whether value `at` is a list or an object.
@@ -208,9 +338,35 @@ impl Doc {
     /// # Safety
     /// `at` is below the document's value count.
     #[inline(always)]
-    unsafe fn val(&self, at: usize) -> Val {
+    pub(crate) unsafe fn val(&self, at: usize) -> Val {
+        debug_assert!(at < self.vals.len(), "no value stands at {at}");
         // SAFETY: the caller's contract.
         unsafe { *self.vals.get_unchecked(at) }
+    }
+
+    /// [`Self::bytes_of`] with no bounds check.
+    ///
+    /// # Safety
+    /// `v` is a string or a number of this document.
+    #[inline(always)]
+    pub(crate) unsafe fn spelled(&self, v: Val) -> &[u8] {
+        debug_assert!(matches!(v.kind(), Kind::Str | Kind::Number));
+        let start = v.payload as usize;
+        let end = start + v.len();
+        debug_assert!(end <= self.text.len(), "a value ends at {end}");
+        // SAFETY: the reader wrote where the bytes stand after it had written them, and a document that is
+        // lent does not shrink.
+        unsafe { self.text.get_unchecked(start..end) }
+    }
+
+    /// Where the value behind the container `v` at `at` stands.
+    #[inline(always)]
+    pub(crate) fn behind(&self, v: Val, at: usize) -> usize {
+        debug_assert!(holds_children(v.tag));
+        match v.payload as usize {
+            NONE => self.vals.len(),
+            size => at + size,
+        }
     }
 }
 
@@ -235,6 +391,8 @@ fn kind_of(tag: u64) -> Kind {
             8 => Kind::Uint,
             9 => Kind::Int,
             11 => Kind::NonJson,
+            12 => Kind::Double,
+            13 => Kind::Kept,
             _ => Kind::Float,
         }
     }
@@ -287,14 +445,26 @@ impl Doc {
     #[must_use]
     pub fn number(&self, at: usize) -> &str {
         // SAFETY: a number token holds only ASCII digits, signs, `.` and `e`.
-        unsafe { core::str::from_utf8_unchecked(self.bytes(at)) }
+        unsafe { core::str::from_utf8_unchecked(self.bytes_of(self.vals[at].as_text())) }
+    }
+
+    /// The digits of number `v`, one of this document.
+    #[inline(always)]
+    pub(crate) fn digits_of(&self, v: Val) -> &str {
+        // SAFETY: as in [`Self::number`].
+        unsafe { core::str::from_utf8_unchecked(self.bytes_of(v)) }
+    }
+
+    /// The double of a [`Kind::Float`] or [`Kind::Double`].
+    #[inline(always)]
+    pub(crate) fn double(&self, at: usize) -> f64 {
+        self.vals[at].double()
     }
 
     /// Number `at` as its digits convert, and whether they did to the last. A declined token has no
     /// length.
     #[inline(always)]
-    fn number_read(&self, at: usize) -> (Val, bool) {
-        let v = self.vals[at];
+    fn number_read(&self, v: Val) -> (Val, bool) {
         let start = v.payload as usize;
         // SAFETY: `text` holds the input plus `PAD` zero bytes, where digit reads stop; the token
         // is one `Reader::number` accepted, and `fast_number` only reads through the pointer.
@@ -307,72 +477,183 @@ impl Doc {
     #[cfg(feature = "serde")]
     #[inline]
     pub(crate) fn plain_number(&self, at: usize) -> Option<(Kind, u64)> {
-        let (read, whole) = self.number_read(at);
+        let (read, whole) = self.number_read(self.vals[at].as_text());
         let kind = kind_of(read.tag);
         let keeps =
             kind != Kind::Float || crate::number::has_fraction(f64::from_bits(read.payload));
         (whole && keeps).then_some((kind, read.payload))
     }
 
-    /// Number `at` where it is an integer of at most eight digits, as most are. Its length is known, so
-    /// all digits are put together at once, and none is looked at on its own.
-    #[inline(always)]
-    pub(crate) fn short_integer(&self, at: usize) -> Option<f64> {
-        const PAIRS: u64 = 0x0000_00ff_0000_00ff;
-        let Val { tag, payload } = self.vals[at];
-        let len = tag >> 8;
-        if len.wrapping_sub(1) >= 8 {
-            return None;
+    /// [`Self::plain_number`] of a [`Kind::Double`]. An integer is one to serde, and `-0` and `5.0` are not, so the
+    /// text decides wherever there is no fraction.
+    #[cfg(feature = "serde")]
+    #[inline]
+    pub(crate) fn plain_double_as_written(&self, at: usize) -> Option<(Kind, u64)> {
+        if crate::number::has_fraction(self.double(at)) {
+            return Some((Kind::Float, self.vals[at].payload));
         }
-        let first = self.text.get(payload as usize..)?.first_chunk::<8>()?;
-        // The last digit goes to the top, and zeros stand in front of the first.
-        let digits = (u64::from_le_bytes(*first) ^ 0x3030_3030_3030_3030) << (64 - 8 * len);
-        let other = (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0;
-        // A zero in front of other digits is no JSON: what it means is decided elsewhere.
-        if other != 0 || (first[0] == b'0' && len > 1) {
-            return None;
-        }
-        let twos = digits * 10 + (digits >> 8);
-        // What leaves the word at the top is not part of the sum.
-        let all = (twos & PAIRS)
-            .wrapping_mul(0x000f_4240_0000_0064)
-            .wrapping_add(((twos >> 16) & PAIRS).wrapping_mul(0x0000_2710_0000_0001));
-        Some(((all >> 32) as u32).into())
+        self.plain_number(at)
     }
 
-    /// Number `at` as the default view reads it (`number::proven`), parsed on the padded text
-    /// without per-digit bounds checks, as the converting read parses.
-    #[must_use]
-    pub(crate) fn number_value(&self, at: usize) -> crate::AzaJsonNumber<'static> {
-        use sonic_number::ParserNumber;
-        /// Every integer up to here is a double.
-        const EXACT: u64 = 1 << 53;
-        let (read, whole) = self.number_read(at);
-        // Most numbers leave here with their text not looked at: a double with a fraction lost nothing
-        // (`number::proven_parsed`), nor did a short integer. A zero may have been written `-0`.
-        if whole {
-            let double = match kind_of(read.tag) {
-                Kind::Uint if read.payload.wrapping_sub(1) < EXACT => Some(read.payload as f64),
-                Kind::Float => Some(f64::from_bits(read.payload))
-                    .filter(|&double| crate::number::has_fraction(double)),
-                _ => None,
-            };
-            if let Some(double) = double {
-                return crate::AzaJsonNumber::Double(double);
+    /// [`Self::plain_number`] of a [`Kind::Kept`].
+    #[cfg(feature = "serde")]
+    #[inline]
+    pub(crate) fn plain_kept(&self, at: usize) -> Option<(Kind, u64)> {
+        let read = self.vals[at].read();
+        let bits = read.bits();
+        match read.holds {
+            Holds::Whole => Some((Kind::Uint, bits)),
+            Holds::Negative => {
+                let below = 0_i64.checked_sub_unsigned(bits)?;
+                Some((Kind::Int, below.cast_unsigned()))
             }
+            _ => None,
+        }
+    }
+
+    /// Number `at`, exact when a double cannot hold it (`number::proven`'s verdict).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn number_value(&self, at: usize) -> crate::AzaJsonNumber<'_> {
+        self.number_reads(self.vals[at]).number(|| self.number(at))
+    }
+
+    /// What number `v` reads as.
+    ///
+    /// Every spelling is answered here from one look at its digits. A chain of readers that each knew some
+    /// spellings and passed on the rest read an id of eighteen digits five times.
+    #[inline(always)]
+    pub(crate) fn number_reads(&self, v: Val) -> NumberRead {
+        let (start, len) = (v.payload as usize, v.len());
+        if len <= 8 && start + 8 <= self.text.len() {
+            // SAFETY: eight bytes from the start of the number on stand in the text, as was asked.
+            let word = unsafe { load8(self.text.as_ptr().add(start)) };
+            let negative = word as u8 == b'-';
+            let sign = usize::from(negative);
+            // Behind the sign the word ends in a zero, which is no part of the number.
+            let first = (word >> (8 * sign)).to_le_bytes();
+            if let Some(double) = partial_json_repair_kernels::short_number(&first, len - sign) {
+                return NumberRead::double(if negative { -double } else { double });
+            }
+        }
+        self.long_number(v)
+    }
+
+    /// [`Self::number_reads`] of a number of nine bytes and more, or with an exponent.
+    ///
+    /// Each other reader is called last and takes its arguments in registers. So a fraction, the usual long number,
+    /// needs no stack frame.
+    // By itself: it takes registers which the walk around it needs for every other kind of value.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn long_number(&self, v: Val) -> NumberRead {
+        use partial_json_repair_kernels::{nearest_double, token_digits};
+        /// A sign, nineteen digits and a point.
+        const LONGEST: usize = 21;
+        let (start, len) = (v.payload as usize, v.len());
+        let end = start + len;
+        if len > LONGEST || end < 32 || end > self.text.len() {
+            return self.other_number(v);
+        }
+        // SAFETY: the thirty-two bytes before `end` stand in the text, as was asked, and so does the first of the
+        // number, which is not empty.
+        let (window, first) = unsafe {
+            let text = self.text.as_ptr();
+            (&*text.add(end - 32).cast::<[u8; 32]>(), *text.add(start))
+        };
+        let negative = first == b'-';
+        let unsigned = len - usize::from(negative);
+        // The known length spares the search for where the digits before and behind the point end.
+        let Some((digits, places)) = (2..=20)
+            .contains(&unsigned)
+            .then(|| token_digits(window, unsigned))
+            .flatten()
+        else {
+            return self.other_number(v);
+        };
+        if places != 0
+            && let Some(double) = nearest_double(digits, places)
+            && crate::number::has_fraction(double)
+        {
+            return NumberRead::double(if negative { -double } else { double });
+        }
+        if places == 0 && digits < 1 << 53 {
+            return crate::number::Scaled::whole(digits, negative);
+        }
+        self.whole_number(v, digits, -(places as i32))
+    }
+
+    /// As on Arm, where the text has to tell where the digits end.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline(never)]
+    fn long_number(&self, v: Val) -> NumberRead {
+        let from = self.text.get(v.payload as usize..).unwrap_or_default();
+        let Some(scaled) = crate::number::Scaled::read(from, v.len()) else {
+            return self.many_digits(v);
+        };
+        // Known by its size, as most integers are.
+        if scaled.scale == 0 && scaled.digits < 1 << 53 {
+            return crate::number::Scaled::whole(scaled.digits, scaled.negative);
+        }
+        match scaled.fraction() {
+            Some(double) => NumberRead::double(double),
+            None => self.whole_number(v, scaled.digits, scaled.scale),
+        }
+    }
+
+    /// [`Self::number_reads`] of `v`, which is `digits` times ten to `scale` and whose double may be an integer.
+    #[inline(never)]
+    fn whole_number(&self, v: Val, digits: u64, scale: i32) -> NumberRead {
+        let text = self.bytes_of(v);
+        crate::number::Scaled {
+            digits,
+            scale,
+            negative: text.first() == Some(&b'-'),
+        }
+        .reads(text)
+    }
+
+    /// [`Self::number_reads`] of a number with an exponent, or of many digits.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn other_number(&self, v: Val) -> NumberRead {
+        let from = self.text.get(v.payload as usize..).unwrap_or_default();
+        match crate::number::Scaled::read(from, v.len()) {
+            Some(scaled) => scaled.reads(&from[..v.len()]),
+            None => self.many_digits(v),
+        }
+    }
+
+    /// [`Self::number_reads`] of a number of twenty digits and more.
+    #[cold]
+    #[inline(never)]
+    fn many_digits(&self, v: Val) -> NumberRead {
+        use sonic_number::ParserNumber;
+        // SAFETY: a number token holds only ASCII digits, signs, `.` and `e`.
+        let text = unsafe { core::str::from_utf8_unchecked(self.bytes_of(v)) };
+        if crate::number::lost_by_its_end(text.as_bytes()) {
+            return NumberRead::UNKNOWN;
+        }
+        let (read, whole) = self.number_read(v);
+        // Most leave here with their text not looked at.
+        if let Some(double) = read.exact_double().filter(|_| whole) {
+            return NumberRead::double(double);
         }
         let parsed = Ok::<_, ()>(match kind_of(read.tag) {
             Kind::Uint => ParserNumber::Unsigned(read.payload),
             Kind::Int => ParserNumber::Signed(read.payload as i64),
             _ => ParserNumber::Float(f64::from_bits(read.payload)),
         });
-        crate::number::proven_parsed(self.number(at), parsed, whole)
+        match crate::number::proven_parsed(text, parsed, whole) {
+            crate::AzaJsonNumber::Double(double) => NumberRead::double(double),
+            crate::AzaJsonNumber::Exact(_) => NumberRead::UNKNOWN,
+        }
     }
 
     /// Whether string `at` holds a lone surrogate (its bytes are WTF-8, not UTF-8).
     #[must_use]
     pub fn lone_surrogate(&self, at: usize) -> bool {
-        self.vals[at].tag as u8 & LONE != 0
+        self.vals[at].lone_surrogate()
     }
 
     /// The index just past value `at` and its whole subtree: its next sibling, if any.
@@ -380,10 +661,7 @@ impl Doc {
     pub fn next(&self, at: usize) -> usize {
         let val = self.vals[at];
         if holds_children(val.tag) {
-            match val.payload as usize {
-                NONE => self.vals.len(),
-                size => at + size,
-            }
+            self.behind(val, at)
         } else {
             at + 1
         }
@@ -862,7 +1140,7 @@ impl Doc {
             return self.text_len();
         }
         let place = |at: usize| {
-            let Val { tag, payload } = self.vals[at];
+            let Val { tag, payload } = self.vals[at].as_text();
             matches!(kind_of(tag), Kind::Str | Kind::Number)
                 .then(|| (payload as usize, payload as usize + (tag >> 8) as usize))
         };
@@ -1184,6 +1462,15 @@ impl Doc {
                 }
             }};
         }
+        macro_rules! number {
+            ($v:expr) => {{
+                let v: Val = $v;
+                let len = (v.tag >> 8) as usize;
+                w.need(len + SPARE);
+                // SAFETY: the token's own place in the padded text; `need` reserved the room.
+                unsafe { w.copy(text.add(v.payload as usize), len) };
+            }};
+        }
         // The open container: its children left, and whether it is an object. Around the root stands
         // one that is neither, with the root as its last child. `open` holds those further out. The thread
         // lends it: a small value written alone otherwise allocates twice.
@@ -1209,12 +1496,8 @@ impl Doc {
             let kind = kind_of(v.tag);
             match kind {
                 Kind::Str => string!(v, at),
-                Kind::Number => {
-                    let len = (v.tag >> 8) as usize;
-                    w.need(len + SPARE);
-                    // SAFETY: the token's own place in the padded text; `need` reserved the room.
-                    unsafe { w.copy(text.add(v.payload as usize), len) };
-                }
+                Kind::Number => number!(v),
+                Kind::Double | Kind::Kept => number!(v.as_text()),
                 Kind::Array | Kind::Object => {
                     let len = (v.tag >> 8) as usize;
                     let opens = kind == Kind::Object;
@@ -1276,33 +1559,6 @@ impl Doc {
     }
 }
 
-// Byte classes, yyjson's `char_table1` and `char_table3` reduced to what this reader asks.
-/// Plain string bytes the sixteen-step loop passes: all but `"`, `\`, zero and bytes above 0x7F.
-/// Zero stops it so the padding ends a string cut by the end of input; a zero inside the input is
-/// kept as text (the loop resumes past it).
-const PLAIN: [bool; 256] = {
-    let mut t = [true; 256];
-    t[0] = false;
-    t[b'"' as usize] = false;
-    t[b'\\' as usize] = false;
-    let mut c = 0x80;
-    while c < 256 {
-        t[c] = false;
-        c += 1;
-    }
-    t
-};
-/// [`PLAIN`] with the control bytes also stopping the scan: the tagging read's table, so a string
-/// whose first sixteen-byte scan reaches its quote holds nothing the writer must escape (`NOESC`).
-const PLAIN_NOESC: [bool; 256] = {
-    let mut t = PLAIN;
-    let mut c = 0;
-    while c < 0x20 {
-        t[c] = false;
-        c += 1;
-    }
-    t
-};
 /// Hex digit values; 0xFF for any other byte.
 const HEX: [u8; 256] = {
     let mut t = [0xFF; 256];
@@ -1487,18 +1743,42 @@ pub(crate) struct Unfinished {
     depth_left: usize,
 }
 
+impl Unfinished {
+    /// `CONVERTED`: `doc` holds numbers that were converted. Recovery knows them as text.
+    fn of<const CONVERTED: bool>(mut doc: Doc, stop: Stop, depth_left: usize) -> Self {
+        if CONVERTED {
+            for value in &mut doc.vals {
+                *value = value.as_text();
+            }
+        }
+        Self {
+            doc,
+            stop,
+            depth_left,
+        }
+    }
+}
+
 /// Parses one whole JSON document; `None` at the first byte it cannot place, or when a string's
 /// bytes are not UTF-8 (the recovering route then reads the input).
 #[must_use]
 pub fn parse(input: &[u8], max_depth: usize) -> Option<Doc> {
-    read::<false, false>(input, max_depth, false, true, false, &mut None)
+    parse_known(input, max_depth, false, true, false, false, &mut None)
 }
 
 /// [`parse`] over text the caller already holds as `&str`: its UTF-8 is known, so the read skips
 /// the UTF-8 pass (`ours-str:cjk/32768` read B/A 2.90 with it at 636ef20e).
 #[must_use]
 pub fn parse_text(input: &str, max_depth: usize) -> Option<Doc> {
-    read::<false, false>(input.as_bytes(), max_depth, true, true, false, &mut None)
+    parse_known(
+        input.as_bytes(),
+        max_depth,
+        true,
+        true,
+        false,
+        false,
+        &mut None,
+    )
 }
 
 /// [`parse`], or [`parse_text`] when `utf8` says the bytes came from a `&str`.
@@ -1516,12 +1796,45 @@ pub(crate) fn parse_known(
     noesc: bool,
     left: &mut Option<Unfinished>,
 ) -> Option<Doc> {
+    let mut doc = spare_buffers();
+    read_known(
+        &mut doc, input, max_depth, utf8, lossy, trailing, noesc, left,
+    )
+    .then_some(doc)
+}
+
+/// [`parse_known`] for a document that is to be shared, read where it will stand.
+#[inline(always)]
+pub(crate) fn parse_shared(
+    input: &[u8],
+    max_depth: usize,
+    utf8: bool,
+    lossy: bool,
+    trailing: bool,
+    noesc: bool,
+    left: &mut Option<Unfinished>,
+) -> Option<DocHandle> {
+    DocHandle::read(|doc| read_known(doc, input, max_depth, utf8, lossy, trailing, noesc, left))
+}
+
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "what `parse_known` is told")]
+fn read_known(
+    doc: &mut Doc,
+    input: &[u8],
+    max_depth: usize,
+    utf8: bool,
+    lossy: bool,
+    trailing: bool,
+    noesc: bool,
+    left: &mut Option<Unfinished>,
+) -> bool {
     // `noesc`: the tagging read, for a caller that will write the document (`NOESC`); two
     // instances, so a plain parse runs the untagged code unchanged.
     if noesc {
-        noesc_read(input, max_depth, utf8, lossy, trailing)
+        noesc_read(doc, input, max_depth, utf8, lossy, trailing)
     } else {
-        read::<false, false>(input, max_depth, utf8, lossy, trailing, left)
+        read::<false, false>(doc, input, max_depth, utf8, lossy, trailing, left)
     }
 }
 
@@ -1529,22 +1842,91 @@ pub(crate) fn parse_known(
 /// plain `parse` on `file/twitter` by 0.7% instructions; a caller who writes pays one call.
 #[inline(never)]
 fn noesc_read(
+    doc: &mut Doc,
     input: &[u8],
     max_depth: usize,
     utf8: bool,
     lossy: bool,
     trailing: bool,
-) -> Option<Doc> {
-    read::<false, true>(input, max_depth, utf8, lossy, trailing, &mut None)
+) -> bool {
+    read::<false, true>(doc, input, max_depth, utf8, lossy, trailing, &mut None)
 }
 
-/// [`parse`] with every number converted at parse time (`Kind::Uint`, `Int`, `Float`) by
-/// yyjson's own `read_num` ([`fast_number`]): yyjson's default reader; it leads converting afterwards
-/// on container roots.
-#[must_use]
-pub fn parse_converted(input: &[u8], max_depth: usize) -> Option<Doc> {
-    read::<true, false>(input, max_depth, false, true, false, &mut None)
+/// [`parse_shared`] for a caller who will read the numbers: each whose double is exact is converted where
+/// the reader meets it ([`Kind::Double`]), so no digit is read twice.
+///
+/// Out of line and by itself: inside another reader it would take that one's registers.
+#[inline(never)]
+pub(crate) fn parse_converting(
+    input: &[u8],
+    max_depth: usize,
+    utf8: bool,
+    lossy: bool,
+    trailing: bool,
+    left: &mut Option<Unfinished>,
+) -> Option<DocHandle> {
+    DocHandle::read(|doc| read::<true, false>(doc, input, max_depth, utf8, lossy, trailing, left))
 }
+
+/// Whether the document of `input` may take over the buffer it came in ([`parse_given`]). Shorter ones are
+/// copied into buffers a thread keeps ([`spare_buffers`]), which costs less than new ones for each document.
+pub(crate) fn is_worth_taking(input: &[u8]) -> bool {
+    input.len() > LONG && matches!(input.trim_ascii_start().first(), Some(b'{' | b'['))
+}
+
+/// The document of `text`, a list or object, in the buffer `text` came in. `Err`: it is damaged, and comes
+/// back as it was. For `trailing` and `noesc` see [`parse_known`].
+pub(crate) fn parse_given(
+    text: String,
+    max_depth: usize,
+    trailing: bool,
+    noesc: bool,
+) -> Result<Doc, String> {
+    if noesc {
+        read_given::<false, true>(text, max_depth, trailing)
+    } else {
+        read_given::<false, false>(text, max_depth, trailing)
+    }
+}
+
+/// [`parse_given`] as [`parse_converting`] reads.
+pub(crate) fn parse_given_converting(
+    text: String,
+    max_depth: usize,
+    trailing: bool,
+) -> Result<Doc, String> {
+    read_given::<true, false>(text, max_depth, trailing)
+}
+
+fn read_given<const CONVERT: bool, const TAG: bool>(
+    text: String,
+    max_depth: usize,
+    trailing: bool,
+) -> Result<Doc, String> {
+    let mut text = text.into_bytes();
+    let n = text.len();
+    let mut vals = Vec::with_capacity(values_about(&text));
+    text.reserve_exact(PAD);
+    text.extend_from_slice(&[0; PAD]);
+    let base = text.as_mut_ptr();
+    let end = base.wrapping_add(n);
+    let mut originals = kept::Originals::default();
+    let mut r = Reader::<CONVERT, TAG, true>::whole(base, end, &mut vals, max_depth, trailing);
+    r.changes = kept::Noting::Originals(&mut originals);
+    let cur = r.ws(base);
+    // SAFETY: as in `read`, the text is followed by `PAD` zeros, and `cur` is not behind the first.
+    if matches!(unsafe { *cur }, b'{' | b'[') && r.whole_root(cur) {
+        return Ok(Doc::of(text, vals));
+    }
+    text.truncate(n);
+    originals.put_back(&mut text);
+    // SAFETY: only what was kept had changed, so these are the bytes of the `String` again.
+    Err(unsafe { String::from_utf8_unchecked(text) })
+}
+
+#[cfg(test)]
+#[path = "yy/given_tests.rs"]
+mod given_tests;
 
 /// What stands behind the text a batch of values is read from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1620,7 +2002,9 @@ impl DamagedLines<'_> {
 ///
 /// Why one document per batch: simdjson's `parse_many` and sonic-rs's stream reuse one buffer
 /// across roots; a document per root paid its two allocations each time.
-pub(crate) fn read_lines(
+///
+/// `CONVERT`: numbers are read as by [`parse_converting`].
+pub(crate) fn read_lines<const CONVERT: bool>(
     input: &[u8],
     lines: Lines,
     roots: &mut Vec<Line>,
@@ -1641,7 +2025,7 @@ pub(crate) fn read_lines(
     let base = text.as_mut_ptr();
     // SAFETY: as in `parse`.
     let end = unsafe { base.add(input.len()) };
-    let mut r = Reader::<false, false>::whole(base, end, &mut vals, max_depth, false);
+    let mut r = Reader::<CONVERT, false, false>::whole(base, end, &mut vals, max_depth, false);
     // Up to where every value read is a root, and the first value of the one that waits, if one does.
     let (mut at, mut waits) = (0, None);
     // Where the last value ends: who goes on there has to see what parts it from the next.
@@ -1723,11 +2107,7 @@ pub(crate) fn read_lines(
                 {
                     let (stop, depth_left) = (r.stop, r.depth_left);
                     let doc = Doc::of(text, vals);
-                    *left = Some(Unfinished {
-                        doc,
-                        stop,
-                        depth_left,
-                    });
+                    *left = Some(Unfinished::of::<CONVERT>(doc, stop, depth_left));
                     return (None, at);
                 }
                 r.vals.truncate(mark);
@@ -1804,15 +2184,6 @@ pub(crate) fn read_lines(
     (doc, at)
 }
 
-// A dropped document's two buffers, kept for the next parse on this thread: yyjson_fast's
-// reused pool, so a steady stream of parses allocates only the shared handle. Small documents pay
-// mostly these allocations (`jiter-unicode_dense`, 261 bytes, read 8.85/B against yyjson-fast
-// 5.51/B with three per call).
-#[cfg(feature = "std")]
-std::thread_local! {
-    static SPARE: core::cell::Cell<Option<(Vec<u8>, Vec<Val>)>> = const { core::cell::Cell::new(None) };
-}
-
 #[cfg(all(feature = "std", feature = "serde"))]
 std::thread_local! {
     static OPEN: core::cell::Cell<Vec<(usize, bool)>> = const { core::cell::Cell::new(Vec::new()) };
@@ -1840,12 +2211,6 @@ fn give_back_open(open: Vec<(usize, bool)>) {
     drop(open);
 }
 
-/// Buffers larger than this are freed, not kept: a default that bounds memory a thread pins after
-/// one large document, at no cost to the small ones the reuse is for. The text of a stream doubles, and
-/// its last step ends a little above a power of two.
-#[cfg(feature = "std")]
-const SPARE_MAX: usize = (1 << 20) + (1 << 10);
-
 /// Resume a lone string at its first escape. Its length says nothing about the
 /// number of values to reserve, even for a multi-megabyte string.
 pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
@@ -1859,7 +2224,7 @@ pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
     text.extend_from_slice(&[0; PAD]);
     let base = text.as_mut_ptr();
     let end = base.wrapping_add(bytes.len());
-    let mut reader = Reader::<false, false>::whole(base, end, &mut vals, 0, false);
+    let mut reader = Reader::<false, false, false>::whole(base, end, &mut vals, 0, false);
     let escape = base.wrapping_add(slash);
     let (value, after) = reader.escaped(base.wrapping_add(1), escape, escape)?;
     if after != end {
@@ -1873,6 +2238,12 @@ pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
 std::thread_local! {
     /// How much text and how many values the last document held whose buffers were too large to keep.
     static LAST_LONG: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// `doc` goes, and its buffers are too long to keep.
+#[cfg(feature = "std")]
+fn last_long_was(doc: &Doc) {
+    let _ = LAST_LONG.try_with(|last| last.set((doc.text.len(), doc.vals.len())));
 }
 
 /// Makes room for a long value that has reached `held` bytes and goes on. The next long value on a thread
@@ -1907,29 +2278,17 @@ fn reserve_as_last(text: &mut Vec<u8>, vals: &mut Vec<Val>, held: usize) {
     let _ = (text, vals, held);
 }
 
-/// Buffers for a value whose length nobody knows yet, reused from [`SPARE`] when one is kept: a stream
-/// of long values otherwise fetches both of them anew for each, one doubling after the other, and
+/// Buffers for a value whose length nobody knows yet, reused from [`spare_buffers`]: a stream of long values otherwise fetches both of them anew for each, one doubling after the other, and
 /// glibc hands such memory back to the system in between.
 fn growing_buffers(values: usize) -> (Vec<u8>, Vec<Val>) {
-    #[cfg(feature = "std")]
-    if let Some((mut text, mut vals)) = SPARE.try_with(core::cell::Cell::take).ok().flatten() {
-        text.clear();
-        vals.clear();
-        vals.reserve(values);
-        return (text, vals);
-    }
-    (Vec::new(), Vec::with_capacity(values))
+    reserve(0, values)
 }
 
-/// Empty buffers for the document of `input`, reused from [`SPARE`] when one is kept.
+/// Empty buffers for the document of `input`, reused from [`spare_buffers`].
 fn buffers(input: &[u8]) -> (Vec<u8>, Vec<Val>) {
-    let n = input.len();
-    let values = if n > LONG {
-        values_about(input)
-    } else {
-        n / BYTES_PER_VAL + 4
-    };
-    reserve_document(n, values)
+    let mut doc = spare_buffers();
+    doc.make_room_for(input);
+    doc.into_buffers()
 }
 
 /// From this length on an input is looked at before room is made for its values: too little room for a
@@ -1962,33 +2321,50 @@ fn values_about(text: &[u8]) -> usize {
 }
 
 fn reserve_document(n: usize, values: usize) -> (Vec<u8>, Vec<Val>) {
-    #[cfg(feature = "std")]
-    if let Some((mut text, mut vals)) = SPARE.try_with(core::cell::Cell::take).ok().flatten() {
-        text.clear();
-        vals.clear();
-        text.reserve(n + PAD);
-        vals.reserve(values);
-        return (text, vals);
-    }
-    (Vec::with_capacity(n + PAD), Vec::with_capacity(values))
+    reserve(n + PAD, values)
 }
 
-#[cfg(feature = "std")]
-impl Drop for Doc {
-    fn drop(&mut self) {
-        // An emptied document (`recycle`) has nothing to keep and must not overwrite the spare.
-        if self.text.capacity() != 0 && self.text.capacity() <= SPARE_MAX {
-            let spare = (
-                core::mem::take(&mut self.text),
-                core::mem::take(&mut self.vals),
-            );
-            let _ = SPARE.try_with(|cell| cell.set(Some(spare)));
-        } else if self.text.capacity() != 0 {
-            let _ = LAST_LONG.try_with(|last| last.set((self.text.len(), self.vals.len())));
-        }
+fn reserve(bytes: usize, values: usize) -> (Vec<u8>, Vec<Val>) {
+    let mut doc = spare_buffers();
+    doc.make_room(bytes, values);
+    doc.into_buffers()
+}
+
+impl Doc {
+    /// Drops what the buffers hold and makes room for the document of `input`.
+    #[inline(always)]
+    fn make_room_for(&mut self, input: &[u8]) {
+        let n = input.len();
+        let values = if n > LONG {
+            values_about(input)
+        } else {
+            n / BYTES_PER_VAL + 4
+        };
+        self.make_room(n + PAD, values);
+    }
+
+    #[inline(always)]
+    fn make_room(&mut self, bytes: usize, values: usize) {
+        self.text.clear();
+        self.vals.clear();
+        self.text.reserve(bytes);
+        self.vals.reserve(values);
+    }
+
+    /// Its buffers, which so are not kept for the next document.
+    #[inline(always)]
+    fn into_buffers(mut self) -> (Vec<u8>, Vec<Val>) {
+        let buffers = (
+            core::mem::take(&mut self.text),
+            core::mem::take(&mut self.vals),
+        );
+        // Nothing is left to be kept.
+        core::mem::forget(self);
+        buffers
     }
 }
 
+/// Whether `doc`, whose buffers are used and whose content is not, now is the document of `input`.
 /// `utf8`: the caller knows `input` is UTF-8 (it held it as `&str`).
 /// `lossy`: each malformed UTF-8 byte reads as `MALFORMED_BYTE` instead of declining.
 ///
@@ -1996,16 +2372,18 @@ impl Drop for Doc {
 /// there raised every clean parse 1-2%.
 #[inline(never)]
 fn read<const CONVERT: bool, const TAG: bool>(
+    doc: &mut Doc,
     input: &[u8],
     max_depth: usize,
     utf8: bool,
     lossy: bool,
     trailing: bool,
     left: &mut Option<Unfinished>,
-) -> Option<Doc> {
+) -> bool {
     // Validate the original bytes once below if a string could contain non-ASCII.
     let n = input.len();
-    let (mut text, mut vals) = buffers(input);
+    doc.make_room_for(input);
+    let Doc { text, vals } = doc;
     text.extend_from_slice(input);
     // Of a fixed length, so it takes a few stores and no call, which a small input would feel.
     text.extend_from_slice(&[0; PAD]);
@@ -2013,20 +2391,13 @@ fn read<const CONVERT: bool, const TAG: bool>(
     // padding's zeros or at `end`). Even a pair of string blocks fits in the padding.
     let base = text.as_mut_ptr();
     let end = unsafe { base.add(n) };
-    let mut r = Reader::<CONVERT, TAG>::whole(base, end, &mut vals, max_depth, trailing);
+    let mut r = Reader::<CONVERT, TAG, false>::whole(base, end, vals, max_depth, trailing);
     let cur = r.ws(base);
     if cur == end {
-        return None;
+        return false;
     }
     let ok = match unsafe { *cur } {
-        b'{' | b'[' => match r.containers::<false>(cur, &Stop::NEVER) {
-            Some(c) if r.ws(c) == end => true,
-            Some(c) => {
-                r.stop.at = r.offset(c) as usize;
-                false
-            }
-            None => false,
-        },
+        b'{' | b'[' => r.whole_root(cur),
         _ => r.lone_scalar(cur).is_some_and(|c| r.ws(c) == end),
     };
     // One UTF-8 pass over the whole input where a string ran long enough to hold a byte above
@@ -2039,31 +2410,45 @@ fn read<const CONVERT: bool, const TAG: bool>(
     // surrogate, whose bytes the whole-text scan would call malformed.
     if ok && r.high && !utf8 && partial_json_repair_kernels::utf8_text(input).is_none() {
         if !lossy {
-            return None;
+            return false;
         }
-        let lone = r.lone;
-        let mut doc = Doc::of(text, vals);
-        if lone {
+        if r.lone {
             doc.overwrite_malformed_strings();
         } else {
             let len = doc.text.len() - PAD;
             partial_json_repair_kernels::overwrite_malformed(&mut doc.text[..len]);
         }
-        return Some(doc);
+        return true;
     }
     // A closed root holds the whole text it was copied with, so a short one before much other text
     // is read again.
-    if !ok && !CONVERT && !TAG && (r.stop.open != NONE || r.stop.at > n / 2) {
+    if !ok && !TAG && (r.stop.open != NONE || r.stop.at > n / 2) {
         let (stop, depth_left) = (r.stop, r.depth_left);
-        let doc = Doc::of(text, vals);
-        *left = Some(Unfinished {
-            doc,
-            stop,
-            depth_left,
-        });
-        return None;
+        let doc = core::mem::take(doc);
+        *left = Some(Unfinished::of::<CONVERT>(doc, stop, depth_left));
+        return false;
     }
-    ok.then_some(Doc::of(text, vals))
+    ok
+}
+
+/// Whether no backslash takes the quote at `at` for text.
+fn lone_quote(text: &[u8], at: usize) -> bool {
+    let slashes = text[..at].iter().rev().take_while(|&&byte| byte == b'\\');
+    slashes.count() % 2 == 0
+}
+
+/// Behind the quote that ends the string whose text starts at `at`.
+fn end_of_string(text: &[u8], mut at: usize) -> Option<usize> {
+    loop {
+        at += partial_json_repair_kernels::find(text.get(at..)?, b"\"");
+        if at >= text.len() {
+            return None;
+        }
+        if lone_quote(text, at) {
+            return Some(at + 1);
+        }
+        at += 1;
+    }
 }
 
 /// How long the last number was, by which the reader guesses where the value behind the next one stands.
@@ -2115,7 +2500,9 @@ impl Default for BlocksFrom {
     }
 }
 
-struct Reader<'v, const CONVERT: bool, const TAG: bool> {
+/// `GIVEN`: the text is the caller's own, and what changes in it is kept ([`kept::Originals`]). Any other
+/// read is compiled without the question.
+struct Reader<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool = false> {
     base: *mut u8,
     end: *mut u8,
     vals: &'v mut Vec<Val>,
@@ -2142,7 +2529,7 @@ struct Reader<'v, const CONVERT: bool, const TAG: bool> {
     changes: kept::Noting<'v>,
 }
 
-impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
+impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CONVERT, TAG, GIVEN> {
     #[inline]
     fn whole(
         base: *mut u8,
@@ -2164,6 +2551,19 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
             stop: Stop::NEVER,
             comments: None,
             changes: kept::Noting::Nothing,
+        }
+    }
+
+    /// Reads the list or object at `cur`. Whether it is all of the text.
+    #[inline(always)]
+    fn whole_root(&mut self, cur: *mut u8) -> bool {
+        match self.containers::<false>(cur, &Stop::NEVER) {
+            Some(c) if self.ws(c) == self.end => true,
+            Some(c) => {
+                self.stop.at = self.offset(c) as usize;
+                false
+            }
+            None => false,
         }
     }
 
@@ -2283,21 +2683,26 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
     /// leading zero before a digit (`01`), which the recovering route reads its own way.
     fn number(&mut self, start: *mut u8, slots: &mut Slots) -> Option<*mut u8> {
         if CONVERT {
-            // yyjson's `read_num`, whole: every token is read once; `None` is a malformed or
-            // infinite number, which the caller's route declines.
+            // Every token is read once, digit by digit from its start: finding its end first and reading it
+            // then as a number is read later took a fifth more cycles on coordinates. One that is malformed or
+            // beyond all doubles is kept as text below, which decides.
             // SAFETY: see `parse`; digit reads stop at the padding's zeros.
             let behind = |len| self.last_length.behind(start, len);
             let (number, end) = unsafe { fast_number_to(start, behind) };
-            if number.tag == 0 {
-                return None;
+            if let Some(double) = number.exact_double()
+                && let Some(value) = Val::converted(double, number.tag >> 8, self.offset(start))
+            {
+                // SAFETY: see `scalar`.
+                unsafe { slots.put(value) };
+                return Some(end);
             }
-            let value = Val {
-                tag: number.tag & 0xff,
-                payload: number.payload,
-            };
-            // SAFETY: see `scalar`.
-            unsafe { slots.put(value) };
-            return Some(end);
+            // SAFETY: a number of this length was read here, and `PAD` bytes stand behind all text.
+            let value = unsafe { settled(start, number, self.offset(start)) };
+            if value.tag != 0 {
+                // SAFETY: see `scalar`.
+                unsafe { slots.put(value) };
+                return Some(end);
+            }
         }
         // SAFETY: see `parse`; the padding's zeros are not digits.
         unsafe {
@@ -2318,11 +2723,7 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
             let start = q.add(1);
             // Short ASCII strings (keys, most values) end inside the first block;
             // anything longer, or holding non-ASCII, goes to the block scan.
-            let mut src = if TAG {
-                first_plain_noesc(start)
-            } else {
-                first_plain(start)
-            };
+            let mut src = first_plain::<TAG>(start);
             // One constant for every plain exit stays in a register across the loop: a second one
             // costs each string an instruction. `TAG` is a constant too.
             let mut flag = QUOTELESS;
@@ -2505,6 +2906,15 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
                     (self.offset(dst) - (self.offset(src) - self.offset(read))) as usize;
                 return None;
             }};
+        }
+        if GIVEN && let kept::Noting::Originals(originals) = &mut self.changes {
+            // SAFETY: the text up to its end is one initialised block, which this reader alone holds.
+            let (text, from) = unsafe {
+                let len = self.end.offset_from(self.base) as usize;
+                let from = src.offset_from(self.base) as usize;
+                (core::slice::from_raw_parts(self.base, len), from)
+            };
+            originals.keep(text, from);
         }
         // Behind an escape stands a run of plain text, often empty, and behind that the closing quote or the
         // next escape: the padding holds neither, so what a mask finds needs one test and not one for every
@@ -2732,7 +3142,7 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
         // SAFETY: as in `pass_comments`.
         let text = unsafe { core::slice::from_raw_parts(self.base, closer) };
         match &mut self.changes {
-            kept::Noting::Nothing => {}
+            kept::Noting::Nothing | kept::Noting::Originals(_) => {}
             kept::Noting::LastEnd(end) => **end = closer,
             kept::Noting::Edits(changes) => changes.without_comma(text, closer),
         }
@@ -3534,6 +3944,16 @@ unsafe fn long_integer(start: *mut u8, int: *mut u8) -> Val {
                 return NO_NUMBER;
             }
             end = digit_run(end);
+        } else if *end | 0x20 != b'e' {
+            let mut number = scaled(start, sig, exp10, true, end);
+            let last = &*end.sub(16).cast::<[u8; 16]>();
+            // Asked again behind the reader, the same verdict took all digits once more.
+            if number.tag != 0
+                && crate::number::ends_beside_doubles(last, end.offset_from(int) as usize)
+            {
+                number.tag |= u64::from(LOST);
+            }
+            return number;
         }
         scaled(start, sig, exp10, true, end)
     }
@@ -3549,9 +3969,9 @@ unsafe fn decimal(start: *mut u8, mut sig: u64, fraction: *mut u8) -> Val {
     // SAFETY: the caller's contract.
     unsafe {
         let mut p = fraction;
-        let float = |f: f64, end: *mut u8| {
+        let float = |f: f64, held: u8, end: *mut u8| {
             let f = if *start == b'-' { -f } else { f };
-            Val::number(Kind::Float, f.to_bits(), start, end)
+            Val::float(f, held, start, end)
         };
         if !four_digits(p.add(1)) && sig >> 39 == 0 {
             // Four digits at most, since past them stands none: always an exact division.
@@ -3576,7 +3996,7 @@ unsafe fn decimal(start: *mut u8, mut sig: u64, fraction: *mut u8) -> Val {
                 return scaled(start, sig, -places, false, p);
             }
             #[expect(clippy::cast_precision_loss, reason = "below 2^53, so exact")]
-            return float(sig as f64 / POW10[places as usize], p);
+            return float(sig as f64 / POW10[places as usize], HELD, p);
         }
         // Significant digits so far. Zeros before the first one are not.
         let int = past_minus(start);
@@ -3629,24 +4049,41 @@ unsafe fn decimal(start: *mut u8, mut sig: u64, fraction: *mut u8) -> Val {
             return NO_NUMBER;
         }
         let places = p.offset_from(fraction) as usize;
-        if *p | 0x20 != b'e' {
-            if sig <= 1 << 53 && places <= 22 {
-                #[expect(clippy::cast_precision_loss, reason = "sig is at most 2^53, so exact")]
-                return float(sig as f64 / POW10[places], p);
-            }
-            if sig != 0
-                && places < 307
-                && let Some(bits) = sonic_number::parse_floating_normal_fast(-(places as i32), sig)
-            {
-                return float(f64::from_bits(bits), p);
-            }
+        if *p | 0x20 != b'e'
+            && let Some(double) = nearest_double(sig, places)
+        {
+            return float(double, 0, p);
         }
         scaled(start, sig, -(places as i32), trunc, p)
     }
 }
 
+/// The double nearest to `digits`, nineteen at most, with a point before the last `places` of them. `None`:
+/// too close to call, or too small.
+#[inline(always)]
+pub(crate) fn nearest_double(digits: u64, places: usize) -> Option<f64> {
+    // First, since it asks nothing of the digits. The sixteen or seventeen of a double some program computed lie
+    // on both sides of 2^53, and shorter ones stand among them, so any branch on that guesses wrong for one
+    // number in ten or more, as in `canada`. Division first saves lists of numbers that all have about twelve
+    // digits a few percent, and costs such coordinates a seventh. To remember which kind a text holds took a
+    // register from every reader, which cost more than either.
+    #[cfg(target_arch = "aarch64")]
+    if let Some(double) = partial_json_repair_kernels::nearest_double(digits, places) {
+        return Some(double);
+    }
+    if digits <= 1 << 53 && places < POW10.len() {
+        #[expect(clippy::cast_precision_loss, reason = "at most 2^53, so exact")]
+        return Some(digits as f64 / POW10[places]);
+    }
+    // Zero has no first digit to start from.
+    if digits == 0 || places >= 307 {
+        return None;
+    }
+    sonic_number::parse_floating_normal_fast(-(places as i32), digits).map(f64::from_bits)
+}
+
 /// The powers of ten a double holds exactly.
-const POW10: [f64; 23] = [
+pub(crate) const POW10: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
@@ -3685,32 +4122,100 @@ unsafe fn scaled(start: *mut u8, sig: u64, mut exp10: i32, trunc: bool, mut p: *
         }
         if sig == 0 {
             let zero: f64 = if negative { -0.0 } else { 0.0 };
-            return Val::number(Kind::Float, zero.to_bits(), start, p);
+            return Val::float(zero, HELD, start, p);
         }
-        if !trunc && sig <= 1 << 53 && (-22..=22).contains(&exp10) {
-            #[expect(clippy::cast_precision_loss, reason = "sig is at most 2^53, so exact")]
-            let mut f = sig as f64;
-            f = if exp10 >= 0 {
-                f * POW10[exp10 as usize]
+        // Here the digits are at hand, and a fraction needs no proof.
+        let held = |f: f64| {
+            if trunc || crate::number::has_fraction(f) {
+                0
+            } else if crate::number::Scaled::with_exponent(sig, exp10).holds() {
+                HELD
             } else {
-                f / POW10[(-exp10) as usize]
-            };
-            return Val::number(
-                Kind::Float,
-                (if negative { -f } else { f }).to_bits(),
-                start,
-                p,
-            );
+                LOST
+            }
+        };
+        if !trunc && let Some(f) = crate::number::by_one_step(sig, exp10) {
+            return Val::float(if negative { -f } else { f }, held(f), start, p);
         }
         let raw = core::slice::from_raw_parts(digits, p.offset_from(digits) as usize);
         // Digits too small for any double are declined like those too large: zero is another value.
         match sonic_number::float_from_parts(sig, exp10, negative, trunc, raw) {
-            Some(f) if f != 0.0 => Val::number(Kind::Float, f.to_bits(), start, p),
+            Some(f) if f != 0.0 => Val::float(f, held(f), start, p),
             // A branch, as in `past_minus`: a selected answer keeps the place of the next value
             // waiting for this conversion.
             _ => {
                 core::hint::cold_path();
                 NO_NUMBER
+            }
+        }
+    }
+}
+
+/// The value a document holds for `number`, which [`fast_number`] read at `start` and whose double alone does not
+/// prove that it holds it. The caller asks for it sooner or later, so it is settled while the digits are at hand.
+/// [`NO_NUMBER`]: its text decides. `place`: where that stands in the document.
+///
+/// # Safety
+/// As [`fast_number`].
+#[inline(never)]
+unsafe fn settled(start: *const u8, number: Val, place: u64) -> Val {
+    // SAFETY: the caller's contract.
+    let told = unsafe { all_told(start, number) };
+    settled_as(told, number.tag >> 8, place)
+}
+
+/// All that `number`, which [`fast_number`] read at `start`, tells of it. [`NumberRead::UNKNOWN`]: its text
+/// decides.
+///
+/// # Safety
+/// As [`fast_number`].
+#[inline(always)]
+unsafe fn all_told(start: *const u8, number: Val) -> NumberRead {
+    use crate::number::Scaled;
+    // Ids are told here, with no stack frame: they are most of what comes.
+    match number.tag as u8 {
+        kind if kind == Kind::Uint as u8 => Scaled::whole(number.payload, false),
+        kind if kind == Kind::Int as u8 => Scaled::whole(number.payload.wrapping_neg(), true),
+        kind if kind == Kind::Float as u8 | LOST => {
+            NumberRead::nearest(f64::from_bits(number.payload))
+        }
+        // SAFETY: the caller's contract.
+        _ => unsafe { told_by_its_text(start, number) },
+    }
+}
+
+/// The value a document holds for a number of `len` bytes at `place`, or [`NO_NUMBER`]: there is no room for that.
+#[inline(always)]
+fn settled_as(read: NumberRead, len: u64, place: u64) -> Val {
+    let value = match read.as_double() {
+        Some(double) => Val::converted(double, len, place),
+        None => Val::kept(read, len, place),
+    };
+    value.unwrap_or(NO_NUMBER)
+}
+
+/// [`all_told`] of a number whose digits have to be read again, or of none.
+///
+/// # Safety
+/// As [`fast_number`].
+#[inline(never)]
+unsafe fn told_by_its_text(start: *const u8, number: Val) -> NumberRead {
+    use crate::number::Scaled;
+    let len = number.tag >> 8;
+    if number.tag == 0 || len > 0xff {
+        return NumberRead::UNKNOWN;
+    }
+    // SAFETY: the caller's contract.
+    let from = unsafe { core::slice::from_raw_parts(start, len as usize + PAD / 2) };
+    let text = &from[..len as usize];
+    match Scaled::read(from, len as usize) {
+        Some(scaled) => scaled.reads(text),
+        None => {
+            let double = f64::from_bits(number.payload);
+            // SAFETY: a number token holds only ASCII digits, signs, `.` and `e`.
+            match unsafe { core::str::from_utf8_unchecked(text) } {
+                text if crate::number::keeps(text, double) => NumberRead::double(double),
+                _ => NumberRead::nearest(double),
             }
         }
     }
@@ -3727,6 +4232,14 @@ impl Val {
             tag: ((end as usize - start as usize) as u64) << 8 | kind as u64,
             payload,
         }
+    }
+
+    /// [`Self::number`] of a double. `held`: [`HELD`], [`LOST`], or 0 where neither is known.
+    #[inline(always)]
+    fn float(double: f64, held: u8, start: *mut u8, end: *mut u8) -> Self {
+        let mut float = Self::number(Kind::Float, double.to_bits(), start, end);
+        float.tag |= u64::from(held);
+        float
     }
 }
 
@@ -3848,7 +4361,7 @@ unsafe fn digit_run(p: *mut u8) -> *mut u8 {
     // SAFETY: the caller's contract.
     unsafe {
         // Test the mask directly. Full words need no bit count.
-        let (_, stops) = crate::number::digit_prefix(load8(p));
+        let (_, stops) = partial_json_repair_kernels::digit_prefix(load8(p));
         if stops == 0 {
             // Past eight digits in a row (long integers, significands): sixteen per compare.
             return digit_run_wide(p.add(8));
@@ -3944,6 +4457,49 @@ unsafe fn past_zeros(p: *mut u8, word: u64) -> *mut u8 {
         (0, 0xFFFF: (2, 0xFF: (3), (2)), (0, 0xFF: (1), (0))))
 }
 
+/// Behind the bytes at `p` whose `BITS` bits in `mask` are clear, sixteen at most. By branches, as in [`past_zeros`].
+///
+/// # Safety
+/// The sixteen bytes at `p` are inside the padded buffer.
+#[inline(always)]
+unsafe fn past_clear<const BITS: u32>(p: *mut u8, mask: u64) -> *mut u8 {
+    /// The bits of `count` bytes from `at` on. Of one byte the first alone: all of them are the same.
+    const fn of_bytes(at: u32, count: u32, bits: u32) -> u64 {
+        let held = if count == 1 { 1 } else { count * bits };
+        (u64::MAX >> (64 - held)) << (at * bits)
+    }
+    macro_rules! from {
+        // Asked last, since most strings are shorter.
+        ($at:literal, all: $far:tt, $near:tt) => {
+            if mask == 0 {
+                from! $far
+            } else {
+                from! $near
+            }
+        };
+        ($at:literal) => {
+            // SAFETY: the caller's contract.
+            foreseen(unsafe { p.add($at) })
+        };
+        ($at:literal, $count:literal: $far:tt, $near:tt) => {
+            if mask & of_bytes($at, $count, BITS) == 0 {
+                from! $far
+            } else {
+                from! $near
+            }
+        };
+    }
+    from!(0, 8:
+        (8, all:
+            (16),
+            (8, 4:
+                (12, 2: (14, 1: (15), (14)), (12, 1: (13), (12))),
+                (8, 2: (10, 1: (11), (10)), (8, 1: (9), (8))))),
+        (0, 4:
+            (4, 2: (6, 1: (7), (6)), (4, 1: (5), (4))),
+            (0, 2: (2, 1: (3), (2)), (0, 1: (1), (0)))))
+}
+
 /// `n` bytes behind `p`, reached by a branch for each bit of `n`, so that the processor foresees the
 /// place ([`foreseen`]).
 ///
@@ -4011,35 +4567,76 @@ fn escaped_runs_preserve_the_next_escape_and_the_rest_of_the_object() {
     }
 }
 
-/// Past the plain string bytes among the sixteen at `p` (one round of [`skip_plain`]): the first
-/// byte that is not plain, else `p + 16`.
+/// Past the plain string bytes among the sixteen at `p`: the first that is a quote, a backslash or beyond ASCII,
+/// else `p + 16`. `CONTROLS`: a control byte is none of them either, for who writes the string or reads it strictly.
+///
+/// All sixteen are looked at together, and the place is then told by branches ([`past_clear`]). Byte by byte took a
+/// quarter of the read of indented records. Reached by counting in the mask instead, the next token waits for it: that
+/// took 1.7 times the cycles.
 ///
 /// # Safety
-/// As [`skip_plain`].
+/// The sixteen bytes at `p` are inside the padded buffer.
 #[inline(always)]
-unsafe fn first_plain(p: *mut u8) -> *mut u8 {
-    // SAFETY: the caller's contract.
+unsafe fn first_plain<const CONTROLS: bool>(p: *mut u8) -> *mut u8 {
+    // With this bit turned a quote is right above the control bytes, and nothing else comes to be there. As signed
+    // numbers the bytes beyond ASCII are below them all, so that one compare finds the three.
+    const TURN: i8 = 2;
+    const BELOW: i8 = (b'"' ^ 2) as i8 + 1;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    // SAFETY: NEON is enabled for this build, and the caller's contract.
     unsafe {
-        for k in 0..16 {
-            if !PLAIN[usize::from(*p.add(k))] {
-                return p.add(k);
-            }
-        }
-        p.add(16)
+        use core::arch::aarch64::{
+            vceqq_u8, vcltq_s8, vcltzq_s8, vdupq_n_s8, vdupq_n_u8, veorq_u8, vget_lane_u64,
+            vld1q_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u16_u8,
+            vshrn_n_u16,
+        };
+        let text = vld1q_u8(p);
+        let backslashes = vceqq_u8(text, vdupq_n_u8(b'\\'));
+        let others = if CONTROLS {
+            let turned = vreinterpretq_s8_u8(veorq_u8(text, vdupq_n_u8(TURN as u8)));
+            vcltq_s8(turned, vdupq_n_s8(BELOW))
+        } else {
+            let quotes = vceqq_u8(text, vdupq_n_u8(b'"'));
+            vorrq_u8(quotes, vcltzq_s8(vreinterpretq_s8_u8(text)))
+        };
+        let stops = vorrq_u8(backslashes, others);
+        let stops = vshrn_n_u16::<4>(vreinterpretq_u16_u8(stops));
+        past_clear::<4>(p, vget_lane_u64::<0>(vreinterpret_u64_u8(stops)))
     }
-}
-
-/// [`first_plain`] over [`PLAIN_NOESC`], for the tagging read only, so the plain read keeps its
-/// own loop untouched (a shared table parameter raised plain `parse` 0.5-0.7%).
-///
-/// # Safety
-/// As [`first_plain`].
-#[inline(always)]
-unsafe fn first_plain_noesc(p: *mut u8) -> *mut u8 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: SSE2 is enabled for this build, and the caller's contract.
+    unsafe {
+        use core::arch::x86_64::{
+            _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+            _mm_set1_epi8, _mm_xor_si128,
+        };
+        let text = _mm_loadu_si128(p.cast());
+        let backslashes = _mm_cmpeq_epi8(text, _mm_set1_epi8(b'\\' as i8));
+        let others = if CONTROLS {
+            let turned = _mm_xor_si128(text, _mm_set1_epi8(TURN));
+            _mm_cmplt_epi8(turned, _mm_set1_epi8(BELOW))
+        } else {
+            // A byte beyond ASCII has the bit the mask is made of.
+            _mm_or_si128(_mm_cmpeq_epi8(text, _mm_set1_epi8(b'"' as i8)), text)
+        };
+        let stops = _mm_movemask_epi8(_mm_or_si128(backslashes, others));
+        past_clear::<1>(p, u64::from(stops.cast_unsigned()))
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
     // SAFETY: the caller's contract.
     unsafe {
         for k in 0..16 {
-            if !PLAIN_NOESC[usize::from(*p.add(k))] {
+            let byte = *p.add(k);
+            let signed = byte.cast_signed();
+            let other = if CONTROLS {
+                signed ^ TURN < BELOW
+            } else {
+                byte == b'"' || signed < 0
+            };
+            if byte == b'\\' || other {
                 return p.add(k);
             }
         }
@@ -4119,7 +4716,7 @@ mod tests {
             Kind::Number => {
                 out.push_str(partial_json_repair_kernels::utf8_checked(doc.bytes(at)).unwrap())
             }
-            Kind::Uint | Kind::Int | Kind::Float | Kind::NonJson => {
+            Kind::Uint | Kind::Int | Kind::Float | Kind::NonJson | Kind::Double | Kind::Kept => {
                 unreachable!("clean input, numbers kept as text")
             }
             Kind::Str => {
@@ -4180,7 +4777,7 @@ mod tests {
         let mut read = |input: &str, behind| {
             roots.clear();
             let input = input.as_bytes();
-            let (_, used) = super::read_lines(
+            let (_, used) = super::read_lines::<false>(
                 input,
                 super::Lines {
                     first: true,

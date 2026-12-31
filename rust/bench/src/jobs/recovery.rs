@@ -110,7 +110,7 @@ pub(crate) fn matches(subject: &str, case: &str, input: &[u8], expected: &Value)
             complete(&value.completion)
                 && value
                     .value
-                    .text()
+                    .as_str()
                     .and_then(|s| tree_of(s.as_bytes()))
                     .as_ref()
                     == Some(expected)

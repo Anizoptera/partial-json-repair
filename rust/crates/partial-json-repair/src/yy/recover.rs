@@ -772,6 +772,9 @@ pub(super) struct Stand {
     /// Where the last token ended.
     last_end: usize,
     brackets: Brackets,
+    /// An item of the root list closed the list too, so the next one that does is the same damage. To ask each
+    /// time how many closers are left nests what was read whenever text that arrives has none for now.
+    closed_by_items: bool,
     /// The root is spelled as JSON spells a value, so it can lead a list without brackets.
     pub(super) spelled: bool,
     signs: Signs,
@@ -807,6 +810,7 @@ impl Stand {
         key_at: 0,
         last_end: 0,
         brackets: Brackets::Written,
+        closed_by_items: false,
         spelled: false,
         signs: Signs::None,
         at_the_end: false,
@@ -1931,10 +1935,15 @@ impl Recovery<'_, '_> {
             return false;
         }
         // `[{..}], {..}]`: a closer is left for the list, so its first one came early.
-        if list && self.json[0] == b'[' && self.vals[0].tag as u8 == Kind::Array as u8 && {
-            let left = self.closers_left();
-            !self.fewer(left, 1)
-        } {
+        if list
+            && self.json[0] == b'['
+            && self.vals[0].tag as u8 == Kind::Array as u8
+            && (self.stand.closed_by_items || {
+                let left = self.closers_left();
+                !self.fewer(left, 1)
+            })
+        {
+            self.stand.closed_by_items = true;
             self.reopen(0);
             self.note(Repair::PrematureClose, self.stand.at - 1);
             self.stand.want = Want::Comma;
@@ -2709,7 +2718,7 @@ impl Recovery<'_, '_> {
         // What the loop repairs in passing is told afterwards or to nobody. Others who follow the read
         // token by token have it stop at each.
         let in_place = !self.logging || last_repair.is_some();
-        let mut reader = Reader::<false, false> {
+        let mut reader = Reader::<false, false, false> {
             base,
             end,
             vals: &mut self.vals,

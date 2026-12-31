@@ -4,8 +4,7 @@
 //! stored container uniquely. Leaves are lent: a string or an exact number borrows the document's text.
 
 pub(crate) use crate::stored::Place;
-use crate::{AzaJson, AzaJsonNumber, AzaJsonString};
-use alloc::borrow::Cow;
+use crate::{AzaJson, AzaJsonNumber, AzaJsonText};
 
 /// Where an array stands: its items follow it, each with all it holds.
 #[derive(Clone, Copy)]
@@ -55,7 +54,7 @@ impl<'d> Place<'d> {
         doc.bytes(at)
     }
 
-    pub(crate) fn key(self) -> AzaJsonString<'d> {
+    pub(crate) fn key(self) -> AzaJsonText<'d> {
         let (doc, at, _) = self.open();
         yy_key(doc, at)
     }
@@ -93,9 +92,9 @@ impl<'d> Place<'d> {
 pub(crate) struct Members<'d>(pub(crate) Place<'d>);
 
 impl<'d> Items<'d> {
+    #[inline(always)]
     pub(crate) fn len(self) -> usize {
-        let (doc, at, _) = self.0.open();
-        doc.len(at)
+        self.0.val().len()
     }
 
     /// Item `nth`, if there are that many.
@@ -113,14 +112,12 @@ impl<'d> Items<'d> {
         at + 1
     }
 
-    /// The item at `cursor` (from [`Self::cursor`], advanced by each call): one step per item, never a
-    /// walk from the first.
-    #[inline]
-    pub(crate) fn step(self, cursor: &mut usize) -> AzaJson<'d> {
-        let (doc, _, reads) = self.0.open();
-        let at = *cursor;
-        *cursor = doc.next(at);
-        yy_value(doc, at, reads)
+    /// The item at `cursor` (from [`Self::cursor`]) and the cursor of the one after it: one step per item,
+    /// never a walk from the first.
+    // The cursor goes in and out by value, so that an iterator can stand in registers.
+    #[inline(always)]
+    pub(crate) fn step(self, cursor: usize) -> (AzaJson<'d>, usize) {
+        yy_step(self.0.moved(cursor))
     }
 
     /// The cursor of each of the `left` items from `cursor` on, for a walk from the end: values only lead
@@ -144,9 +141,9 @@ impl<'d> Items<'d> {
 }
 
 impl<'d> Members<'d> {
+    #[inline(always)]
     pub(crate) fn len(self) -> usize {
-        let (doc, at, _) = self.0.open();
-        doc.len(at)
+        self.0.val().len()
     }
 
     /// See [`Items::cursor`].
@@ -157,12 +154,11 @@ impl<'d> Members<'d> {
     }
 
     /// See [`Items::step`].
-    #[inline]
-    pub(crate) fn step(self, cursor: &mut usize) -> (AzaJsonString<'d>, AzaJson<'d>) {
-        let (doc, _, reads) = self.0.open();
-        let key = *cursor;
-        *cursor = doc.next(key + 1);
-        (yy_key(doc, key), yy_value(doc, key + 1, reads))
+    #[inline(always)]
+    pub(crate) fn step(self, cursor: usize) -> ((AzaJsonText<'d>, AzaJson<'d>), usize) {
+        let key = self.0.moved(cursor);
+        let (value, behind) = yy_step(self.0.moved(cursor + 1));
+        ((key.string(key.val()), value), behind)
     }
 
     /// See [`Items::cursors`].
@@ -199,15 +195,15 @@ impl<'d> Members<'d> {
 }
 
 /// A yy object key: always a string value.
-fn yy_key(doc: &crate::yy::Doc, at: usize) -> AzaJsonString<'_> {
+fn yy_key(doc: &crate::yy::Doc, at: usize) -> AzaJsonText<'_> {
     yy_string(doc, at)
 }
 
 #[inline]
-pub(crate) fn yy_string(doc: &crate::yy::Doc, at: usize) -> AzaJsonString<'_> {
+pub(crate) fn yy_string(doc: &crate::yy::Doc, at: usize) -> AzaJsonText<'_> {
     match doc.text(at) {
-        Some(text) => AzaJsonString::Text(Cow::Borrowed(text)),
-        None => AzaJsonString::Wtf8(Cow::Borrowed(doc.bytes(at))),
+        Some(text) => AzaJsonText::Text(text),
+        None => AzaJsonText::Wtf8(doc.bytes(at)),
     }
 }
 
@@ -229,8 +225,8 @@ pub(crate) fn yy_value(
             doc, at, reads,
         )))),
         Kind::Str => AzaJson::String(yy_string(doc, at)),
-        // A number read once, where its text stands (`yy::InPlace`).
-        Kind::Float => AzaJson::Number(AzaJsonNumber::Double(f64::from_bits(doc.number_bits(at)))),
+        // A number read once: where its text stands (`yy::InPlace`), or while parsing.
+        Kind::Float | Kind::Double => AzaJson::Number(AzaJsonNumber::Double(doc.double(at))),
         _ => yy_scalar(doc, at, reads),
     }
 }
@@ -266,22 +262,20 @@ fn yy_found(doc: &crate::yy::SharedDoc, at: usize, reads: crate::stored::Reads) 
     }
     match doc.kind(at) {
         Kind::Str => AzaJson::String(yy_string(doc, at)),
-        Kind::Number => {
-            AzaJson::Number(match (!reads.exact).then(|| doc.double_at(at)).flatten() {
-                Some(double) => AzaJsonNumber::Double(double),
-                None => AzaJsonNumber::Exact(Cow::Borrowed(doc.number(at))),
-            })
-        }
+        Kind::Number | Kind::Kept => AzaJson::Number(if reads.exact {
+            AzaJsonNumber::Exact(doc.number(at).into())
+        } else {
+            doc.number_at(at).number(|| doc.number(at))
+        }),
         Kind::Null => AzaJson::Null,
         Kind::False => AzaJson::Bool(false),
         Kind::True => AzaJson::Bool(true),
-        Kind::Float => AzaJson::Number(AzaJsonNumber::Double(f64::from_bits(doc.number_bits(at)))),
+        Kind::Float | Kind::Double => AzaJson::Number(AzaJsonNumber::Double(doc.double(at))),
         Kind::NonJson => doc.non_json(at).number().map_or(AzaJson::Undefined, |n| {
             AzaJson::Number(AzaJsonNumber::Double(n))
         }),
-        // Converted documents are handed back as `Converted::Document`, never viewed.
         Kind::Uint | Kind::Int | Kind::Array | Kind::Object => {
-            unreachable!("a converted yy document is never viewed")
+            unreachable!("no document holds the first two, and a container is handed out above")
         }
     }
 }
@@ -294,10 +288,85 @@ pub(crate) fn yy_each(
     at: usize,
     reads: crate::stored::Reads,
 ) -> AzaJson<'_> {
-    if doc.kind(at) == crate::yy::Kind::Number && !reads.exact {
-        return AzaJson::Number(doc.number_value(at));
+    use crate::yy::Kind;
+    match doc.kind(at) {
+        // Made here in one piece: joined with a number from a call, each went through memory three times.
+        Kind::Number => AzaJson::Number(yy_number(doc, doc.stored(at), reads)),
+        _ => yy_value(doc, at, reads),
     }
-    yy_value(doc, at, reads)
+}
+
+/// [`yy_each`] and where the value behind it stands.
+///
+/// Where that is follows from the kind of the value, which the processor foresees. Worked out from the size
+/// of each value instead (`Doc::next`), every value waited for the one before it.
+#[inline(always)]
+pub(crate) fn yy_step(here: Place<'_>) -> (AzaJson<'_>, usize) {
+    use crate::yy::Kind;
+    let (doc, at, reads) = here.open();
+    let v = here.val();
+    let value = match v.kind() {
+        Kind::Number => AzaJson::Number(yy_number(doc, v, reads)),
+        Kind::Str => AzaJson::String(here.string(v)),
+        Kind::Array => {
+            return (
+                AzaJson::Array(crate::value::AzaJsonArray(Items(here))),
+                doc.behind(v, at),
+            );
+        }
+        Kind::Object => {
+            return (
+                AzaJson::Object(crate::value::AzaJsonObject(Members(here))),
+                doc.behind(v, at),
+            );
+        }
+        Kind::Null => AzaJson::Null,
+        Kind::False => AzaJson::Bool(false),
+        Kind::True => AzaJson::Bool(true),
+        Kind::Double => AzaJson::Number(AzaJsonNumber::Double(v.double())),
+        Kind::Kept => AzaJson::Number(v.read().number(|| doc.number(at))),
+        _ => yy_rare(doc, at),
+    };
+    (value, at + 1)
+}
+
+/// Number `v` of `doc`.
+#[inline(always)]
+fn yy_number(
+    doc: &crate::yy::Doc,
+    v: crate::yy::Val,
+    reads: crate::stored::Reads,
+) -> AzaJsonNumber<'_> {
+    if reads.exact {
+        return AzaJsonNumber::Exact(doc.digits_of(v).into());
+    }
+    doc.number_reads(v).number(|| doc.digits_of(v))
+}
+
+/// A word JSON has not, or a number of a built value.
+#[inline(always)]
+fn yy_rare(doc: &crate::yy::Doc, at: usize) -> AzaJson<'_> {
+    match rare(doc, at) {
+        Some(double) => AzaJson::Number(AzaJsonNumber::Double(double)),
+        None => AzaJson::Undefined,
+    }
+}
+
+/// [`yy_rare`]; `None`: `undefined`. In two registers, for the reason [`crate::number::NumberRead`] gives.
+#[cold]
+#[inline(never)]
+fn rare(doc: &crate::yy::Doc, at: usize) -> Option<f64> {
+    match doc.kind(at) {
+        crate::yy::Kind::Float => Some(doc.double(at)),
+        kind => {
+            debug_assert_eq!(
+                kind,
+                crate::yy::Kind::NonJson,
+                "every other kind is read by its walk"
+            );
+            doc.non_json(at).number()
+        }
+    }
 }
 
 /// [`yy_value`] of what is no container, out of line: a caller who walks strings and containers needs
@@ -312,20 +381,14 @@ pub(crate) fn yy_scalar(
         Kind::Null => AzaJson::Null,
         Kind::False => AzaJson::Bool(false),
         Kind::True => AzaJson::Bool(true),
-        Kind::Number => AzaJson::Number(if reads.exact {
-            AzaJsonNumber::Exact(Cow::Borrowed(doc.number(at)))
-        } else {
-            doc.number_value(at)
-        }),
+        Kind::Number => AzaJson::Number(yy_number(doc, doc.stored(at), reads)),
+        Kind::Kept => AzaJson::Number(doc.stored(at).read().number(|| doc.number(at))),
         Kind::NonJson => doc.non_json(at).number().map_or(AzaJson::Undefined, |n| {
             AzaJson::Number(AzaJsonNumber::Double(n))
         }),
-        // Converted documents are handed back as `Converted::Document`, never viewed.
-        Kind::Uint | Kind::Int => {
-            unreachable!("a converted yy document is never viewed")
-        }
+        Kind::Uint | Kind::Int => unreachable!("no document holds one"),
         Kind::Str => AzaJson::String(yy_string(doc, at)),
-        Kind::Float => AzaJson::Number(AzaJsonNumber::Double(f64::from_bits(doc.number_bits(at)))),
+        Kind::Float | Kind::Double => AzaJson::Number(AzaJsonNumber::Double(doc.double(at))),
         Kind::Array | Kind::Object => unreachable!("read by `yy_value`"),
     }
 }
@@ -424,7 +487,7 @@ mod tests {
             assert_eq!(built.root().last_leaf(), twice.root().last_leaf());
             assert_eq!(named("twice"), canonical_of(&twice));
             let first = object.members().next().expect("a member").0;
-            assert_eq!(first.text().as_deref(), Some("a"));
+            assert_eq!(first.as_str(), Some("a"));
         }
     }
 

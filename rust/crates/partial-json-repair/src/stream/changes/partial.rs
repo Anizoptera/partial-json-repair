@@ -7,7 +7,7 @@ use crate::outcome::AzaJsonCompletion;
 use crate::schema::{AzaJsonPartialNode, AzaJsonSchemaReading, Cut, shown_cut};
 use crate::stored::Reads;
 use crate::yy::SharedDoc;
-use crate::{AzaJsonDocument, AzaJsonPathStep, AzaJsonString};
+use crate::{AzaJsonDocument, AzaJsonPathStep, AzaJsonText};
 use core::cell::OnceCell;
 
 /// One change of a stream's live view read against a schema, from
@@ -23,7 +23,7 @@ pub struct AzaJsonPartialChange<'v> {
     pub node: AzaJsonPartialNode<'v, 'v>,
     /// When `node` is a string that got longer: what came behind the text told before, without the
     /// parser's `cut_suffix`, for a screen that appends.
-    pub added: Option<AzaJsonString<'v>>,
+    pub added: Option<AzaJsonText<'v>>,
     place: Place<'v>,
     depth: usize,
 }

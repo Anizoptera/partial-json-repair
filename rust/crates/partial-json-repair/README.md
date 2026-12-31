@@ -25,7 +25,7 @@ for chunk in [r#"{"answer": "Paris is"#, r#" the capital"}"#] {
     if let Ok(Some(reading)) = stream.view()
         && let Some(answer) = reading.value.get("answer").and_then(|answer| answer.text())
     {
-        shown.push(answer.into_owned());
+        shown.push(answer.to_owned());
     }
 }
 assert_eq!(shown, ["Paris is", "Paris is the capital"]);
@@ -113,7 +113,7 @@ let path = AzaJsonPathSegment::pointer("/user/name").expect("a JSON pointer");
 let name = AzaJsonParser::default().select(vec![path]).expect("a valid path").stop_after_matches();
 for input in [r#"{"user":{"name":"Ada"},"log":[1,2]}"#, r#"{user: {name: 'Ada'"#] {
     let found = name.get(input.as_bytes()).value().ok().flatten();
-    assert_eq!(found.as_ref().and_then(|name| name.root().text()).as_deref(), Some("Ada"));
+    assert_eq!(found.as_ref().and_then(|name| name.root().text()), Some("Ada"));
 }
 # }
 ```

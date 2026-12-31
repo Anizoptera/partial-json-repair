@@ -292,8 +292,11 @@ fn error_of(name: &str, bytes: &[u8]) -> Option<String> {
         "sonic-rs" => sonic_rs::from_slice::<sonic_rs::Value>(bytes)
             .err()
             .map(|e| e.to_string()),
-        // `ours-converted` and `port-yy` return `Option` (no error to read), so their failed cells
-        // stay a bare "call failed".
+        "ours-converted" => super::CONVERTING_STRICT
+            .parse(bytes)
+            .err()
+            .map(|e| e.to_string()),
+        // `port-yy` returns `Option` (no error to read), so its failed cells stay a bare "call failed".
         _ => None,
     }?;
     Some(message)
@@ -301,7 +304,8 @@ fn error_of(name: &str, bytes: &[u8]) -> Option<String> {
 
 type Reader = (&'static str, fn(&[u8]) -> usize);
 const COPIES: &[Reader] = &[
-    ("ours-converted", super::ours_converted),
+    // Strict: how it reads damage is what `partial-json-repair` times.
+    ("ours-converted", super::ours_converted_strict),
     ("port-yy", super::port_yy),
 ];
 

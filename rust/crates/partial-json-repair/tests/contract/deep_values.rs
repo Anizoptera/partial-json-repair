@@ -99,7 +99,7 @@ fn detach_deep_open_view() {
     let AzaJson::String(text) = node else {
         panic!("growing string")
     };
-    assert_eq!(text.text().as_deref(), Some("tail…"));
+    assert_eq!(text.as_str(), Some("tail…"));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use partial_json_repair::{
-    AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonObject, AzaJsonPathStep,
+    AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonObject, AzaJsonPathStep, AzaJsonString,
     AzaJsonTransferFailure, AzaJsonTransferKind as Kind, AzaJsonTransferValue as Value,
     canonical_of, decode_updates, encode_updates, parse, stringify,
 };
@@ -17,7 +17,7 @@ fn list(values: Vec<AzaJsonDocument<'static>>) -> AzaJsonDocument<'static> {
     AzaJsonDocument::array(values.iter().map(AzaJsonDocument::root)).into_owned()
 }
 fn text(value: impl Into<String>) -> AzaJsonDocument<'static> {
-    AzaJson::String(value.into().into()).into()
+    AzaJsonString::from(value.into()).into()
 }
 fn integer(value: usize) -> AzaJson<'static> {
     AzaJson::Number(AzaJsonNumber::Double(value as f64))
@@ -53,12 +53,12 @@ fn observe(root: Value<'_>) -> AzaJsonDocument<'static> {
             Kind::Array | Kind::Object => {
                 let mut entries = Vec::new();
                 for (key, child) in value.entries() {
-                    let key = match key {
-                        AzaJsonPathStep::Key(key) => AzaJson::String(key.into_owned()),
-                        AzaJsonPathStep::Index(index) => integer(index),
+                    let key: AzaJsonDocument<'static> = match key {
+                        AzaJsonPathStep::Key(key) => key.into_owned().into(),
+                        AzaJsonPathStep::Index(index) => integer(index).into(),
                     };
                     entries.push(list(vec![
-                        key.into(),
+                        key,
                         integer(register(child, &mut seen, &mut queue)).into(),
                     ]));
                 }
@@ -83,7 +83,7 @@ fn observe(root: Value<'_>) -> AzaJsonDocument<'static> {
             ))),
             Kind::Number => text(canonical_of(&value.as_number().expect("number kind"))),
             Kind::String => text(canonical_of(&AzaJson::String(
-                value.as_string().expect("string kind"),
+                value.as_string().expect("string kind").lend(),
             ))),
         };
         result.push(observed);
@@ -135,9 +135,9 @@ fn decode(request: &AzaJsonObject<'_>) -> Result<AzaJsonDocument<'static>, Strin
     }
     if let Some(AzaJson::String(cause)) = request.get("sourceError") {
         inputs.push(Err(cause
-            .text()
+            .as_str()
             .ok_or("source error must be text")?
-            .into_owned()));
+            .to_owned()));
     }
     let stop = request.get("stopAfter").and_then(|value| {
         if let AzaJson::Number(AzaJsonNumber::Double(value)) = value {
@@ -214,11 +214,11 @@ fn encode(request: AzaJson<'_>, null_prototype: bool) -> Result<String, String> 
         let AzaJson::String(source) = source else {
             return Err("transfer input must be source text".into());
         };
-        let Some(text) = source.text() else {
+        let Some(text) = source.as_str() else {
             return Err("source text must contain escaped surrogate literals".into());
         };
         let recovered = parser
-            .parse(text.as_ref())
+            .parse(text)
             .map_err(|error| format!("source recovery failed: {error:?}"))?;
         readings.push(recovered.value.into_owned());
     }
@@ -238,19 +238,15 @@ fn run() -> Result<(), String> {
         let value: AzaJsonDocument<'static> = if let AzaJson::Object(request) = request.value.root()
         {
             if let Some(readings) = request.get("readings") {
-                AzaJson::String(
-                    encode(
-                        readings,
-                        request.get("nullPrototype") == Some(AzaJson::Bool(true)),
-                    )?
-                    .into(),
-                )
-                .into()
+                text(encode(
+                    readings,
+                    request.get("nullPrototype") == Some(AzaJson::Bool(true)),
+                )?)
             } else {
                 decode(&request)?
             }
         } else {
-            AzaJson::String(encode(request.value.root(), false)?.into()).into()
+            text(encode(request.value.root(), false)?)
         };
         let response = stringify(value.root())
             .map_err(|error| format!("response encoding failed: {error:?}"))?;

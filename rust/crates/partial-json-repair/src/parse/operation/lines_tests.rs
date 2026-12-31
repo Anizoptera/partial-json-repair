@@ -261,8 +261,8 @@ fn a_lone_scalar_answers_as_recovery() {
             let repaired = options.repair(input).ok();
             assert_eq!(first.is_some(), repaired.is_some(), "{input:?} {options:?}");
             if let (Some(first), Some(repaired)) = (first, repaired) {
-                let text = repaired.value.text().expect("text");
-                let read = AzaJsonParser::default().parse(&*text).expect("JSON");
+                let text = repaired.value.as_str().expect("text");
+                let read = AzaJsonParser::default().parse(text).expect("JSON");
                 assert_eq!(read.value, first.value, "{input:?} {text}");
             }
         }

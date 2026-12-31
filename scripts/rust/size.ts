@@ -80,20 +80,20 @@ const consumers: readonly Consumer[] = [
   {
     name: "transfer-encode",
     features: ["transfer-encode"],
-    body: `let value = pjr::AzaJsonDocument::from(pjr::AzaJson::String(text.into()));
+    body: `let value = pjr::AzaJsonDocument::from(pjr::AzaJson::String(text.as_str().into()));
     exit(pjr::encode_updates([value]).map(|packet| packet.len()).sum::<usize>() > 0)`,
   },
   {
     name: "normalize",
     features: ["normalize"],
-    body: `let source = pjr::AzaJson::String(text.into());
+    body: `let source = pjr::AzaJson::String(text.as_str().into());
     let rule = pjr::AzaJsonNormalizationRule { kind: pjr::AzaJsonNormalizationKind::Convert(&[pjr::AzaJsonNormalizationConversion::Trim]), ..Default::default() };
     exit(pjr::normalize(&rule, &source).value.is_some())`,
   },
   {
     name: "normalize-json",
     features: ["normalize-json"],
-    body: `let source = pjr::AzaJson::String(text.into());
+    body: `let source = pjr::AzaJson::String(text.as_str().into());
     let rule = pjr::AzaJsonNormalizationRule { kind: pjr::AzaJsonNormalizationKind::Convert(&[pjr::JSON]), ..Default::default() };
     exit(pjr::normalize(&rule, &source).value.is_some())`,
   },
