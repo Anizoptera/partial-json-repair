@@ -2,8 +2,7 @@
 //!
 //! Two loops share the work. A scan lists the places that can decide something, brackets outside strings
 //! and strings that may be a name on the path ([`Ahead`]). The walk goes from one listed place to the next,
-//! so a member the path does not name costs it nothing. The first few members are looked at one by one, since
-//! a list costs more than a short text or a member near the start. A container beside the path that is longer than the
+//! so a member the path does not name costs it nothing. A container beside the path that is longer than the
 //! list costs two bit counts for each block of 64 bytes.
 //!
 //! What is passed over is taken for what it looks like; a value led to is checked, since only that
@@ -12,6 +11,7 @@
 //! only of text that holds together.
 
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 use core::ops::Range;
 
 use partial_json_repair_kernels::{Blocks, Common, FirstBytes};
@@ -63,7 +63,7 @@ pub(crate) fn values_on_path(
     placed: bool,
 ) -> Option<OnPath> {
     let mut every = Every::of(input, utf8, max_depth.checked_sub(path.len())?, placed);
-    let mut listed = None;
+    let mut listed = NONE_LISTED;
     let end = every.follow(layout_end(input, 0), path, &mut listed)?;
     // Behind another root the path starts anew.
     (layout_end(input, end) == input.len()).then(|| OnPath {
@@ -191,13 +191,13 @@ impl<'a> Every<'a> {
             let Some((number, stop)) = self.input.double(from) else {
                 break;
             };
-            if stop != end && layout_end(input, stop) != end {
+            if stop != end && past_blanks(input, stop) != end {
                 break;
             }
-            let behind = layout_end(input, closer + 1);
+            let behind = past_blanks(input, closer + 1);
             match byte(behind) {
                 b',' => {
-                    let next = layout_end(input, behind + 1);
+                    let next = past_blanks(input, behind + 1);
                     if byte(next) == b']' {
                         // Behind the comma an item is missing, which only recovery mends.
                         break;
@@ -318,7 +318,7 @@ pub(super) fn value_from<'a>(
     max_depth: usize,
 ) -> Option<(Option<&'a str>, usize)> {
     let mut last = Last(None);
-    let mut listed = None;
+    let mut listed = NONE_LISTED;
     let end = walk(input, at, path, first, &mut last, &mut listed)?;
     let Some(place) = last.0 else {
         return Some((None, end));
@@ -783,6 +783,18 @@ fn walk<L: Led>(
             let met = match path.get(level)? {
                 Segment::Key(name) => {
                     let sought = &entered[level].sought;
+                    // The type of a record or a message often comes first, and one look finds it before any
+                    // place is listed. In a walk to every match the look cost lists of records a fiftieth.
+                    if !L::MANY
+                        && byte == b'{'
+                        && let Some(Some(end)) = sought.end(input, quote, name.bytes())
+                    {
+                        let colon = layout_end(input, end);
+                        if input.get(colon) == Some(&b':') {
+                            at = layout_end(input, colon + 1);
+                            break;
+                        }
+                    }
                     let met = ahead.member(input, quote, sought, name.bytes())?;
                     if matches!(met, Met::Colon(_)) && led.len() != count {
                         // It replaces what an earlier member of this name led to.
@@ -909,20 +921,6 @@ fn string_close(input: &[u8], at: usize) -> Option<(usize, bool)> {
     Some((close, input[stop..close].contains(&b'\\')))
 }
 
-/// The closing quote of a string that is likely short, whose text starts at `at`: most names end in the
-/// first eight bytes, which one word tells for less than a block does.
-#[inline(always)]
-fn short_string_close(input: &[u8], at: usize) -> Option<usize> {
-    if let Some(eight) = input.get(at..).and_then(<[u8]>::first_chunk::<8>) {
-        let text = u64::from_le_bytes(*eight);
-        let quote = equal_bytes(text, b'"').isolate_lowest_one();
-        if quote != 0 && equal_bytes(text, b'\\') & (quote - 1) == 0 {
-            return Some(at + quote.trailing_zeros() as usize / 8);
-        }
-    }
-    Some(string_close(input, at)?.0)
-}
-
 /// Whether `step` names children of a value that starts with `open`.
 fn enters(step: &Segment<'_>, open: u8) -> bool {
     match step {
@@ -936,6 +934,21 @@ fn enters(step: &Segment<'_>, open: u8) -> bool {
 
 const fn is_closer(byte: u8) -> bool {
     matches!(byte, b'}' | b']')
+}
+
+/// [`layout_end`] where a blank is rare, and the loop around it needs the registers.
+#[inline(always)]
+fn past_blanks(input: &[u8], at: usize) -> usize {
+    #[cold]
+    #[inline(never)]
+    fn behind(input: &[u8], at: usize) -> usize {
+        layout_end(input, at)
+    }
+    if input.get(at).is_some_and(|&byte| byte <= b' ') {
+        behind(input, at)
+    } else {
+        at
+    }
 }
 
 /// Where the whitespace that `at` may stand at ends. Compact text has none, and the scan of it as a part of
@@ -1102,12 +1115,8 @@ impl Marks {
 /// and every string that may be a name on the path. They are listed some blocks ahead, more each time the
 /// list is used up, so that a walk that ends soon or jumps far has not looked at much for nothing.
 struct Ahead<'r> {
-    /// Behind `base`. Those from `next` to `len` are still to come.
-    places: &'r mut [u32],
-    /// What becomes `places` once any are listed.
-    room: Option<&'r mut Listed>,
-    /// How many members are still looked at one by one before any place is listed.
-    looks: u32,
+    /// Behind `base`. Those from `next` to `len` are still to come, and all up to `len` are written.
+    places: &'r mut Listed,
     next: usize,
     len: usize,
     base: usize,
@@ -1119,24 +1128,21 @@ struct Ahead<'r> {
     span: usize,
 }
 
-/// Room for the places a walk lists, kept from one walk to the next and made for the first that lists
-/// any: to clear it cost a short one as much as all it did.
-pub(super) type Listed = Option<[u32; 256]>;
+/// Room for the places a walk lists, kept from one walk to the next and never cleared, which cost a short
+/// one as much as all it did. As a slice, made for the first walk that lists any, it cost each step of a long
+/// one the load of its length, up to a fiftieth of the whole.
+pub(super) type Listed = [MaybeUninit<u32>; 256];
+pub(super) const NONE_LISTED: Listed = [const { MaybeUninit::uninit() }; 256];
 
 impl<'r> Ahead<'r> {
     /// The first span, and the longest.
     const FIRST: usize = 2 * BLOCK;
     const LONGEST: usize = 64 * BLOCK;
-    /// How many members are looked at one by one. A message, a line of a log or a short answer ends or
-    /// has its member by then, and to list its places cost more than all else.
-    const LOOKS: u32 = 8;
 
     #[inline(always)]
-    fn from(at: usize, room: &'r mut Listed) -> Self {
+    fn from(at: usize, places: &'r mut Listed) -> Self {
         Self {
-            places: &mut [],
-            room: Some(room),
-            looks: Self::LOOKS,
+            places,
             next: 0,
             len: 0,
             base: at,
@@ -1153,14 +1159,20 @@ impl<'r> Ahead<'r> {
             if self.marks.block >= input.len() {
                 return None;
             }
-            if let Some(room) = self.room.take() {
-                self.places = room.get_or_insert([0; 256]);
-            }
             list_next(input, self);
         }
-        let place = self.base + *self.places.get(self.next)? as usize;
+        // SAFETY: the loop ends with `next` below `len`, and `list_blocks` has written all below that.
+        let place = self.base + unsafe { self.places.get(self.next)?.assume_init() } as usize;
         self.next += 1;
         Some((place, *input.get(place)?))
+    }
+
+    /// The places still to come.
+    #[inline(always)]
+    fn left(&self) -> &[u32] {
+        let left = self.places.get(self.next..self.len).unwrap_or_default();
+        // SAFETY: `list_blocks` has written all below `len`, which nothing else raises.
+        unsafe { left.assume_init_ref() }
     }
 
     /// Lists anew from `at` on, a place outside every string.
@@ -1177,9 +1189,9 @@ impl<'r> Ahead<'r> {
         if at >= self.marks.block {
             self.start_at(at);
         }
-        let left = self.places.get(self.next..self.len).unwrap_or_default();
         let base = self.base;
-        self.next += left
+        self.next += self
+            .left()
             .iter()
             .take_while(|&&place| base + (place as usize) < at)
             .count();
@@ -1207,8 +1219,7 @@ impl<'r> Ahead<'r> {
     #[inline(always)]
     fn close(&mut self, input: &[u8]) -> Option<usize> {
         let mut deep = 1_u32;
-        let left = self.places.get(self.next..self.len).unwrap_or_default();
-        for (nth, &place) in left.iter().enumerate() {
+        for (nth, &place) in self.left().iter().enumerate() {
             let place = self.base + place as usize;
             // Added up without a branch: which of them comes next is a guess often lost.
             let bracket = input.get(place)? | 0x20;
@@ -1232,13 +1243,6 @@ impl<'r> Ahead<'r> {
     /// names. `None`: only a reader of the whole text can tell.
     #[inline(always)]
     fn member(&mut self, input: &[u8], at: usize, sought: &Sought, name: &[u8]) -> Option<Met> {
-        let mut at = at;
-        if self.looks != 0 {
-            match self.member_in_turn(input, at, sought, name) {
-                Ok(met) => return Some(met),
-                Err(quote) => at = quote,
-            }
-        }
         self.go_to(at);
         loop {
             let (place, byte) = self.next(input)?;
@@ -1249,7 +1253,7 @@ impl<'r> Ahead<'r> {
                     };
                     // A key has a comma or the opener before it and a colon behind, a value neither.
                     // One without the other is damage.
-                    let colon = layout_end(input, end);
+                    let colon = past_blanks(input, end);
                     match (starts_member(input, place), input.get(colon) == Some(&b':')) {
                         (false, false) => {}
                         (true, true) => return Some(Met::Colon(colon)),
@@ -1262,57 +1266,6 @@ impl<'r> Ahead<'r> {
                 _ => return Some(Met::Closer(place)),
             }
         }
-    }
-
-    /// [`Self::member`], one member after another as far as there are looks left. `Err`: the quote to look
-    /// on from. A member that is not plain is left to the list, which passes over what it need not know.
-    #[inline(never)]
-    fn member_in_turn(
-        &mut self,
-        input: &[u8],
-        mut quote: usize,
-        sought: &Sought,
-        name: &[u8],
-    ) -> Result<Met, usize> {
-        while self.looks != 0 {
-            self.looks -= 1;
-            let after = self.look(input, quote, sought, name);
-            let next = after.map_or(quote, |after| layout_end(input, after + 1));
-            match after.and_then(|after| Some((after, *input.get(after)?))) {
-                Some((colon, b':')) => return Ok(Met::Colon(colon)),
-                Some((closer, b'}')) => return Ok(Met::Closer(closer)),
-                Some((_, b',')) if input.get(next) == Some(&b'"') => quote = next,
-                _ => {
-                    self.looks = 0;
-                    // The scan may stand inside the value it found no end of.
-                    self.start_at(quote);
-                }
-            }
-        }
-        Err(quote)
-    }
-
-    /// Looks at the member whose key stands at `quote`: the colon behind the key if `sought` names it, else
-    /// the comma or closer behind the value. `None`: it is not plain.
-    #[inline(always)]
-    fn look(&mut self, input: &[u8], quote: usize, sought: &Sought, name: &[u8]) -> Option<usize> {
-        let named = sought.end(input, quote, name)?;
-        let end = match named {
-            Some(end) => end,
-            None => short_string_close(input, quote + 1)? + 1,
-        };
-        let colon = layout_end(input, end);
-        if input.get(colon) != Some(&b':') {
-            return None;
-        }
-        if named.is_some() {
-            return Some(colon);
-        }
-        let value = layout_end(input, colon + 1);
-        if input.get(value) == Some(&b'"') {
-            return separator_at(input, short_string_close(input, value + 1)? + 1);
-        }
-        self.separator(input, value)
     }
 
     /// The next member, from the one whose key stands at `quote` on, that `step`, `*` or a pattern, names
@@ -1352,7 +1305,7 @@ fn list_blocks(by: impl Blocks, input: &[u8], ahead: &mut Ahead<'_>) {
         let Some(places) = ahead
             .places
             .get_mut(len..)
-            .and_then(<[u32]>::first_chunk_mut::<BLOCK>)
+            .and_then(<[_]>::first_chunk_mut::<BLOCK>)
         else {
             break;
         };
@@ -1371,7 +1324,7 @@ fn list_blocks(by: impl Blocks, input: &[u8], ahead: &mut Ahead<'_>) {
         // Four at a time, needed or not: how many a block holds is a guess mostly lost.
         for four in places.as_chunks_mut::<4>().0 {
             for place in four {
-                *place = from + found.trailing_zeros();
+                place.write(from + found.trailing_zeros());
                 found &= found.wrapping_sub(1);
             }
             if found == 0 {
@@ -1553,7 +1506,8 @@ mod tests {
         ];
         // In the list every second object repeats it, so that the search is put off now and then too.
         for later in [Some(r#""name":2"#), Some(r#""n\u0061me":2"#), None] {
-            for at in 1..40 {
+            // Miri alone tells whether a place is read that was never listed, and takes a second for each.
+            for at in (1..40).step_by(if cfg!(miri) { 13 } else { 1 }) {
                 let mut members: Vec<&str> = (0..40).map(|nth| others[nth % 4]).collect();
                 members.insert(0, r#""name":1"#);
                 if let Some(later) = later {

@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 
 use super::{
-    Brackets, Closers, Doc, End, Kind, Log, Logged, NONE, PAD, Recovery, RowWalk, Signs, Val, Want,
+    Closers, Doc, End, Kind, Log, Logged, NONE, PAD, Recovery, Val, Want,
     grow::{BeforeGrowth, Growing, OpenContainers},
     kind_of,
     text::OpenString,
@@ -205,8 +205,9 @@ impl Balance {
     }
 }
 
-/// The state of a read between two tokens.
+/// What was read for good: where the read stood behind it, and how much of each list it had written.
 struct Mark {
+    stand: super::Stand,
     vals: usize,
     digits: usize,
     repairs: usize,
@@ -222,31 +223,6 @@ struct Mark {
     limited: usize,
     /// How much the values took.
     used: usize,
-    within: Option<u8>,
-    began: Option<usize>,
-    passing: super::room::Passing,
-    text_to: usize,
-    open: usize,
-    depth: usize,
-    flagged: usize,
-    doubled: u64,
-    unclosable: [Option<usize>; 2],
-    rows: Option<RowWalk>,
-    ready: bool,
-    wait: u8,
-    backoff: u8,
-    at: usize,
-    want: Want,
-    comma: Option<usize>,
-    key_at: usize,
-    last_end: usize,
-    brackets: Brackets,
-    spelled: bool,
-    signs: Signs,
-    at_the_end: bool,
-    broken: bool,
-    dropping: Option<usize>,
-    cut_word: bool,
 }
 
 /// The value still arriving, as far as it is read.
@@ -350,7 +326,7 @@ impl Live {
     /// Up to where the text is read for good, within the string it ends in.
     pub(super) fn settled_text(&self) -> usize {
         let within = self.string().map_or(0, OpenString::read_to);
-        self.certain(self.mark.at.max(within))
+        self.certain(self.mark.stand.at.max(within))
     }
 
     /// Nothing behind a wrong closer is certain, though it is read once.
@@ -407,34 +383,33 @@ impl Recovery<'_, '_> {
     /// An inferred closer can spend the last error without moving the cursor.
     /// Only a checkpoint that keeps the stop can commit it before input ends.
     pub(in crate::yy) fn stop_stands(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_none_or(|live| live.mark.stopped && live.certain(live.mark.at) == self.at)
-            || self.log.limit().is_some()
+        self.live.as_ref().is_none_or(|live| {
+            live.mark.stopped && live.certain(live.mark.stand.at) == self.stand.at
+        }) || self.log.limit().is_some()
     }
 
     /// Up to where the next read starts, within the string the text ends in.
     pub(in crate::yy) fn read_to(&self) -> usize {
         self.live
             .as_ref()
-            .map_or(self.at, |live| live.settled_text())
+            .map_or(self.stand.at, |live| live.settled_text())
     }
 
     /// The key that is settled while its value is not, and the object it stands in.
     #[cfg(feature = "select")]
     pub(super) fn settled_key(&self) -> Option<(usize, usize)> {
         let mark = &self.live.as_ref()?.mark;
-        let object = self.vals.get(mark.open)?;
-        let waits = mark.want == Want::Colon
-            || mark.want == Want::Value && kind_of(object.tag) == Kind::Object;
-        waits.then(|| (mark.vals - 1, mark.open))
+        let object = self.vals.get(mark.stand.open)?;
+        let waits = mark.stand.want == Want::Colon
+            || mark.stand.want == Want::Value && kind_of(object.tag) == Kind::Object;
+        waits.then(|| (mark.vals - 1, mark.stand.open))
     }
 
     /// How much of the text is read for good.
     pub(in crate::yy) fn settled_to(&self) -> usize {
         self.live
             .as_ref()
-            .map_or(self.at, |live| live.certain(live.mark.at))
+            .map_or(self.stand.at, |live| live.certain(live.mark.stand.at))
     }
 
     /// Closers minus openers in the text behind the cursor, which counts only what arrived since the
@@ -457,21 +432,21 @@ impl Recovery<'_, '_> {
         }
         if live.balance.is_none() {
             let first = Balance {
-                from: self.at - 1,
+                from: self.stand.at - 1,
                 all: self.count_closers(),
-                passed: Closers::from(self.at),
+                passed: Closers::from(self.stand.at),
                 holds: (i64::MIN, i64::MAX),
             };
             self.live.as_mut()?.balance = Some(first);
         }
         let balance = self.live.as_mut()?.balance.as_mut()?;
-        if balance.passed.to > self.at {
+        if balance.passed.to > self.stand.at {
             return None;
         }
-        balance.passed.count_on(&self.json[..self.at]);
+        balance.passed.count_on(&self.json[..self.stand.at]);
         balance.passed = Closers {
             net: balance.passed.net,
-            ..Closers::from(self.at)
+            ..Closers::from(self.stand.at)
         };
         balance.all.count_on(self.json);
         Some(balance.all.net - balance.passed.net)
@@ -480,7 +455,10 @@ impl Recovery<'_, '_> {
     /// Whether the `left` closers are fewer than `than`, which decides how a wrong one is read.
     pub(super) fn fewer(&mut self, left: i64, than: i64) -> bool {
         let fewer = left < than;
-        self.log.seldom_mut().closers.note(self.at, than, fewer);
+        self.log
+            .seldom_mut()
+            .closers
+            .note(self.stand.at, than, fewer);
         if let Some(live) = &self.live
             && live.open
             && live.misread > 0
@@ -504,6 +482,7 @@ impl Recovery<'_, '_> {
 
     fn mark(&self) -> Mark {
         Mark {
+            stand: self.stand,
             vals: self.vals.len(),
             digits: self.digits.len(),
             repairs: self.log.repairs.len(),
@@ -516,31 +495,6 @@ impl Recovery<'_, '_> {
             stopped: self.log.stopped,
             limited: self.log.limited().len(),
             used: self.room.as_ref().map_or(0, |room| room.used),
-            within: self.within,
-            began: self.began,
-            passing: self.passing,
-            text_to: self.text_to,
-            open: self.open,
-            depth: self.depth,
-            flagged: self.flagged,
-            doubled: self.doubled,
-            unclosable: self.unclosable,
-            rows: self.rows,
-            ready: self.ready,
-            wait: self.wait,
-            backoff: self.backoff,
-            at: self.at,
-            want: self.want,
-            comma: self.comma,
-            key_at: self.key_at,
-            last_end: self.last_end,
-            brackets: self.brackets,
-            spelled: self.spelled,
-            signs: self.signs,
-            at_the_end: self.at_the_end,
-            broken: self.broken,
-            dropping: self.dropping,
-            cut_word: self.cut_word,
         }
     }
 
@@ -567,9 +521,9 @@ impl Recovery<'_, '_> {
             let force = touched
                 && live.look == Look::View
                 && !(self.let_go || handed)
-                && self.at - live.mark.at > FAR
+                && self.stand.at - live.mark.stand.at > FAR
                 // A list put around the values for now is not to stay. Where it always is there, it does.
-                && (live.unwrapped.is_none() || self.at - live.mark.at > 2 * FAR);
+                && (live.unwrapped.is_none() || self.stand.at - live.mark.stand.at > 2 * FAR);
             if !touched || force {
                 live.forced |= force;
                 live.mark = self.mark();
@@ -608,7 +562,7 @@ impl Recovery<'_, '_> {
     #[inline]
     pub(super) fn save_open(&mut self) {
         if self.live.is_some() {
-            let mut at = self.open;
+            let mut at = self.stand.open;
             while at != NONE {
                 self.save(at);
                 at = self.vals[at].payload as usize;
@@ -729,7 +683,7 @@ impl Recovery<'_, '_> {
             }
             if let Some(before) = live.before_growth.take() {
                 before.leave(&mut self.vals);
-                self.restore(live.mark.at, self.held);
+                self.restore(live.mark.stand.at, self.held);
             }
         }
         #[cfg(feature = "select")]
@@ -765,7 +719,7 @@ impl Recovery<'_, '_> {
         let mark = (gone > 0).then(|| self.mark());
         if let Some(live) = &mut self.live {
             // One whose own text stays is read again: where it stood in the longer text is no place now.
-            if let Some(string) = string.filter(|_| gone == 0 || self.within.is_some()) {
+            if let Some(string) = string.filter(|_| gone == 0 || self.stand.within.is_some()) {
                 live.continue_string(string);
             }
             if let Some(mark) = mark {
@@ -817,7 +771,8 @@ impl Recovery<'_, '_> {
             self.undo(&mut live);
             live.seen = usize::MAX;
         }
-        let settled = stands && self.open != NONE && self.is_settled() && self.stood_at_mark(&live);
+        let settled =
+            stands && self.stand.open != NONE && self.is_settled() && self.stood_at_mark(&live);
         let json = self.json;
         let moved = match &mut live.tail {
             StringTail::Reading(string) if settled => {
@@ -834,7 +789,9 @@ impl Recovery<'_, '_> {
 
     /// Whether the read is back at the last settled token and not at the root's start.
     fn stood_at_mark(&self, live: &Live) -> bool {
-        self.at == live.mark.at && self.vals.len() == live.mark.vals && live.undo.is_empty()
+        self.stand.at == live.mark.stand.at
+            && self.vals.len() == live.mark.vals
+            && live.undo.is_empty()
     }
 
     /// Moves what is kept beside the text: normalized numbers, and strings whose text was let go.
@@ -886,37 +843,15 @@ impl Recovery<'_, '_> {
         if let Some(seldom) = &mut self.log.seldom {
             seldom.limited.truncate(mark.limited);
         }
-        (self.within, self.began, self.passing) = (mark.within, mark.began, mark.passing);
-        self.text_to = mark.text_to;
+        self.stand = mark.stand;
         if let Some(room) = &mut self.room {
             room.undo(mark.used);
-            if self.passing == super::room::Passing::Nothing {
+            if self.stand.passing == super::room::Passing::Nothing {
                 room.cut = None;
             }
         }
-        self.open = mark.open;
-        self.depth = mark.depth;
-        self.flagged = mark.flagged;
-        self.doubled = mark.doubled;
-        self.unclosable = mark.unclosable;
-        self.rows = mark.rows;
-        self.ready = mark.ready;
-        self.wait = mark.wait;
-        self.backoff = mark.backoff;
-        self.at = mark.at;
-        self.want = mark.want;
-        self.comma = mark.comma;
-        self.key_at = mark.key_at;
-        self.last_end = mark.last_end;
-        self.brackets = mark.brackets;
-        self.spelled = mark.spelled;
-        self.signs = mark.signs;
-        self.at_the_end = mark.at_the_end;
-        self.broken = mark.broken;
-        self.dropping = mark.dropping;
-        self.cut_word = mark.cut_word;
         if live.untouched.within.is_none() {
-            let (mut within, mut at) = (Vec::new(), self.open);
+            let (mut within, mut at) = (Vec::new(), self.stand.open);
             while live.untouched.to > 0 && at != NONE {
                 if at < live.untouched.to {
                     within.push(at);
@@ -927,7 +862,7 @@ impl Recovery<'_, '_> {
             live.untouched.within = Some(within);
         }
         // Strings read since stand decoded over their source. One still open stays as it is.
-        let (mut from, to) = (self.at.min(self.held), self.held);
+        let (mut from, to) = (self.stand.at.min(self.held), self.held);
         if let Some(string) = live.string() {
             let over = string.written_over();
             self.restore(from, over.start.min(to));
@@ -966,20 +901,10 @@ impl Recovery<'_, '_> {
         if let Some(seldom) = &mut self.log.seldom {
             seldom.limited.retain(|(_, at, _)| before(*at));
         }
-        (self.within, self.began) = (None, None);
-        (self.passing, self.text_to) = (super::room::Passing::Nothing, 0);
         if let Some(room) = &mut self.room {
             room.clear();
         }
-        (self.open, self.depth, self.flagged, self.at) = (NONE, 0, 0, 0);
-        self.doubled = 0;
-        (self.unclosable, self.rows, self.dropping) = ([None; 2], None, None);
-        (self.ready, self.wait, self.backoff) = (true, 0, 0);
-        (self.want, self.comma, self.key_at, self.last_end) = (Want::Value, None, 0, 0);
-        (self.brackets, self.signs) = (Brackets::Written, Signs::None);
-        (self.spelled, self.at_the_end) = (false, false);
-        self.broken = false;
-        self.cut_word = false;
+        self.stand = super::Stand::START;
         self.forget_kept_from(0);
         live.mark = self.mark();
     }
@@ -995,9 +920,9 @@ impl Recovery<'_, '_> {
                 each(from, true);
             }
         };
-        passed(&mut self.passing);
+        passed(&mut self.stand.passing);
         if let Some(live) = &mut self.live {
-            passed(&mut live.mark.passing);
+            passed(&mut live.mark.stand.passing);
             live.gone.iter_mut().for_each(|r| each(&mut r.at, false));
             if let Some(before) = &mut live.unwrapped {
                 before
@@ -1028,11 +953,11 @@ impl Recovery<'_, '_> {
         self.noted_places(|at, refused| each(*at, refused));
         let origin = self.log.origin;
         let mut inside = |at: usize, refused: bool| each(origin.wrapping_add(at), refused);
-        inside(self.key_at, true);
-        self.began.into_iter().for_each(|at| inside(at, true));
+        inside(self.stand.key_at, true);
+        self.stand.began.into_iter().for_each(|at| inside(at, true));
         if let Some(live) = &self.live {
-            inside(live.mark.key_at, true);
-            let began = live.mark.began.into_iter();
+            inside(live.mark.stand.key_at, true);
+            let began = live.mark.stand.began.into_iter();
             began.for_each(|at| inside(at, true));
         }
         let Some(places) = &self.places else {
@@ -1166,13 +1091,13 @@ impl Recovery<'_, '_> {
         live.lent.is_some()
             && !live.again
             && live.unwrapped.is_none()
-            && live.barred <= mark.at
-            && mark.open != NONE
-            && (mark.flagged, mark.doubled) == (0, 0)
-            && mark.brackets == Written
-            && (mark.within, mark.began, mark.dropping) == (None, None, None)
-            && mark.passing == Nothing
-            && !(mark.stopped || mark.cut_word)
+            && live.barred <= mark.stand.at
+            && mark.stand.open != NONE
+            && (mark.stand.flagged, mark.stand.doubled) == (0, 0)
+            && mark.stand.brackets == Written
+            && (mark.stand.within, mark.stand.began, mark.stand.dropping) == (None, None, None)
+            && mark.stand.passing == Nothing
+            && !(mark.stopped || mark.stand.cut_word)
             && mark.limited == self.log.limited().len()
     }
 
@@ -1186,7 +1111,7 @@ impl Recovery<'_, '_> {
     /// Whether nothing was repaired or left out so far that JSON does not say in another spelling.
     pub(in crate::yy) fn undamaged(&self) -> bool {
         let log = &self.log;
-        let settled = !self.broken && !self.let_go && self.spelled;
+        let settled = !self.stand.broken && !self.let_go && self.stand.spelled;
         settled
             && log.refused == 0
             && log.limited().is_empty()
@@ -1227,16 +1152,17 @@ impl Recovery<'_, '_> {
         // Whatever comes next, it is another text than the one read last.
         live.seen = usize::MAX;
         // Layout behind a quote leaves the string open for more, and a bare word may end in one too.
-        let quoted = self.want == Want::Comma && matches!(json[self.last_end - 1], b'"' | b'\'');
-        let to_come = (self.want, self.comma.is_some());
+        let quoted =
+            self.stand.want == Want::Comma && matches!(json[self.stand.last_end - 1], b'"' | b'\'');
+        let to_come = (self.stand.want, self.stand.comma.is_some());
         let growing = if quoted {
             None
         } else {
             let limits = (self.max_depth, self.options);
             Growing::from(
                 &mut self.vals,
-                (self.at, self.held),
-                OpenContainers::Borrowed(self.open, &mut live.before_growth),
+                (self.stand.at, self.held),
+                OpenContainers::Borrowed(self.stand.open, &mut live.before_growth),
                 to_come,
                 limits,
             )
@@ -1285,7 +1211,8 @@ impl Recovery<'_, '_> {
         live.tail = StringTail::Reread;
         self.undo(&mut live);
         live.seen = usize::MAX;
-        let quoted = self.want == Want::Comma && matches!(json[self.last_end - 1], b'"' | b'\'');
+        let quoted =
+            self.stand.want == Want::Comma && matches!(json[self.stand.last_end - 1], b'"' | b'\'');
         let shown = (!quoted).then(|| self.shown_apart()).flatten();
         if shown.is_none() {
             live.barred = json.len();
@@ -1306,15 +1233,15 @@ impl Recovery<'_, '_> {
     /// What the caller's settings leave of the value read so far, ready to grow.
     fn shown_apart(&self) -> Option<(Growing, Doc)> {
         let mut around = Vec::new();
-        let mut at = self.open;
+        let mut at = self.stand.open;
         while at != NONE {
             around.push(at);
             at = self.vals[at].payload as usize;
         }
         around.reverse();
         let mut whole = Doc::of(self.text.clone(), self.vals.clone());
-        let waits = matches!(self.want, Want::Colon | Want::Value)
-            && kind_of(self.vals[self.open].tag) == Kind::Object;
+        let waits = matches!(self.stand.want, Want::Colon | Want::Value)
+            && kind_of(self.vals[self.stand.open].tag) == Kind::Object;
         let waiting = waits.then(|| whole.vals.pop()).flatten();
         let len = whole.vals.len();
         for &at in &around {
@@ -1355,9 +1282,9 @@ impl Recovery<'_, '_> {
         doc.vals.extend(waiting);
         let growing = Growing::from(
             &mut doc.vals,
-            (self.at, self.held),
+            (self.stand.at, self.held),
             OpenContainers::Separate(open),
-            (self.want, self.comma.is_some()),
+            (self.stand.want, self.stand.comma.is_some()),
             (self.max_depth, self.options),
         )?;
         Some((growing, doc))
@@ -1384,7 +1311,7 @@ impl Recovery<'_, '_> {
     /// [`Self::resume`] takes it back, or copies it when a view still holds it.
     pub(in crate::yy) fn show(&mut self, end: End) -> Shown {
         // The place of the value reaches to the cursor, so the text it is looked up in must too.
-        self.hold(self.at);
+        self.hold(self.stand.at);
         let mut log = Log {
             refusals: self.log.refusals.clone(),
             stopped: self.log.stopped,
@@ -1400,12 +1327,12 @@ impl Recovery<'_, '_> {
         if let Some(values) = self.located_values() {
             log.seldom_mut().values = Some(values);
         }
-        let open = match (end, self.dropping) {
+        let open = match (end, self.stand.dropping) {
             (End::Closed(_), _) => 0,
-            (_, None) => self.depth,
+            (_, None) => self.stand.depth,
             // What is read only to be dropped is no part of the value.
             (_, Some(dropping)) => {
-                let (mut at, mut open) = (self.open, 0);
+                let (mut at, mut open) = (self.stand.open, 0);
                 while at != NONE {
                     open += usize::from(at < dropping);
                     at = self.vals[at].payload as usize;
@@ -1455,11 +1382,11 @@ impl Recovery<'_, '_> {
             if acts && !acted_on {
                 let mark = &live.mark;
                 // What is read only to be dropped is not shown: other values take its place.
-                let to = mark.dropping.unwrap_or_else(|| {
+                let to = mark.stand.dropping.unwrap_or_else(|| {
                     // A key whose value has yet to arrive is not shown.
-                    let waits = matches!(mark.want, Want::Colon | Want::Value)
-                        && mark.open != NONE
-                        && doc.kind(mark.open) == Kind::Object;
+                    let waits = matches!(mark.stand.want, Want::Colon | Want::Value)
+                        && mark.stand.open != NONE
+                        && doc.kind(mark.stand.open) == Kind::Object;
                     mark.vals - usize::from(waits)
                 });
                 live.untouched = Untouched { to, within: None };

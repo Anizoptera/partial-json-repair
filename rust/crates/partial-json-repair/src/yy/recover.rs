@@ -731,6 +731,91 @@ impl ClosersAhead {
     }
 }
 
+/// Where the read stands between two tokens. All that has to be put back to read on from there again
+/// is in this one value or counted by `live::Mark`, so nothing can be forgotten when more text
+/// takes tokens back: a field that reading a token changes belongs here, never beside it.
+#[derive(Clone, Copy)]
+pub(super) struct Stand {
+    /// The cursor stands in a string opened by this quote, whose start was let go.
+    within: Option<u8>,
+    /// Where the token at the cursor starts, once its start was let go.
+    began: Option<usize>,
+    /// The rest of a word or number too long to keep is passed over.
+    passing: room::Passing,
+    /// Quotes before this are text: the caller's bound on undecided text settled them.
+    text_to: usize,
+    /// The innermost open container, or `NONE`.
+    open: usize,
+    depth: usize,
+    /// Open containers another byte than their own closes, or that closing removes: the clean loop
+    /// knows neither, so it runs inside them and never past them.
+    flagged: usize,
+    /// The depths, 1 lowest, whose open object has its brace doubled (`{{"a":1}}`), so its closer is
+    /// too. Deeper than 64 a second closer is read as the next object's.
+    doubled: u64,
+    /// The outermost-known failures of the search for a container that `]` or `}` could close: from
+    /// this one outwards there is none. A run of stray closers so walks the open containers once.
+    unclosable: [Option<usize>; 2],
+    rows: Option<RowWalk>,
+    /// Recovery read a token since the clean loop last ran, so running it again gets further.
+    ready: bool,
+    /// How many tokens to read here before trying the clean loop again: each time it reads no value
+    /// at all the wait doubles.
+    wait: u8,
+    backoff: u8,
+    at: usize,
+    want: Want,
+    /// The comma after the last value, until the next one starts.
+    comma: Option<usize>,
+    /// Where the key last written starts.
+    key_at: usize,
+    /// Where the last token ended.
+    last_end: usize,
+    brackets: Brackets,
+    /// The root is spelled as JSON spells a value, so it can lead a list without brackets.
+    pub(super) spelled: bool,
+    signs: Signs,
+    /// A decision rests on where the text ends: text that had yet to arrive could change it.
+    at_the_end: bool,
+    /// A repair was made that is more than `another_spelling` of JSON.
+    broken: bool,
+    /// The container standing past the depth limit that is being read only to drop it.
+    dropping: Option<usize>,
+    /// The last value is unquoted text the end of input may have cut.
+    cut_word: bool,
+}
+
+impl Stand {
+    /// In front of the root's first byte.
+    const START: Self = Self {
+        within: None,
+        began: None,
+        passing: room::Passing::Nothing,
+        text_to: 0,
+        open: NONE,
+        depth: 0,
+        flagged: 0,
+        doubled: 0,
+        unclosable: [None; 2],
+        rows: None,
+        ready: true,
+        wait: 0,
+        backoff: 0,
+        at: 0,
+        want: Want::Value,
+        comma: None,
+        key_at: 0,
+        last_end: 0,
+        brackets: Brackets::Written,
+        spelled: false,
+        signs: Signs::None,
+        at_the_end: false,
+        broken: false,
+        dropping: None,
+        cut_word: false,
+    };
+}
+
 pub(super) struct Recovery<'t, 'p> {
     /// The input from the root's first byte on.
     json: &'t [u8],
@@ -757,44 +842,14 @@ pub(super) struct Recovery<'t, 'p> {
     /// until the document is finished.
     digits: Vec<u8>,
     vals: Vec<Val>,
-    /// The innermost open container, or `NONE`.
-    open: usize,
-    depth: usize,
+    pub(super) stand: Stand,
     max_depth: usize,
-    /// Open containers another byte than their own closes, or that closing removes: the clean loop
-    /// knows neither, so it runs inside them and never past them.
-    flagged: usize,
-    /// The depths, 1 lowest, whose open object has its brace doubled (`{{"a":1}}`), so its closer is
-    /// too. Deeper than 64 a second closer is read as the next object's.
-    doubled: u64,
-    /// The outermost-known failures of the search for a container that `]` or `}` could close: from
-    /// this one outwards there is none. A run of stray closers so walks the open containers once.
-    unclosable: [Option<usize>; 2],
-    rows: Option<RowWalk>,
-    /// Recovery read a token since the clean loop last ran, so running it again gets further.
-    ready: bool,
-    /// How many tokens to read here before trying the clean loop again: each time it reads no value
-    /// at all the wait doubles.
-    wait: u8,
-    backoff: u8,
-    at: usize,
-    want: Want,
-    /// The comma after the last value, until the next one starts.
-    comma: Option<usize>,
-    /// Where the key last written starts.
-    key_at: usize,
-    /// Where the last token ended.
-    last_end: usize,
-    brackets: Brackets,
     through: ReadThrough,
-    /// The root is spelled as JSON spells a value, so it can lead a list without brackets.
-    pub(super) spelled: bool,
     /// The root fills a Markdown fence, so its writer meant it as a value.
     pub(super) fenced: bool,
     /// An object or list ends at its own closer: a comma behind it starts no list without brackets
     /// (`Roots::apart`).
     pub(super) apart: bool,
-    signs: Signs,
     /// The cursor is inside a call around one value (`ObjectId("5f1")`), so `)` ends that value.
     call: bool,
     /// For each place a backtick can stand (key or value, by container): no later one closes a string there.
@@ -805,8 +860,6 @@ pub(super) struct Recovery<'t, 'p> {
     rest: Option<(usize, i64)>,
     /// The same for the values behind this one too.
     pub(super) ahead: Option<Box<ClosersAhead>>,
-    /// A decision rests on where the text ends: text that had yet to arrive could change it.
-    at_the_end: bool,
     /// Something looked past the end of the text since the last token (`live`).
     touched: core::cell::Cell<bool>,
     /// The text is still arriving.
@@ -816,37 +869,23 @@ pub(super) struct Recovery<'t, 'p> {
     errors_left: usize,
     /// The damage the clean loop may read in place (`Stop::loose`).
     in_place: u8,
-    /// A repair was made that is more than `another_spelling` of JSON.
-    broken: bool,
     pub(super) log: Log,
     /// Keep every repair for a report. The clean loop then repairs nothing in place, since it has
     /// no place to say so.
     logging: bool,
-    /// The container standing past the depth limit that is being read only to drop it.
-    dropping: Option<usize>,
     /// What escapes JSON lacks the string being read holds.
     escapes: text::Escapes,
     /// For a caller who gets the text: the source it keeps.
     pub(super) kept: Option<Box<KeptSource>>,
     /// Where the clean loop gave the root up, and how much deeper it could have gone.
     left: Option<(Stop, usize)>,
-    /// The last value is unquoted text the end of input may have cut.
-    cut_word: bool,
     /// What the values kept may take, for a stream whose caller bounds that.
     room: Option<Box<room::Room>>,
     /// Where the token read last started, and whether one before it rests on text still to come.
     token_at: usize,
     token_rests: bool,
-    /// The cursor stands in a string opened by this quote, whose start was let go.
-    within: Option<u8>,
-    /// Where the token at the cursor starts, once its start was let go.
-    began: Option<usize>,
-    /// The rest of a word or number too long to keep is passed over.
-    passing: room::Passing,
     /// Text of the root was let go, so it is not read again from its start.
     let_go: bool,
-    /// Quotes before this are text: the caller's bound on undecided text settled them.
-    text_to: usize,
     /// Nothing is hidden within this part of the text ([`Self::clean_window`]).
     #[cfg(feature = "safe-text")]
     plain_within: core::ops::Range<usize>,
@@ -936,38 +975,20 @@ impl<'t, 'p> Recovery<'t, 'p> {
             blocks_from: super::BlocksFrom::default(),
             digits: Vec::new(),
             vals,
-            open: NONE,
-            depth: 0,
+            stand: Stand::START,
             max_depth: options.max_depth.get(),
-            flagged: 0,
-            doubled: 0,
-            unclosable: [None; 2],
-            rows: None,
-            ready: true,
-            wait: 0,
-            backoff: 0,
-            at: 0,
-            want: Want::Value,
-            comma: None,
-            key_at: 0,
-            last_end: 0,
-            brackets: Brackets::Written,
             through: ReadThrough::Root,
-            spelled: false,
             fenced: false,
             apart: false,
-            signs: Signs::None,
             call: false,
             lone_ticks: 0,
             rest: None,
             ahead: None,
-            at_the_end: false,
             touched: core::cell::Cell::new(false),
             live: None,
             errors_left,
             log,
             logging: options.diagnostics.reporting(),
-            dropping: None,
             escapes: text::Escapes::default(),
             in_place: [
                 (Repair::UnquotedKey, Stop::UNQUOTED_KEY),
@@ -980,18 +1001,12 @@ impl<'t, 'p> Recovery<'t, 'p> {
             .filter(|&(kind, _)| switches.allows(kind))
             .fold(0, |loose, (_, bit)| loose | bit),
             switches,
-            broken: false,
             kept: None,
             left,
-            cut_word: false,
             room: None,
             token_at: 0,
             token_rests: false,
-            within: None,
-            began: None,
-            passing: room::Passing::Nothing,
             let_go: false,
-            text_to: 0,
             #[cfg(feature = "safe-text")]
             plain_within: 0..0,
             before: Vec::new(),
@@ -1028,53 +1043,29 @@ impl<'t, 'p> Recovery<'t, 'p> {
             decoded_to,
             digits,
             vals,
-            open,
-            depth,
+            stand,
             max_depth,
-            flagged,
-            doubled,
-            unclosable,
-            rows,
-            ready,
-            wait,
-            backoff,
-            at,
-            want,
-            comma,
-            key_at,
-            last_end,
-            brackets,
             through,
-            spelled,
             fenced,
             apart,
-            signs,
             call,
             lone_ticks,
             rest,
             ahead,
-            at_the_end,
             touched,
             live,
             switches,
             errors_left,
             in_place,
-            broken,
             log,
             logging,
-            dropping,
             escapes,
             kept,
             left,
-            cut_word,
             room,
             token_at,
             token_rests,
-            within,
-            began,
-            passing,
             let_go,
-            text_to,
             #[cfg(feature = "safe-text")]
             plain_within,
             before,
@@ -1096,53 +1087,29 @@ impl<'t, 'p> Recovery<'t, 'p> {
             decoded_to,
             digits,
             vals,
-            open,
-            depth,
+            stand,
             max_depth,
-            flagged,
-            doubled,
-            unclosable,
-            rows,
-            ready,
-            wait,
-            backoff,
-            at,
-            want,
-            comma,
-            key_at,
-            last_end,
-            brackets,
             through,
-            spelled,
             fenced,
             apart,
-            signs,
             call,
             lone_ticks,
             rest,
             ahead,
-            at_the_end,
             touched,
             live,
             switches,
             errors_left,
             in_place,
-            broken,
             log,
             logging,
-            dropping,
             escapes,
             kept,
             left,
-            cut_word,
             room,
             token_at,
             token_rests,
-            within,
-            began,
-            passing,
             let_go,
-            text_to,
             #[cfg(feature = "safe-text")]
             plain_within,
             before,
@@ -1160,31 +1127,31 @@ impl<'t, 'p> Recovery<'t, 'p> {
         let base = self.text.as_mut_ptr();
         let mut reader = Growing::reader((base, self.held), &mut self.vals, 0, self.blocks_from);
         let at = |i| base.wrapping_add(i);
-        let closed = reader.text_on(at(self.at + 1), at(written), at(read));
+        let closed = reader.text_on(at(self.stand.at + 1), at(written), at(read));
         self.blocks_from = reader.blocks_from;
         if let Some((value, after)) = closed {
             let end = reader.offset(after) as usize;
-            match (self.want, self.json[..self.held].get(end)) {
-                (Want::Key, Some(b':')) => self.write_key(self.at, value, end),
+            match (self.stand.want, self.json[..self.held].get(end)) {
+                (Want::Key, Some(b':')) => self.write_key(self.stand.at, value, end),
                 (Want::Value, Some(b',' | b']' | b'}')) => {
                     self.vals.push(value);
-                    self.at = end;
+                    self.stand.at = end;
                     self.placed();
                 }
                 _ => {
-                    self.restore(self.at, end);
+                    self.restore(self.stand.at, end);
                     return false;
                 }
             }
-            self.ready = true;
-            self.wait = 0;
+            self.stand.ready = true;
+            self.stand.wait = 0;
         } else if !reader.lone && reader.stop.touched == self.held && self.held < self.json.len() {
             self.unclosed_to = self.held;
             self.decoded_to = core::num::NonZeroUsize::new(reader.stop.written);
             return true;
         } else {
             // Recovery may give this escape a different meaning.
-            self.restore(self.at, self.held);
+            self.restore(self.stand.at, self.held);
         }
         false
     }
@@ -1192,17 +1159,17 @@ impl<'t, 'p> Recovery<'t, 'p> {
     /// Whether the read has to pause at the cursor. A token is read whole, so where a string starts
     /// it waits until a quote stands within reach: a long string is then no long step.
     fn must_pause(&mut self) -> bool {
-        if self.at >= self.reach {
+        if self.stand.at >= self.reach {
             return true;
         }
         if self.reach >= self.json.len() {
             return false;
         }
-        let quote = self.json[self.at];
+        let quote = self.json[self.stand.at];
         if !matches!(quote, b'"' | b'\'') {
             return false;
         }
-        let from = self.unclosed_to.max(self.at + 1);
+        let from = self.unclosed_to.max(self.stand.at + 1);
         let next = super::quote_or_resume(&self.json[..self.reach], from, quote);
         self.unclosed_to = if next < self.reach { 0 } else { next };
         next >= self.reach
@@ -1211,10 +1178,14 @@ impl<'t, 'p> Recovery<'t, 'p> {
     /// The caller gives up while the read waits for a string to close: reads that string as if the
     /// text ended where the read had to pause. `None` where it waits for something else.
     pub(super) fn end_in_string(&mut self) -> Option<End> {
-        let quote = *self.json.get(self.at)?;
-        let value = self.want == Want::Value && self.within.is_none() && self.live.is_none();
+        let quote = *self.json.get(self.stand.at)?;
+        let value =
+            self.stand.want == Want::Value && self.stand.within.is_none() && self.live.is_none();
         // An apostrophe before any value is as likely how prose starts.
-        if !value || self.at >= self.reach || !(quote == b'"' || quote == b'\'' && self.started()) {
+        if !value
+            || self.stand.at >= self.reach
+            || !(quote == b'"' || quote == b'\'' && self.started())
+        {
             return None;
         }
         let mut to = self.reach.min(self.json.len());
@@ -1224,7 +1195,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         let (from, less) = (self.digits_at(), self.json.len() - to);
         if self.decoded_to.take().is_some() {
             // Cancellation can trim a partial UTF-8 character.
-            self.restore(self.at, self.held);
+            self.restore(self.stand.at, self.held);
             self.unclosed_to = 0;
         }
         self.json = &self.json[..to];
@@ -1276,7 +1247,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
             End::Closed(at) => (at, None),
             End::Cut { string: true } => (self.json.len(), self.finish_cut(true)),
             End::Cut { .. } => (self.json.trim_ascii_end().len(), self.finish_cut(false)),
-            End::Stopped | End::Paused => (self.at, self.finish_stopped()),
+            End::Stopped | End::Paused => (self.stand.at, self.finish_stopped()),
         };
         self.hold(to);
         #[cfg(feature = "select")]
@@ -1287,7 +1258,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         };
         self.note_places();
         self.count_what_stayed();
-        self.log.rests_on_the_end = self.at_the_end && self.log.closers().is_none();
+        self.log.rests_on_the_end = self.stand.at_the_end && self.log.closers().is_none();
         #[cfg(feature = "select")]
         if let Some(picks) = &picks {
             picks.spell_out_left(self);
@@ -1435,7 +1406,7 @@ impl Recovery<'_, '_> {
 
     /// [`Self::note`] for the value at `value`: a repair to a container belongs to it.
     fn note_for(&mut self, kind: Repair, at: usize, value: usize) -> bool {
-        self.broken |= !another_spelling(kind);
+        self.stand.broken |= !another_spelling(kind);
         if self.switches.allows(kind) {
             if self.logging {
                 self.keep(AzaJsonRepairKind::Switchable(kind), at, value);
@@ -1476,7 +1447,7 @@ impl Recovery<'_, '_> {
 
     /// Where the byte at `at` stands in the input. The cursor stands for the start of its token.
     fn place(&self, at: usize) -> usize {
-        let began = self.began.filter(|_| at == self.at);
+        let began = self.stand.began.filter(|_| at == self.stand.at);
         self.log.origin.wrapping_add(began.unwrap_or(at))
     }
 
@@ -1489,14 +1460,14 @@ impl Recovery<'_, '_> {
         written: usize,
         mut opened: Vec<usize>,
     ) -> (usize, Option<usize>) {
-        let mut last = (self.last_end, None);
+        let mut last = (self.stand.last_end, None);
         let mut before_closer = last;
         let Some(mut places) = self.places.take() else {
             return last;
         };
         places.resize(written, (at, at));
         let json = self.json;
-        while at < self.at {
+        while at < self.stand.at {
             let from = at;
             match json[at] {
                 b'}' | b']' => {
@@ -1568,7 +1539,7 @@ impl Recovery<'_, '_> {
     /// Notes where the values of the token read last stand.
     #[cold]
     fn note_places(&mut self) {
-        let place = (self.token_at, self.last_end);
+        let place = (self.token_at, self.stand.last_end);
         if let Some(places) = &mut self.places {
             places.truncate(self.vals.len());
             places.resize(self.vals.len(), place);
@@ -1622,10 +1593,10 @@ impl Recovery<'_, '_> {
             if let Some(live) = &mut self.live {
                 live.save_refusal_owner(index, refusal.value);
             }
-            refusal.value = if self.open == NONE {
+            refusal.value = if self.stand.open == NONE {
                 Doc::ROOT
             } else {
-                self.open
+                self.stand.open
             };
         }
     }
@@ -1648,7 +1619,7 @@ impl Recovery<'_, '_> {
     /// Lists the malformed bytes in what was read since the last call.
     #[cold]
     fn list_malformed(&mut self) {
-        while self.malformed_at < self.at {
+        while self.malformed_at < self.stand.at {
             let value = self.vals.len().saturating_sub(1);
             let at = self.malformed_at;
             self.refuse(AzaJsonErrorKind::InvalidUtf8, None, at, value);
@@ -1676,12 +1647,12 @@ impl Recovery<'_, '_> {
                     // Only a pending key belongs to this object. After a depth cut
                     // the cursor can point into an entirely different, discarded child.
                     return val.tag >> 8 == 0
-                        && self.signs != Signs::Named
-                        && if self.open == at && self.key_pending() {
-                            self.want == Want::Colon
-                                && !Self::starts_quoted_word(self.json[self.key_at])
+                        && self.stand.signs != Signs::Named
+                        && if self.stand.open == at && self.key_pending() {
+                            self.stand.want == Want::Colon
+                                && !Self::starts_quoted_word(self.json[self.stand.key_at])
                         } else {
-                            self.signs == Signs::Bare
+                            self.stand.signs == Signs::Bare
                         };
                 }
                 Kind::Str => return !Self::starts_quoted_word(self.json[val.payload as usize - 1]),
@@ -1695,7 +1666,7 @@ impl Recovery<'_, '_> {
     fn path_of_last(&self, at: usize) -> AzaJsonSourcePath<'static> {
         let mut path = self.path();
         if !self.key_pending()
-            && self.last_end > at
+            && self.stand.last_end > at
             && let Some((step, _)) = self.last_item()
         {
             if !self.in_object() {
@@ -1710,7 +1681,7 @@ impl Recovery<'_, '_> {
     #[cold]
     fn path(&self) -> AzaJsonSourcePath<'static> {
         let mut steps = Vec::new();
-        let (mut open, mut child) = (self.open, NONE);
+        let (mut open, mut child) = (self.stand.open, NONE);
         while open != NONE {
             let Val { tag, payload } = self.vals[open];
             let count = (tag >> 8) as usize;
@@ -1719,7 +1690,7 @@ impl Recovery<'_, '_> {
                 steps.clear();
             } else if kind_of(tag) == Kind::Object {
                 let key = match child {
-                    NONE if matches!(self.want, Want::Colon | Want::Value) => {
+                    NONE if matches!(self.stand.want, Want::Colon | Want::Value) => {
                         Some(self.vals.len() - 1)
                     }
                     NONE => None,
@@ -1784,59 +1755,59 @@ impl Recovery<'_, '_> {
 
     /// How much of the text is read.
     pub(super) fn passed(&self) -> usize {
-        self.at
+        self.stand.at
     }
 
     /// The root is a placeholder such as `{{name}}`, or words of a sentence.
     pub(super) fn is_prose(&self) -> bool {
-        self.signs == Signs::Prose
+        self.stand.signs == Signs::Prose
     }
 
     /// The root is a list or object the source never bracketed.
     fn is_unbraced(&self) -> bool {
-        self.brackets != Brackets::Written
+        self.stand.brackets != Brackets::Written
     }
 
     /// The root holds more than its values show: a key without a value, an item a limit left out.
     fn found_key(&mut self) {
-        if matches!(self.signs, Signs::None | Signs::Bare) {
-            self.signs = Signs::Named;
+        if matches!(self.stand.signs, Signs::None | Signs::Bare) {
+            self.stand.signs = Signs::Named;
         }
     }
 
     /// A brace where the first key of the root belongs makes the root a template.
     fn judge_template(&mut self) {
-        if self.open == 0 && self.vals.len() == 1 {
-            self.signs = Signs::Prose;
+        if self.stand.open == 0 && self.vals.len() == 1 {
+            self.stand.signs = Signs::Prose;
         }
     }
 
     /// A record in a list without brackets makes it data, whatever its first item is.
     fn judge_list(&mut self) {
         let record = |val: &Val| kind_of(val.tag) == Kind::Object && val.tag >> 8 > 0;
-        if self.brackets == Brackets::MissingAroundWords && self.vals.iter().any(record) {
-            self.brackets = Brackets::Missing;
+        if self.stand.brackets == Brackets::MissingAroundWords && self.vals.iter().any(record) {
+            self.stand.brackets = Brackets::Missing;
         }
     }
 
     fn in_object(&self) -> bool {
-        self.open != NONE && kind_of(self.vals[self.open].tag) == Kind::Object
+        self.stand.open != NONE && kind_of(self.vals[self.stand.open].tag) == Kind::Object
     }
 
     fn in_tuple(&self) -> bool {
-        self.open != NONE
-            && self.vals[self.open].tag as u8 == Kind::Array as u8 | OTHER_CLOSER as u8
+        self.stand.open != NONE
+            && self.vals[self.stand.open].tag as u8 == Kind::Array as u8 | OTHER_CLOSER as u8
     }
 
     /// A key stands written and waits for its value.
     fn key_pending(&self) -> bool {
-        matches!(self.want, Want::Colon) || self.want == Want::Value && self.in_object()
+        matches!(self.stand.want, Want::Colon) || self.stand.want == Want::Value && self.in_object()
     }
 
     /// Whether the root carries a mark of data: a member, a string, or more than one value. Follows
     /// the chain of only children, so `[[[1]]]` in prose stays prose.
     pub(super) fn marked(&self) -> bool {
-        if self.brackets == Brackets::MissingAroundWords || self.signs == Signs::Prose {
+        if self.stand.brackets == Brackets::MissingAroundWords || self.stand.signs == Signs::Prose {
             return false;
         }
         let mut at = 0;
@@ -1844,9 +1815,9 @@ impl Recovery<'_, '_> {
             let tag = self.vals[at].tag;
             match kind_of(tag) {
                 // A limit left an item out.
-                Kind::Array if self.signs == Signs::Named => return true,
+                Kind::Array if self.stand.signs == Signs::Named => return true,
                 Kind::Object => {
-                    return tag >> 8 > 0 || self.signs != Signs::None || self.key_pending();
+                    return tag >> 8 > 0 || self.stand.signs != Signs::None || self.key_pending();
                 }
                 Kind::Array => match tag >> 8 {
                     0 => return false,
@@ -1864,13 +1835,13 @@ impl Recovery<'_, '_> {
     pub(super) fn root(&mut self, alone: bool) -> Option<End> {
         match self.json[0] {
             byte @ (b'{' | b'[') => {
-                self.spelled = true;
+                self.stand.spelled = true;
                 if let Some((stop, depth_left)) = self.left.take() {
-                    self.depth = self.max_depth - depth_left;
+                    self.stand.depth = self.max_depth - depth_left;
                     // It read trailing commas where the caller allows that repair.
                     if stop.open == NONE {
-                        (self.at, self.last_end) = (stop.at, stop.at);
-                        self.want = Want::Comma;
+                        (self.stand.at, self.stand.last_end) = (stop.at, stop.at);
+                        self.stand.want = Want::Comma;
                         if self.closed_early(stop.at - 1) {
                             return Some(self.members());
                         }
@@ -1887,10 +1858,10 @@ impl Recovery<'_, '_> {
                     return Some(End::Paused);
                 }
                 if let Some(read) = self.quoted(false) {
-                    self.spelled = byte == b'"';
+                    self.stand.spelled = byte == b'"';
                     self.vals.push(read.value);
-                    self.at = read.end;
-                    self.last_end = read.end;
+                    self.stand.at = read.end;
+                    self.stand.last_end = read.end;
                     if read.cut {
                         // An apostrophe nothing closes is how prose starts: `'tis the season`.
                         // More text may still close it.
@@ -1904,20 +1875,20 @@ impl Recovery<'_, '_> {
                     }
                 } else {
                     let read = self.scalar();
-                    if matches!(read, Read::Cut { .. }) || self.at == 0 {
+                    if matches!(read, Read::Cut { .. }) || self.stand.at == 0 {
                         return None;
                     }
                     // Where the text ends decides whether `a"/` holds a comment or goes on.
-                    self.at_the_end |= self.text_arrives();
+                    self.stand.at_the_end |= self.text_arrives();
                     // `NaN` switched off is one text, and the value it names.
-                    self.spelled = self.item_at(0)
+                    self.stand.spelled = self.item_at(0)
                         && (kind_of(self.vals[0].tag) != Kind::Str
                             || !self.log.refusals.is_empty());
                 }
             }
         }
-        if self.open == NONE && !self.reopen_root() {
-            return Some(End::Closed(self.at));
+        if self.stand.open == NONE && !self.reopen_root() {
+            return Some(End::Closed(self.stand.at));
         }
         Some(self.members())
     }
@@ -1933,7 +1904,7 @@ impl Recovery<'_, '_> {
     /// Whether the root may have met its closer too early (`{"a"=:1}, b: 2}`): an object whose
     /// structure was damaged. One spelled as another language spells it was closed on purpose.
     pub(super) fn may_have_closed_early(&self) -> bool {
-        self.json[0] == b'{' && (self.broken || !self.log.refusals.is_empty())
+        self.json[0] == b'{' && (self.stand.broken || !self.log.refusals.is_empty())
     }
 
     /// The finished root is the first item of a list, or the first key of an object, that the source
@@ -1948,15 +1919,15 @@ impl Recovery<'_, '_> {
             return false;
         }
         // A root filter judges each root alone.
-        let list = self.byte(self.at) == Some(b',')
-            && self.spelled
+        let list = self.byte(self.stand.at) == Some(b',')
+            && self.stand.spelled
             && !self.options.filters_roots()
-            && self.item_at(self.at + 1);
+            && self.item_at(self.stand.at + 1);
         let key = !list
             && !self.options.filters_roots()
             && kind_of(self.vals[0].tag) == Kind::Str
             && matches!(self.json[0], b'"' | b'\'')
-            && form::colon_follows(self.units(self.at), true) == Some(true);
+            && form::colon_follows(self.units(self.stand.at), true) == Some(true);
         if !list && !key {
             return false;
         }
@@ -1966,13 +1937,13 @@ impl Recovery<'_, '_> {
             !self.fewer(left, 1)
         } {
             self.reopen(0);
-            self.note(Repair::PrematureClose, self.at - 1);
-            self.want = Want::Comma;
-            self.last_end = self.at;
+            self.note(Repair::PrematureClose, self.stand.at - 1);
+            self.stand.want = Want::Comma;
+            self.stand.last_end = self.stand.at;
             return true;
         }
         self.wrapping();
-        self.brackets = if list && !self.marked() {
+        self.stand.brackets = if list && !self.marked() {
             Brackets::MissingAroundWords
         } else {
             Brackets::Missing
@@ -2021,14 +1992,14 @@ impl Recovery<'_, '_> {
             },
         );
         self.note_for(Repair::MissingBrackets, 0, Doc::ROOT);
-        self.open = 0;
-        self.depth = 1;
-        self.unclosable = [None; 2];
-        self.rows = None;
+        self.stand.open = 0;
+        self.stand.depth = 1;
+        self.stand.unclosable = [None; 2];
+        self.stand.rows = None;
         self.forget_kept_from(0);
-        self.want = if list { Want::Comma } else { Want::Colon };
-        self.key_at = 0;
-        self.last_end = self.at;
+        self.stand.want = if list { Want::Comma } else { Want::Colon };
+        self.stand.key_at = 0;
+        self.stand.last_end = self.stand.at;
         true
     }
 
@@ -2052,64 +2023,64 @@ impl Recovery<'_, '_> {
     }
 
     fn open(&mut self, object: bool, flags: u64) {
-        if self.open != NONE && flags & KEYLESS == 0 {
-            self.save(self.open);
-            self.vals[self.open].tag += 1 << 8;
+        if self.stand.open != NONE && flags & KEYLESS == 0 {
+            self.save(self.stand.open);
+            self.vals[self.stand.open].tag += 1 << 8;
         }
         let kind = if object { Kind::Object } else { Kind::Array };
         self.vals.push(Val {
             tag: kind as u64 | flags,
-            payload: self.open as u64,
+            payload: self.stand.open as u64,
         });
-        self.open = self.vals.len() - 1;
-        self.depth += 1;
-        self.flagged += usize::from(flags != 0);
-        if flags & KEYLESS != 0 && self.dropping.is_none() {
-            self.dropping = Some(self.open);
+        self.stand.open = self.vals.len() - 1;
+        self.stand.depth += 1;
+        self.stand.flagged += usize::from(flags != 0);
+        if flags & KEYLESS != 0 && self.stand.dropping.is_none() {
+            self.stand.dropping = Some(self.stand.open);
         }
-        self.want = if object { Want::Key } else { Want::Value };
-        self.comma = None;
+        self.stand.want = if object { Want::Key } else { Want::Value };
+        self.stand.comma = None;
         if flags & OTHER_CLOSER == 0 || !object {
-            self.at += 1;
+            self.stand.at += 1;
         }
     }
 
     fn close(&mut self) {
-        let at = self.open;
+        let at = self.stand.open;
         let Val { tag, payload } = self.vals[at];
         self.save(at);
         if let Some(place) = self.places.as_mut().and_then(|places| places.get_mut(at)) {
             // Compared signed: its start may have been let go.
             let least = place.0.wrapping_add(1).cast_signed();
-            place.1 = self.last_end.cast_signed().max(least).cast_unsigned();
+            place.1 = self.stand.last_end.cast_signed().max(least).cast_unsigned();
         }
-        self.flagged -= usize::from(tag & (OTHER_CLOSER | KEYLESS) != 0);
+        self.stand.flagged -= usize::from(tag & (OTHER_CLOSER | KEYLESS) != 0);
         self.vals[at] = Val {
             tag: tag & !(OTHER_CLOSER | KEYLESS),
             payload: (self.vals.len() - at) as u64,
         };
-        self.open = payload as usize;
+        self.stand.open = payload as usize;
         if self.is_doubled() {
-            self.doubled &= !(1 << (self.depth - 1));
+            self.stand.doubled &= !(1 << (self.stand.depth - 1));
         }
-        self.depth -= 1;
-        self.want = Want::Comma;
-        self.comma = None;
+        self.stand.depth -= 1;
+        self.stand.want = Want::Comma;
+        self.stand.comma = None;
         if tag & KEYLESS != 0 {
             self.drop_from(at);
-            self.rows = None;
+            self.stand.rows = None;
             self.forget(at);
-            self.dropping = self.dropping.filter(|&dropping| dropping != at);
+            self.stand.dropping = self.stand.dropping.filter(|&dropping| dropping != at);
         }
     }
 
     /// Opens the container at the cursor, or reads it only to drop it where it stands too deep:
     /// a `{}` in its place would be a value the input never had.
     fn open_value(&mut self, object: bool, flags: u64) {
-        if self.depth < self.max_depth || self.dropping.is_some() {
+        if self.stand.depth < self.max_depth || self.stand.dropping.is_some() {
             return self.open(object, flags);
         }
-        let at = self.at;
+        let at = self.stand.at;
         if self.options.fail_fast {
             self.refuse(AzaJsonErrorKind::DepthBudget, None, at, self.vals.len());
             self.log.stopped = true;
@@ -2135,7 +2106,7 @@ impl Recovery<'_, '_> {
         self.log.cut_by_limit(kind, at, || path.clone());
         if self.logging {
             let path = if self.lists_more() { path } else { Vec::new() };
-            self.log_repair(kind, at, path, self.open);
+            self.log_repair(kind, at, path, self.stand.open);
         }
     }
 
@@ -2144,103 +2115,106 @@ impl Recovery<'_, '_> {
         // Its closer is no text of the answer.
         self.forget_kept_from(self.after(at) - 1);
         self.save(at);
-        self.vals[at].payload = self.open as u64;
-        self.open = at;
-        self.depth += 1;
-        self.unclosable = [None; 2];
+        self.vals[at].payload = self.stand.open as u64;
+        self.stand.open = at;
+        self.stand.depth += 1;
+        self.stand.unclosable = [None; 2];
     }
 
     /// A scalar was written: it counts in the open container.
     fn placed(&mut self) {
-        if self.open != NONE {
-            self.save(self.open);
-            self.vals[self.open].tag += 1 << 8;
+        if self.stand.open != NONE {
+            self.save(self.stand.open);
+            self.vals[self.stand.open].tag += 1 << 8;
         }
-        self.want = Want::Comma;
-        self.comma = None;
-        self.last_end = self.at;
+        self.stand.want = Want::Comma;
+        self.stand.comma = None;
+        self.stand.last_end = self.stand.at;
         // A comma right after the value is read at once: the usual case, one trip round the loop
         // saved. A root without brackets decides at its commas whether it goes on.
-        if self.byte(self.at) == Some(b',') && !self.is_unbraced() && self.open != NONE {
+        if self.byte(self.stand.at) == Some(b',') && !self.is_unbraced() && self.stand.open != NONE
+        {
             self.comma();
         }
     }
 
     /// Reads the comma at the cursor after a finished value.
     fn comma(&mut self) {
-        self.comma = Some(self.at);
-        self.want = if self.in_object() {
+        self.stand.comma = Some(self.stand.at);
+        self.stand.want = if self.in_object() {
             Want::Key
         } else {
             Want::Value
         };
-        self.at += 1;
+        self.stand.at += 1;
     }
 
     /// Removes the key that got no value.
     fn drop_key(&mut self) {
         self.forget(self.vals.len() - 1);
-        if self.open == Doc::ROOT {
-            if self.signs == Signs::None && !Self::starts_quoted_word(self.json[self.key_at]) {
-                self.signs = Signs::Bare;
+        if self.stand.open == Doc::ROOT {
+            if self.stand.signs == Signs::None
+                && !Self::starts_quoted_word(self.json[self.stand.key_at])
+            {
+                self.stand.signs = Signs::Bare;
             } else {
                 self.found_key();
             }
         }
-        self.note_for(Repair::DroppedMember, self.key_at, self.open);
+        self.note_for(Repair::DroppedMember, self.stand.key_at, self.stand.open);
         self.drop_from(self.vals.len() - 1);
-        self.want = Want::Comma;
+        self.stand.want = Want::Comma;
     }
 
     /// Skips spaces and comments. `false`: the input ended.
     fn layout(&mut self) -> bool {
         use crate::chars::{KeyComment, key_comment};
-        while let Some(&byte) = self.json.get(self.at) {
+        while let Some(&byte) = self.json.get(self.stand.at) {
             let get = |i: usize| self.byte(i).map(u32::from);
             let comment = match byte {
                 b' ' | b'\t' | b'\n' | b'\r' => {
-                    self.at += 1;
+                    self.stand.at += 1;
                     continue;
                 }
                 // Where a value belongs these are text: a colour, markup.
                 b'#' | b'<' if self.in_object() && !self.key_pending() => {
-                    match key_comment(get, self.at) {
+                    match key_comment(get, self.stand.at) {
                         KeyComment::Comment(end) => end,
                         KeyComment::No | KeyComment::Cut => return true,
                     }
                 }
-                b'/' => match self.byte(self.at + 1) {
+                b'/' => match self.byte(self.stand.at + 1) {
                     Some(b'/' | b'*') if self.kept.as_ref().is_some_and(|kept|
                         matches!(&kept.changes.open_comment, super::kept::OpenComment::Window(range)
-                            if *range == (self.at..self.json.len()))) => CommentEnd::Open(self.json.len()),
-                    Some(kind @ (b'/' | b'*')) => comment_end(self.json, kind, self.at + 2),
+                            if *range == (self.stand.at..self.json.len()))) => CommentEnd::Open(self.json.len()),
+                    Some(kind @ (b'/' | b'*')) => comment_end(self.json, kind, self.stand.at + 2),
                     _ => return true,
                 },
                 0x21..=0x7f => return true,
-                _ => match crate::chars::extra_whitespace_len(&self.json[self.at..]) {
+                _ => match crate::chars::extra_whitespace_len(&self.json[self.stand.at..]) {
                     0 => return true,
                     n => {
-                        self.note(Repair::NonJsonWhitespace, self.at);
-                        self.at += n;
+                        self.note(Repair::NonJsonWhitespace, self.stand.at);
+                        self.stand.at += n;
                         continue;
                     }
                 },
             };
-            let owner = if self.want == Want::Comma && self.open != NONE {
-                self.open
+            let owner = if self.stand.want == Want::Comma && self.stand.open != NONE {
+                self.stand.open
             } else {
                 self.vals.len()
             };
-            self.note_for(Repair::CommentRemoved, self.at, owner);
+            self.note_for(Repair::CommentRemoved, self.stand.at, owner);
             match comment {
-                CommentEnd::Closed(end) => self.at = end,
+                CommentEnd::Closed(end) => self.stand.at = end,
                 CommentEnd::Open(end) => {
                     if let Some(kept) = &mut self.kept {
                         kept.changes.open_comment =
-                            super::kept::OpenComment::Trailing(self.at..end);
+                            super::kept::OpenComment::Trailing(self.stand.at..end);
                     }
                     self.touched.set(true);
-                    self.at = end;
+                    self.stand.at = end;
                     return false;
                 }
             }
@@ -2252,13 +2226,13 @@ impl Recovery<'_, '_> {
     /// number or word that is left out may go on.
     #[inline(never)]
     fn between_tokens(&mut self) -> bool {
-        if self.malformed_at < self.at {
+        if self.malformed_at < self.stand.at {
             self.list_malformed();
         }
         if self.room.is_some() {
             self.charge(false);
         }
-        let passed = self.passing == room::Passing::Nothing || self.pass();
+        let passed = self.stand.passing == room::Passing::Nothing || self.pass();
         if self.places.is_some() {
             self.note_places();
         }
@@ -2288,7 +2262,9 @@ impl Recovery<'_, '_> {
             || self.room.is_some()
             || self.places.is_some()
             || self.malformed_at != usize::MAX;
-        debug_assert!(extra || self.within.is_none() && self.passing == room::Passing::Nothing);
+        debug_assert!(
+            extra || self.stand.within.is_none() && self.stand.passing == room::Passing::Nothing
+        );
         loop {
             let passed = !extra || self.between_tokens();
             // Whether this is data at all may still be open: then the read goes on to find out.
@@ -2299,23 +2275,23 @@ impl Recovery<'_, '_> {
                 return End::Cut { string: false };
             }
             // A list or object without brackets goes on only while a comma joins the next item.
-            if self.is_unbraced() && self.depth == 1 && self.want == Want::Comma {
+            if self.is_unbraced() && self.stand.depth == 1 && self.stand.want == Want::Comma {
                 if self.through != ReadThrough::Root {
                     self.judge_list();
                     self.close();
-                    return End::Closed(self.last_end);
+                    return End::Closed(self.stand.last_end);
                 }
-                let touching = self.byte(self.last_end) == Some(b',');
+                let touching = self.byte(self.stand.last_end) == Some(b',');
                 let closer = if self.in_object() { b'}' } else { b']' };
-                let rest = self.json[self.last_end..].trim_ascii_start();
+                let rest = self.json[self.stand.last_end..].trim_ascii_start();
                 let goes_on = if self.in_object() {
                     // The end may cut the next key before its colon: `"a": 1, "b`.
-                    form::early_brace(self.units(self.last_end), false).unwrap_or_else(|| {
+                    form::early_brace(self.units(self.stand.last_end), false).unwrap_or_else(|| {
                         self.touched.set(true);
                         rest.len() > 1 && !rest[1..].trim_ascii_start().is_empty()
                     })
                 } else {
-                    touching && self.item_at(self.last_end + 1)
+                    touching && self.item_at(self.stand.last_end + 1)
                 };
                 if !goes_on && rest.first() != Some(&closer) {
                     if touching && rest[1..].trim_ascii_start().is_empty() {
@@ -2324,37 +2300,37 @@ impl Recovery<'_, '_> {
                     }
                     self.judge_list();
                     self.close();
-                    return End::Closed(self.last_end);
+                    return End::Closed(self.stand.last_end);
                 }
             }
             let allowed = !self.log.stopped;
-            let within = extra && self.within.is_some();
-            let before = self.at;
+            let within = extra && self.stand.within.is_some();
+            let before = self.stand.at;
             if !within && !self.layout() {
                 return End::Cut { string: false };
             }
             // Past the comment that stopped it the clean loop gets further.
-            self.ready |= self.at > before;
+            self.stand.ready |= self.stand.at > before;
             // A comment was the last error allowed: stop here, wherever a paused read goes on.
             if allowed && self.log.stopped && self.is_settled() {
                 return End::Stopped;
             }
-            if self.at >= self.reach {
+            if self.stand.at >= self.reach {
                 return End::Paused;
             }
-            let at = self.at;
+            let at = self.stand.at;
             if extra {
                 if !within {
-                    self.began = None;
+                    self.stand.began = None;
                 }
-                self.token_at = self.began.unwrap_or(at);
+                self.token_at = self.stand.began.unwrap_or(at);
                 if let Some(room) = &mut self.room {
                     room.cut = None;
                 }
                 self.token_rests = self.touched.get();
             }
-            if self.wait == 0
-                && self.ready
+            if self.stand.wait == 0
+                && self.stand.ready
                 // Once the error budget runs out, only read enough to
                 // distinguish data from prose. A clean run could consume
                 // an arbitrary number of extra items up to the chunk edge.
@@ -2364,7 +2340,7 @@ impl Recovery<'_, '_> {
                 && (!extra || self.room.is_none() && !within)
                 && self.clean_from(self.json[at])
             {
-                self.ready = false;
+                self.stand.ready = false;
                 let written = self.vals.len();
                 let closed = if extra && self.places.is_some() {
                     self.clean_with_places()
@@ -2379,17 +2355,17 @@ impl Recovery<'_, '_> {
                 if self.decoded_to.is_some() {
                     return End::Paused;
                 }
-                self.backoff = if self.vals.len() <= written {
-                    (self.backoff * 2 + 1).min(31)
+                self.stand.backoff = if self.vals.len() <= written {
+                    (self.stand.backoff * 2 + 1).min(31)
                 } else {
                     0
                 };
-                self.wait = self.backoff;
+                self.stand.wait = self.stand.backoff;
                 if closed {
-                    if self.closed_early(self.at - 1) || self.reopen_root() {
+                    if self.closed_early(self.stand.at - 1) || self.reopen_root() {
                         continue;
                     }
-                    return End::Closed(self.at);
+                    return End::Closed(self.stand.at);
                 }
                 continue;
             }
@@ -2398,8 +2374,8 @@ impl Recovery<'_, '_> {
             if self.must_pause() {
                 return End::Paused;
             }
-            self.ready = true;
-            self.wait = self.wait.saturating_sub(1);
+            self.stand.ready = true;
+            self.stand.wait = self.stand.wait.saturating_sub(1);
             match self.json[at] {
                 _ if within => {
                     if let Read::Cut { string } = self.value() {
@@ -2417,38 +2393,38 @@ impl Recovery<'_, '_> {
                     if self.key_pending() {
                         self.drop_key();
                         // The comma joins what follows to it, as it would behind a value.
-                        self.last_end = self.json[..at].trim_ascii_end().len();
+                        self.stand.last_end = self.json[..at].trim_ascii_end().len();
                     }
-                    if self.want == Want::Comma {
+                    if self.stand.want == Want::Comma {
                         self.comma();
                     } else {
                         self.note(Repair::TrailingComma, at);
-                        self.at += 1;
+                        self.stand.at += 1;
                     }
                 }
                 b':' => self.colon(),
-                b'=' if self.want == Want::Colon => {
+                b'=' if self.stand.want == Want::Colon => {
                     self.note(Repair::MissingColon, at);
-                    self.at += 1 + usize::from(self.byte(at + 1) == Some(b'>'));
-                    self.want = Want::Value;
+                    self.stand.at += 1 + usize::from(self.byte(at + 1) == Some(b'>'));
+                    self.stand.want = Want::Value;
                 }
                 byte @ (b'}' | b']') => {
                     if self.closer(byte) {
                         if !self.reopen_root() {
-                            return End::Closed(self.at);
+                            return End::Closed(self.stand.at);
                         }
-                        self.last_end = self.at;
+                        self.stand.last_end = self.stand.at;
                     }
                 }
                 // A delimiter escaped as if it stood in a string.
                 b'\\' if self.escapes_delimiter(at) => {
                     self.note(Repair::EscapedDelimiter, at);
-                    self.at += 1;
+                    self.stand.at += 1;
                 }
                 b')' if self.in_tuple() => {
                     self.before_close();
-                    self.at += 1;
-                    self.last_end = self.at;
+                    self.stand.at += 1;
+                    self.stand.last_end = self.stand.at;
                     self.close();
                 }
                 byte => {
@@ -2462,7 +2438,7 @@ impl Recovery<'_, '_> {
                         if byte == b'"'
                             && let Some(brace) = self.key_cut_by_a_new_start()
                         {
-                            self.note_for(Repair::DroppedMember, at, self.open);
+                            self.note_for(Repair::DroppedMember, at, self.stand.open);
                             return self.end_before(brace);
                         }
                         self.key()
@@ -2470,11 +2446,11 @@ impl Recovery<'_, '_> {
                         self.value()
                     };
                     match read {
-                        Read::Done if self.at > at || self.open == NONE => {}
+                        Read::Done if self.stand.at > at || self.stand.open == NONE => {}
                         // No rule reads this byte: a stray mark between tokens.
                         Read::Done => {
-                            self.note_for(Repair::DroppedMember, at, self.open);
-                            self.at += 1;
+                            self.note_for(Repair::DroppedMember, at, self.stand.open);
+                            self.stand.at += 1;
                         }
                         Read::Cut { string } => {
                             if !extra {
@@ -2486,7 +2462,7 @@ impl Recovery<'_, '_> {
                                     return End::Stopped;
                                 }
                             }
-                            if self.passing != room::Passing::Nothing {
+                            if self.stand.passing != room::Passing::Nothing {
                                 continue;
                             }
                             #[cfg(feature = "select")]
@@ -2502,10 +2478,10 @@ impl Recovery<'_, '_> {
     }
 
     fn colon(&mut self) {
-        let at = self.at;
-        self.at += 1;
-        if self.want == Want::Colon {
-            self.want = Want::Value;
+        let at = self.stand.at;
+        self.stand.at += 1;
+        if self.stand.want == Want::Colon {
+            self.stand.want = Want::Value;
             return;
         }
         let item = self.vals.len() - 1;
@@ -2515,24 +2491,24 @@ impl Recovery<'_, '_> {
         let begun = self.picks.as_ref().is_some_and(|picks| picks.has_begun());
         #[cfg(not(feature = "select"))]
         let begun = false;
-        if self.want == Want::Comma
+        if self.stand.want == Want::Comma
             && !begun
             && !self.in_object()
             && kind_of(self.vals[item].tag) == Kind::Str
             // A comment can end in a quote while the last slot belongs
             // to a closed child. Only the token boundary identifies the item.
-            && self.json[..at].trim_ascii_end().len() == self.last_end
-            && self.json[..self.last_end].last() == Some(&b'"')
+            && self.json[..at].trim_ascii_end().len() == self.stand.last_end
+            && self.json[..self.stand.last_end].last() == Some(&b'"')
         {
             let key = self.vals[item];
             self.drop_from(item);
-            self.save(self.open);
-            self.vals[self.open].tag -= 1 << 8;
-            let parent = self.vals[self.open].payload as usize;
+            self.save(self.stand.open);
+            self.vals[self.stand.open].tag -= 1 << 8;
+            let parent = self.vals[self.stand.open].payload as usize;
             if parent != NONE && kind_of(self.vals[parent].tag) == Kind::Object {
                 self.note(Repair::UnclosedArray, at);
                 if let Some(&(key, _)) = self.places.as_ref().and_then(|places| places.get(item)) {
-                    self.last_end = match self.json.get(..key).map(<[u8]>::trim_ascii_end) {
+                    self.stand.last_end = match self.json.get(..key).map(<[u8]>::trim_ascii_end) {
                         Some(items) => items.strip_suffix(b",").unwrap_or(items).len(),
                         // The text before the key was let go.
                         None => key,
@@ -2541,12 +2517,12 @@ impl Recovery<'_, '_> {
                 self.close();
             } else {
                 self.note(Repair::MembersInArray, at);
-                self.at -= 1;
+                self.stand.at -= 1;
                 self.open(true, OTHER_CLOSER);
-                self.at += 1;
+                self.stand.at += 1;
             }
             self.vals.push(key);
-            self.want = Want::Value;
+            self.stand.want = Want::Value;
             return;
         }
         self.note(Repair::ExtraColon, at);
@@ -2557,47 +2533,47 @@ impl Recovery<'_, '_> {
         if self.key_pending() {
             self.drop_key();
         }
-        if let Some(comma) = self.comma {
-            self.note_for(Repair::TrailingComma, comma, self.open);
+        if let Some(comma) = self.stand.comma {
+            self.note_for(Repair::TrailingComma, comma, self.stand.open);
         }
     }
 
     /// Reads `}` or `]`; whether the root closed.
     fn closer(&mut self, byte: u8) -> bool {
-        let at = self.at;
-        let before = self.last_end;
+        let at = self.stand.at;
+        let before = self.stand.last_end;
         let object = self.in_object();
-        let tag = self.vals[self.open].tag;
+        let tag = self.vals[self.stand.open].tag;
         // A comma promised another item and the input ends here: nothing shows the text is whole.
-        let promised = self.comma.is_some() && self.json[at + 1..].trim_ascii().is_empty();
+        let promised = self.stand.comma.is_some() && self.json[at + 1..].trim_ascii().is_empty();
         if promised {
             self.touched.set(true);
         }
         self.before_close();
-        self.at += 1;
+        self.stand.at += 1;
         if self.is_doubled() && byte == b'}' {
-            let next = self.byte(self.at);
+            let next = self.byte(self.stand.at);
             if next.is_none() {
                 self.touched.set(true);
             }
-            self.at += usize::from(next == Some(b'}'));
+            self.stand.at += usize::from(next == Some(b'}'));
         }
-        self.last_end = self.at;
+        self.stand.last_end = self.stand.at;
         if byte == b'}' && object || byte == b']' && !object && tag & OTHER_CLOSER == 0 {
             self.close();
-            return self.open == NONE && !self.closed_early(at);
+            return self.stand.open == NONE && !self.closed_early(at);
         }
         if byte == b']' && object && tag & OTHER_CLOSER != 0 {
             self.close();
             self.close();
-            return self.open == NONE;
+            return self.stand.open == NONE;
         }
         // The closer of another container. Either the inner ones lost theirs, or this one is
         // mistyped, or it is stray: the closers left in the input decide which reading balances.
         let left = self.closers_left();
         let wanted = |tag: u64| (kind_of(tag) == Kind::Object) == (byte == b'}');
-        let (mut outer, mut levels) = (self.vals[self.open].payload as usize, 2);
-        let none = &mut self.unclosable[usize::from(byte == b'}')];
+        let (mut outer, mut levels) = (self.vals[self.stand.open].payload as usize, 2);
+        let none = &mut self.stand.unclosable[usize::from(byte == b'}')];
         while outer != NONE && !wanted(self.vals[outer].tag) {
             outer = if none.is_some_and(|known| outer <= known) {
                 NONE
@@ -2607,31 +2583,31 @@ impl Recovery<'_, '_> {
             levels += 1;
         }
         if outer == NONE {
-            *none = Some(self.open);
+            *none = Some(self.stand.open);
         }
-        if !promised && outer != NONE && self.fewer(left, self.depth as i64 - levels + 1) {
-            while self.open != outer {
+        if !promised && outer != NONE && self.fewer(left, self.stand.depth as i64 - levels + 1) {
+            while self.stand.open != outer {
                 let kind = if self.in_object() {
                     Repair::UnclosedObject
                 } else {
                     Repair::UnclosedArray
                 };
-                self.note_for(kind, at, self.open);
-                self.last_end = before;
+                self.note_for(kind, at, self.stand.open);
+                self.stand.last_end = before;
                 self.close();
             }
-            self.last_end = self.at;
+            self.stand.last_end = self.stand.at;
             self.close();
-            return self.open == NONE && !self.closed_early(at);
+            return self.stand.open == NONE && !self.closed_early(at);
         }
-        self.note_for(Repair::BracketMismatch, at, self.open);
-        if self.fewer(left, self.depth as i64) {
+        self.note_for(Repair::BracketMismatch, at, self.stand.open);
+        if self.fewer(left, self.stand.depth as i64) {
             self.close();
         } else {
-            self.want = Want::Comma;
-            self.comma = None;
+            self.stand.want = Want::Comma;
+            self.stand.comma = None;
         }
-        self.open == NONE
+        self.stand.open == NONE
     }
 
     /// The root object's `}` at `at` came early: a member follows it. Opens the root again.
@@ -2641,7 +2617,7 @@ impl Recovery<'_, '_> {
         }
         self.reopen(0);
         self.note(Repair::PrematureClose, at);
-        self.last_end = self.at;
+        self.stand.last_end = self.stand.at;
         true
     }
 
@@ -2656,17 +2632,19 @@ impl Recovery<'_, '_> {
 
     /// Whether the open container's brace was doubled.
     fn is_doubled(&self) -> bool {
-        self.doubled != 0 && self.depth <= 64 && self.doubled >> (self.depth - 1) & 1 != 0
+        self.stand.doubled != 0
+            && self.stand.depth <= 64
+            && self.stand.doubled >> (self.stand.depth - 1) & 1 != 0
     }
 
     /// Whether the clean loop can read on from the cursor, where `byte` stands.
     fn clean_from(&self, byte: u8) -> bool {
         // Inside a container it does not know, or at the top of a root without brackets, it may
         // only read a container of its own.
-        let own = self.vals[self.open].tag & (OTHER_CLOSER | KEYLESS) == 0
+        let own = self.vals[self.stand.open].tag & (OTHER_CLOSER | KEYLESS) == 0
             && !self.is_doubled()
-            && !(self.is_unbraced() && self.depth == 1);
-        own && match self.want {
+            && !(self.is_unbraced() && self.stand.depth == 1);
+        own && match self.stand.want {
             Want::Comma => matches!(byte, b',' | b'}' | b']'),
             Want::Key => matches!(byte, b'"' | b'\'' | b'_' | b'a'..=b'z' | b'A'..=b'Z'),
             Want::Value => matches!(
@@ -2699,16 +2677,20 @@ impl Recovery<'_, '_> {
     #[inline(always)]
     fn clean_held(&mut self, last_repair: Option<&mut usize>) -> Clean {
         // Among containers it does not know it reads the innermost one alone, as if a root.
-        let alone = self.flagged > 0 || self.doubled != 0 || self.is_unbraced();
+        let alone = self.stand.flagged > 0 || self.stand.doubled != 0 || self.is_unbraced();
         self.save_open();
-        let (top, parent) = (self.open, self.vals[self.open].payload);
+        let (top, parent) = (self.stand.open, self.vals[self.stand.open].payload);
         if alone {
             self.vals[top].payload = NONE as u64;
         }
         let written = self.vals.len();
         // The loop refuses the token the window's end cuts, which is then read from the input: the
         // cursor stands near that end when it is time to take in more.
-        self.hold((self.at + MAX_SHORT).min(self.json.len()).min(self.reach));
+        self.hold(
+            (self.stand.at + MAX_SHORT)
+                .min(self.json.len())
+                .min(self.reach),
+        );
         let window = self.clean_window().min(self.reach);
         if window < self.held {
             self.text[window..window + PAD].fill(0);
@@ -2717,12 +2699,12 @@ impl Recovery<'_, '_> {
         // SAFETY: `text` starts with `held` bytes of the input and `PAD` zeros, and nothing grows it
         // while the reader holds these pointers. The cursor is inside those bytes, and in front of the
         // window's end, behind which `PAD` zeros stand too.
-        let (cur, end) = unsafe { (base.add(self.at), base.add(window)) };
+        let (cur, end) = unsafe { (base.add(self.stand.at), base.add(window)) };
         // What is read to be dropped has no depth to keep to.
-        let depth_left = if self.dropping.is_some() {
+        let depth_left = if self.stand.dropping.is_some() {
             usize::MAX / 2
         } else {
-            self.max_depth.saturating_sub(self.depth)
+            self.max_depth.saturating_sub(self.stand.depth)
         };
         let mut passed = PassedComments::default();
         // What the loop repairs in passing is told afterwards or to nobody. Others who follow the read
@@ -2747,10 +2729,10 @@ impl Recovery<'_, '_> {
             },
         };
         let from = Stop {
-            at: self.at,
+            at: self.stand.at,
             open: top,
             len: reader.vals[top].tag >> 8,
-            want: self.want,
+            want: self.stand.want,
             touched: 0,
             written: 0,
             loose: if in_place { self.in_place } else { 0 },
@@ -2759,18 +2741,18 @@ impl Recovery<'_, '_> {
         let (stop, left, lone) = (reader.stop, reader.depth_left, reader.lone);
         self.blocks_from = reader.blocks_from;
         self.restore(window, self.held.min(window + PAD));
-        self.depth = self.depth + depth_left - left;
-        let before = (self.comma.take(), self.last_end);
+        self.stand.depth = self.stand.depth + depth_left - left;
+        let before = (self.stand.comma.take(), self.stand.last_end);
         if let Some(cur) = closed {
             // SAFETY: the clean loop returns a position inside the text it was given.
-            self.at = unsafe { cur.offset_from(base) } as usize;
-            self.last_end = self.at;
-            self.want = Want::Comma;
-            self.open = if alone { parent as usize } else { NONE };
+            self.stand.at = unsafe { cur.offset_from(base) } as usize;
+            self.stand.last_end = self.stand.at;
+            self.stand.want = Want::Comma;
+            self.stand.open = if alone { parent as usize } else { NONE };
             if self.kept.is_some() {
                 self.keep_source(&from, written, &passed);
             }
-            return if self.open == NONE {
+            return if self.stand.open == NONE {
                 Clean::Closed
             } else {
                 Clean::Refused
@@ -2799,9 +2781,9 @@ impl Recovery<'_, '_> {
         if stop.at == from.at {
             // It read nothing. Looking back meets the comment before the cursor, which may hide a
             // comma or end in one.
-            self.comma = before.0;
-            if self.comma.is_some() {
-                self.last_end = before.1;
+            self.stand.comma = before.0;
+            if self.stand.comma.is_some() {
+                self.stand.last_end = before.1;
             }
         }
         if self.kept.is_some() {
@@ -2809,7 +2791,7 @@ impl Recovery<'_, '_> {
         }
         // Text a setting hides ends the window earlier, and a read that pauses may take in no more.
         let more = window == self.held && window < self.reach.min(self.json.len());
-        if more && stop.touched >= window && self.json[self.at] == b'"' {
+        if more && stop.touched >= window && self.json[self.stand.at] == b'"' {
             Clean::CutByWindow
         } else {
             Clean::Refused
@@ -2822,13 +2804,13 @@ impl Recovery<'_, '_> {
     #[inline(never)]
     fn clean_with_places(&mut self) -> bool {
         let mut opened = Vec::new();
-        let mut around = self.open;
+        let mut around = self.stand.open;
         while around != NONE {
             opened.push(around);
             around = self.vals[around].payload as usize;
         }
         opened.reverse();
-        let (at, written) = (self.at, self.vals.len());
+        let (at, written) = (self.stand.at, self.vals.len());
         let closed = self.clean(None);
         let (last_end, comma) = self.note_clean_places(at, written, opened);
         #[cfg(feature = "select")]
@@ -2836,10 +2818,10 @@ impl Recovery<'_, '_> {
             // Behind its closer the root may yet turn out to be prose, and what it holds would wait
             // for that. So the parts leave first, and the closer is read by itself.
             self.reopen(0);
-            self.at -= 1;
-            (self.last_end, self.comma) = (last_end, comma);
+            self.stand.at -= 1;
+            (self.stand.last_end, self.stand.comma) = (last_end, comma);
             if comma.is_some() {
-                self.want = if self.in_object() {
+                self.stand.want = if self.in_object() {
                     Want::Key
                 } else {
                     Want::Value
@@ -2858,23 +2840,23 @@ impl Recovery<'_, '_> {
     fn keep_source(&mut self, from: &Stop, written: usize, passed: &PassedComments) {
         let mut part = KeptPart::from(from.at, written, from.open, from.want == Want::Comma);
         // A key still without its value may yet be dropped, its comma with it.
-        let key = self.open != NONE && self.key_pending();
-        part.to = self.last_end;
+        let key = self.stand.open != NONE && self.key_pending();
+        part.to = self.stand.last_end;
         if key {
-            part.to = passed.token_end(self.json, self.key_at);
+            part.to = passed.token_end(self.json, self.stand.key_at);
             if self.json[..part.to].last() == Some(&b',') {
                 part.to = passed.token_end(self.json, part.to - 1);
             }
         }
         part.values = self.vals.len() - usize::from(key);
-        let mut around = self.open;
+        let mut around = self.stand.open;
         while around != NONE && around >= written {
             around = self.vals[around].payload as usize;
         }
         part.around = around;
-        let filled = self.open == NONE || self.vals[self.open].tag >> 8 > 0;
+        let filled = self.stand.open == NONE || self.vals[self.stand.open].tag >> 8 > 0;
         part.separator = filled.then_some(b',');
-        let (vals, mut inner) = (&self.vals, self.open);
+        let (vals, mut inner) = (&self.vals, self.stand.open);
         let opened = core::iter::from_fn(|| {
             let at = inner;
             (at != around).then(|| {
@@ -2902,10 +2884,10 @@ impl Recovery<'_, '_> {
 
     /// Takes over where the clean loop stopped, having found `written` values.
     fn stopped(&mut self, stop: &Stop, passed: &PassedComments, written: usize) {
-        self.open = stop.open;
-        self.want = stop.want;
-        self.at = stop.at;
-        let tag = &mut self.vals[self.open].tag;
+        self.stand.open = stop.open;
+        self.stand.want = stop.want;
+        self.stand.at = stop.at;
+        let tag = &mut self.vals[self.stand.open].tag;
         *tag = stop.len << 8 | *tag & 0xff;
         if self.decoded_to.is_some() {
             self.unclosed_to = stop.touched;
@@ -2917,15 +2899,15 @@ impl Recovery<'_, '_> {
             self.unclosed_to = stop.touched;
         }
         let json = self.json;
-        self.last_end = passed.token_end(json, self.at);
-        let before = &json[..self.last_end];
+        self.stand.last_end = passed.token_end(json, self.stand.at);
+        let before = &json[..self.stand.last_end];
         // What follows a string decides where it ended, and what follows a word or number whether
         // it was one: such a token is read again here. One recovery had read itself stays.
-        let scalar = self.want == Want::Comma && !matches!(before.last(), Some(b'}' | b']'));
-        if self.vals.len() > written && (scalar || self.want == Want::Colon) {
+        let scalar = self.stand.want == Want::Comma && !matches!(before.last(), Some(b'}' | b']'));
+        if self.vals.len() > written && (scalar || self.stand.want == Want::Colon) {
             let Val { tag, payload } = self.vals[self.vals.len() - 1];
             let (from, len) = (payload as usize, (tag >> 8) as usize);
-            self.at = match kind_of(tag) {
+            self.stand.at = match kind_of(tag) {
                 Kind::Str => {
                     if from + len + 1 != before.len() {
                         self.restore(from, before.len());
@@ -2938,13 +2920,13 @@ impl Recovery<'_, '_> {
             };
             self.drop_from(self.vals.len() - 1);
             if scalar {
-                self.save(self.open);
-                self.vals[self.open].tag -= 1 << 8;
-                self.want = Want::Value;
+                self.save(self.stand.open);
+                self.vals[self.stand.open].tag -= 1 << 8;
+                self.stand.want = Want::Value;
             } else {
-                self.want = Want::Key;
+                self.stand.want = Want::Key;
             }
-            self.last_end = passed.token_end(json, self.at);
+            self.stand.last_end = passed.token_end(json, self.stand.at);
         }
         if self.key_pending() {
             // The text of a key from before may have been let go, and where it stood is known.
@@ -2952,11 +2934,13 @@ impl Recovery<'_, '_> {
                 return;
             }
             let text = self.vals[self.vals.len() - 1].payload as usize;
-            self.key_at = text - usize::from(matches!(json[text - 1], b'"' | b'\''));
-        } else if self.want != Want::Comma && json[..self.last_end].last() == Some(&b',') {
-            let comma = self.last_end - 1;
-            self.comma = Some(comma);
-            self.last_end = passed.token_end(json, comma);
+            self.stand.key_at = text - usize::from(matches!(json[text - 1], b'"' | b'\''));
+        } else if self.stand.want != Want::Comma
+            && json[..self.stand.last_end].last() == Some(&b',')
+        {
+            let comma = self.stand.last_end - 1;
+            self.stand.comma = Some(comma);
+            self.stand.last_end = passed.token_end(json, comma);
         }
     }
 
@@ -2969,52 +2953,52 @@ impl Recovery<'_, '_> {
 
     /// Whether a comma, a key and its colon follow the cursor.
     fn member_follows(&self) -> bool {
-        let rest = self.json[self.at..].trim_ascii_start();
+        let rest = self.json[self.stand.at..].trim_ascii_start();
         form::early_brace(self.units(self.json.len() - rest.len()), true) == Some(true)
     }
 
     /// Whether how the value was read rests on where the text ends, a list or object without
     /// brackets included: a comma may yet join its next item.
     pub(super) fn looked_past_the_text(&self) -> bool {
-        self.at_the_end || self.is_unbraced()
+        self.stand.at_the_end || self.is_unbraced()
     }
 
     /// Closers minus openers after the cursor, strings left out.
     fn closers_left(&mut self) -> i64 {
-        self.at_the_end = true;
+        self.stand.at_the_end = true;
         if let Some(left) = self.closers_so_far() {
             return left;
         }
         self.touched.set(true);
         let left = match self.rest {
-            Some((from, net)) if from <= self.at => {
+            Some((from, net)) if from <= self.stand.at => {
                 let mut passed = Closers::from(from);
-                passed.count_on(&self.json[..self.at]);
+                passed.count_on(&self.json[..self.stand.at]);
                 net - passed.net
             }
             _ => self.count_closers().net,
         };
-        self.rest = Some((self.at, left));
+        self.rest = Some((self.stand.at, left));
         left
     }
 
     /// The closers from the cursor to the end of the text, or what a value before this one counted.
     fn count_closers(&mut self) -> Closers {
         if let Some(ahead) = &mut self.ahead
-            && ahead.go_on(self.json, self.at)
+            && ahead.go_on(self.json, self.stand.at)
             && let Some(left) = ahead.left(self.json)
         {
             return left;
         }
-        let mut closers = Closers::from(self.at);
+        let mut closers = Closers::from(self.stand.at);
         closers.count_on(self.json);
-        self.ahead = Some(Box::new(ClosersAhead::new(self.at, closers)));
+        self.ahead = Some(Box::new(ClosersAhead::new(self.stand.at, closers)));
         closers
     }
 
     /// An opener where a key belongs. `Some`: it starts another root, so this one ends before it.
     fn keyless(&mut self, byte: u8) -> Option<End> {
-        let at = self.at;
+        let at = self.stand.at;
         let before = self.json[..at].trim_ascii_end();
         // `{"rows":[[1,2]], [3,4]]}`: the rows' own `]` came early.
         if byte == b'['
@@ -3024,21 +3008,21 @@ impl Recovery<'_, '_> {
         {
             self.note(Repair::PrematureClose, early.len() - 1);
             self.reopen(rows);
-            self.want = Want::Value;
+            self.stand.want = Want::Value;
             return None;
         }
-        let parent = self.vals[self.open].payload as usize;
+        let parent = self.vals[self.stand.open].payload as usize;
         // `[{{"a":1}}]`, as a prompt template spells one object. A root is judged apart (`{{name}}`).
         if byte == b'{'
             && parent != NONE
-            && self.vals[self.open].tag >> 8 == 0
-            && self.depth <= 64
+            && self.vals[self.stand.open].tag >> 8 == 0
+            && self.stand.depth <= 64
             && self.json[at - 1] == b'{'
             && self.holds_members(at + 1)
         {
-            self.note_for(Repair::DroppedMember, at, self.open);
-            self.doubled |= 1 << (self.depth - 1);
-            self.at += 1;
+            self.note_for(Repair::DroppedMember, at, self.stand.open);
+            self.stand.doubled |= 1 << (self.stand.depth - 1);
+            self.stand.at += 1;
             return None;
         }
         let in_array = parent != NONE && kind_of(self.vals[parent].tag) == Kind::Array;
@@ -3055,7 +3039,7 @@ impl Recovery<'_, '_> {
             if byte == b'{' && self.starts_again(at) {
                 return Some(self.end_before(at));
             }
-            self.note_for(Repair::DroppedMember, at, self.open);
+            self.note_for(Repair::DroppedMember, at, self.stand.open);
             self.open(byte == b'{', KEYLESS);
             return None;
         }
@@ -3063,17 +3047,17 @@ impl Recovery<'_, '_> {
         // The object lost its `}`: the opener is the next item of the array around it, or a new root.
         // A comma already consumed before that opener separates array items.
         // Looking it up at last_end loses it when layout follows the last value.
-        let separated = in_array && self.comma.take().is_some();
+        let separated = in_array && self.stand.comma.take().is_some();
         self.before_close();
         loop {
-            self.note_for(Repair::UnclosedObject, at, self.open);
+            self.note_for(Repair::UnclosedObject, at, self.stand.open);
             self.close();
-            if self.open == NONE {
-                return Some(End::Closed(self.last_end));
+            if self.stand.open == NONE {
+                return Some(End::Closed(self.stand.last_end));
             }
             if !self.in_object() {
                 if separated {
-                    self.want = Want::Value;
+                    self.stand.want = Want::Value;
                 }
                 return None;
             }
@@ -3105,7 +3089,7 @@ impl Recovery<'_, '_> {
     /// seems to close (`{"id":1,"na{"id":1,"name":2}`): the text broke off in it. One that holds a colon
     /// lost no more than its closing quote.
     fn key_cut_by_a_new_start(&self) -> Option<usize> {
-        let from = self.at + 1;
+        let from = self.stand.at + 1;
         let quote = from + self.json[from..].iter().position(|&b| b == b'"')?;
         let cut = self.json[from..quote].trim_ascii_end();
         let key = cut.strip_suffix(b"{")?;
@@ -3116,13 +3100,13 @@ impl Recovery<'_, '_> {
     /// Closes all that is open before `at`, where the next root begins.
     fn end_before(&mut self, at: usize) -> End {
         self.before_close();
-        while self.open != NONE {
+        while self.stand.open != NONE {
             let lost = if self.in_object() {
                 Repair::UnclosedObject
             } else {
                 Repair::UnclosedArray
             };
-            self.note_for(lost, at, self.open);
+            self.note_for(lost, at, self.stand.open);
             self.close();
         }
         End::Closed(at)
@@ -3134,16 +3118,16 @@ impl Recovery<'_, '_> {
         if self.options.on_dangerous_key != crate::AzaJsonDangerousKeyPolicy::Drop {
             return false;
         }
-        let mut key = self.open + 1;
+        let mut key = self.stand.open + 1;
         while key < self.vals.len() && self.options.is_dangerous_bytes(self.bytes_of(key)) {
             key = self.after(key + 1);
         }
-        key > self.open + 1 && key >= self.vals.len()
+        key > self.stand.open + 1 && key >= self.vals.len()
     }
 
     /// The last member's value when it is an array whose last item is an array.
     fn last_row_list(&mut self) -> Option<usize> {
-        let object = self.open;
+        let object = self.stand.open;
         let members = self.vals[object].tag >> 8;
         // Values hold no link to the one before, so the last is found by walking from the first,
         // or from where the last walk in this object ended.
@@ -3152,6 +3136,7 @@ impl Recovery<'_, '_> {
             before.map_or(0, |before| before.1)
         };
         let mut walk = self
+            .stand
             .rows
             .filter(|walk| walk.object == object && walk.member <= members)
             .unwrap_or(RowWalk {
@@ -3179,7 +3164,7 @@ impl Recovery<'_, '_> {
             walk.row = self.after(walk.row);
             walk.item += self.items_at(walk.row);
         }
-        self.rows = Some(walk);
+        self.stand.rows = Some(walk);
         // An item let go was no list, else its husk would stand here.
         let item = (walk.item == tag >> 8 && walk.row < self.after(list)).then_some(walk.row)?;
         #[cfg(feature = "select")]
@@ -3198,13 +3183,13 @@ impl Recovery<'_, '_> {
     }
 
     fn missing_comma(&mut self) {
-        if self.want == Want::Comma {
-            self.note(Repair::MissingComma, self.at);
+        if self.stand.want == Want::Comma {
+            self.note(Repair::MissingComma, self.stand.at);
         }
     }
 
     fn key(&mut self) -> Read {
-        let at = self.at;
+        let at = self.stand.at;
         self.missing_comma();
         if let Some(read) = self.quoted(true) {
             self.write_key(at, read.value, read.end);
@@ -3229,21 +3214,21 @@ impl Recovery<'_, '_> {
 
     fn write_key(&mut self, at: usize, value: Val, end: usize) {
         self.vals.push(value);
-        self.key_at = at;
-        self.at = end;
-        self.want = Want::Colon;
-        self.comma = None;
+        self.stand.key_at = at;
+        self.stand.at = end;
+        self.stand.want = Want::Colon;
+        self.stand.comma = None;
         if self.json.get(end) == Some(&b':') {
-            self.at += 1;
-            self.want = Want::Value;
+            self.stand.at += 1;
+            self.stand.want = Want::Value;
         }
     }
 
     fn value(&mut self) -> Read {
-        let at = self.at;
+        let at = self.stand.at;
         let byte = self.json[at];
         let object = self.in_object();
-        if byte.is_ascii_digit() && self.within.is_none() {
+        if byte.is_ascii_digit() && self.stand.within.is_none() {
             self.expected();
             return self.scalar();
         }
@@ -3267,7 +3252,7 @@ impl Recovery<'_, '_> {
             }
             self.expected();
             self.vals.push(read.value);
-            self.at = read.end;
+            self.stand.at = read.end;
             self.placed();
             return if read.cut {
                 Read::Cut { string: true }
@@ -3276,7 +3261,7 @@ impl Recovery<'_, '_> {
             };
         }
         #[cfg(feature = "select")]
-        if self.within == Some(WORD) {
+        if self.stand.within == Some(WORD) {
             return self.rest_of_word();
         }
         self.expected();
@@ -3300,35 +3285,35 @@ impl Recovery<'_, '_> {
             && self.separates(at + 3, false).is_some()
         {
             self.note(Repair::EllipsisRemoved, at);
-            self.at += 3;
+            self.stand.at += 3;
             if object {
                 self.drop_key();
             }
-            self.want = Want::Comma;
+            self.stand.want = Want::Comma;
             return Read::Done;
         }
         if (byte.is_ascii_uppercase() || byte == b'n')
             && let Some(prefix @ 1..) = form::wrapper_call(self.units(at), true)
         {
             self.note(Repair::WrapperCall, at);
-            self.at += prefix;
-            self.token_at = self.at;
+            self.stand.at += prefix;
+            self.token_at = self.stand.at;
             self.call = true;
             let quoted = self.quoted(false);
             self.call = false;
             if let Some(read) = quoted {
                 self.vals.push(read.value);
-                self.at = read.end;
+                self.stand.at = read.end;
                 self.placed();
             } else {
                 self.scalar();
             }
             self.note_places();
-            while self.byte(self.at).is_some_and(|b| b != b')') {
-                self.at += 1;
+            while self.byte(self.stand.at).is_some_and(|b| b != b')') {
+                self.stand.at += 1;
             }
-            self.at = (self.at + 1).min(self.json.len());
-            self.last_end = self.at;
+            self.stand.at = (self.stand.at + 1).min(self.json.len());
+            self.stand.last_end = self.stand.at;
             return Read::Done;
         }
         self.scalar()
@@ -3336,8 +3321,8 @@ impl Recovery<'_, '_> {
 
     /// A value starts where a colon or comma was expected.
     fn expected(&mut self) {
-        if self.want == Want::Colon {
-            self.note(Repair::MissingColon, self.at);
+        if self.stand.want == Want::Colon {
+            self.note(Repair::MissingColon, self.stand.at);
         }
         self.missing_comma();
     }
@@ -3345,9 +3330,9 @@ impl Recovery<'_, '_> {
     /// A number, literal or bare word at the cursor.
     fn scalar(&mut self) -> Read {
         // What arrives next may go on with it: `1` of `12`, `tr` of `true`.
-        if self.arriving() && !self.json[self.at..].iter().any(ends_token) {
+        if self.arriving() && !self.json[self.stand.at..].iter().any(ends_token) {
             self.touched.set(true);
-            let begun = crate::scalars::cut_literal(&self.json[self.at..], true);
+            let begun = crate::scalars::cut_literal(&self.json[self.stand.at..], true);
             if !self.stops() || self.number_starts() || !matches!(begun, crate::scalars::Cut::Text)
             {
                 self.arrives();
@@ -3355,7 +3340,7 @@ impl Recovery<'_, '_> {
             }
         }
         if let Some(end) = self.number() {
-            self.at = end;
+            self.stand.at = end;
             self.placed();
             return Read::Done;
         }
@@ -3365,18 +3350,18 @@ impl Recovery<'_, '_> {
     fn write_number(&mut self, end: usize) {
         self.hold(end);
         self.vals.push(Val {
-            tag: ((end - self.at) as u64) << 8 | Kind::Number as u64,
-            payload: self.at as u64,
+            tag: ((end - self.stand.at) as u64) << 8 | Kind::Number as u64,
+            payload: self.stand.at as u64,
         });
     }
 
     fn number_starts(&self) -> bool {
-        matches!(self.json[self.at], b'0'..=b'9' | b'-' | b'+' | b'.')
+        matches!(self.json[self.stand.at], b'0'..=b'9' | b'-' | b'+' | b'.')
     }
 
     /// Where the token at the cursor ends, spelled with what numbers in any language are made of.
     fn number_token(&self) -> Option<usize> {
-        let at = self.at;
+        let at = self.stand.at;
         let get = |i: usize| self.byte(i).map_or(0, u32::from);
         let end = crate::number::token_end(self.json.len(), at, get);
         let follower = self.byte(end).map(u32::from);
@@ -3392,7 +3377,7 @@ impl Recovery<'_, '_> {
 
     /// Writes the number at the cursor and returns its end; `None` when a word stands there.
     fn number(&mut self) -> Option<usize> {
-        let at = self.at;
+        let at = self.stand.at;
         if !self.number_starts() {
             return None;
         }
@@ -3414,7 +3399,7 @@ impl Recovery<'_, '_> {
         }
         let (digits, mut kinds) = crate::number::normalized(raw)?;
         let as_text = crate::number::leading_zero_as_text(&mut kinds, self.switches);
-        if as_text && self.open == NONE {
+        if as_text && self.stand.open == NONE {
             kinds[2] = Some(Repair::UnquotedRootString);
         }
         for kind in kinds.into_iter().flatten() {
@@ -3423,7 +3408,7 @@ impl Recovery<'_, '_> {
         if as_text {
             let value = self.source_text(at, end);
             self.vals.push(value);
-            self.cut_word = end == self.json.len();
+            self.stand.cut_word = end == self.json.len();
             return Some(end);
         }
         let start = self.spell_number(end, digits.as_bytes());
@@ -3438,7 +3423,7 @@ impl Recovery<'_, '_> {
     /// place in the text where it fits: what stands behind the text has to move whenever more of the
     /// text arrives, for each number and at each view, and a value that has any does not grow in place.
     fn spell_number(&mut self, end: usize, digits: &[u8]) -> usize {
-        let at = self.at;
+        let at = self.stand.at;
         // A leading point needs a byte more. The one before belongs to no value, and
         // a number that ends there then reads as a longer one, which its length tells.
         let from = match (end - at).checked_sub(digits.len()) {
@@ -3495,9 +3480,13 @@ impl Recovery<'_, '_> {
     /// Lists that [`Self::clean_text`] changed the string at the cursor, `text[from..end]` now.
     fn note_cleaned(&mut self, from: usize, end: usize) {
         if self.logging {
-            self.keep(AzaJsonRepairKind::UnsafeText, self.at, self.vals.len());
+            self.keep(
+                AzaJsonRepairKind::UnsafeText,
+                self.stand.at,
+                self.vals.len(),
+            );
             // The path of a key ends in it.
-            let named = (self.in_object() && self.want == Want::Key).then(|| {
+            let named = (self.in_object() && self.stand.want == Want::Key).then(|| {
                 Step::Key(crate::AzaJsonString::from_wtf8(
                     self.text[from..end].to_vec().into(),
                 ))
@@ -3516,9 +3505,9 @@ impl Recovery<'_, '_> {
     fn clean_window(&mut self) -> usize {
         #[cfg(feature = "safe-text")]
         if self.options.safe_text {
-            if !self.plain_within.contains(&self.at) {
-                self.plain_within =
-                    self.at..self.at + crate::chars::plain_to(&self.json[self.at..]);
+            if !self.plain_within.contains(&self.stand.at) {
+                self.plain_within = self.stand.at
+                    ..self.stand.at + crate::chars::plain_to(&self.json[self.stand.at..]);
             }
             return self.held.min(self.plain_within.end);
         }
@@ -3561,7 +3550,7 @@ impl Recovery<'_, '_> {
     /// to the end of its line or member, and over a call's balanced arguments.
     fn word_end(&self, key: bool) -> usize {
         let json = self.json;
-        let mut end = self.at;
+        let mut end = self.stand.at;
         if key {
             // An identifier before its colon: the usual unquoted key.
             end += json[end..]
@@ -3579,10 +3568,10 @@ impl Recovery<'_, '_> {
                 b' ' | b'\t' | b':' | b'=' => key,
                 b')' => tuple,
                 b'/' => {
-                    end > self.at
+                    end > self.stand.at
                         && matches!(self.byte(end + 1), Some(b'/' | b'*'))
-                        && (Self::space_before(&json[self.at..end]) > 0
-                            || matches!(&json[self.at..end], b"true" | b"false" | b"null"))
+                        && (Self::space_before(&json[self.stand.at..end]) > 0
+                            || matches!(&json[self.stand.at..end], b"true" | b"false" | b"null"))
                 }
                 // A stray escape before punctuation belongs to neither.
                 b'\\' => self.byte(end + 1).is_some_and(|n| {
@@ -3608,7 +3597,7 @@ impl Recovery<'_, '_> {
                 _ => depth,
             })
         };
-        let mut depth = parens(&json[self.at..end]);
+        let mut depth = parens(&json[self.stand.at..end]);
         let mut i = end;
         while depth > 0 && i < json.len() && !matches!(json[i], b'\n' | b'\r') {
             depth += parens(&json[i..=i]);
@@ -3642,7 +3631,7 @@ impl Recovery<'_, '_> {
     /// A word where a value belongs: a literal in any spelling, else unquoted text.
     fn word(&mut self) -> Read {
         let json = self.json;
-        let at = self.at;
+        let at = self.stand.at;
         let mut end = self.word_end(false);
         let touches_end = end == json.len();
         if touches_end && self.arriving() && !self.stops() {
@@ -3704,7 +3693,7 @@ impl Recovery<'_, '_> {
         let mut read = None;
         // A bare root can keep even an unfinished word as text. Complete
         // literals retain their type with or without trailing layout.
-        let any = self.open == NONE && self.switches.allows(Repair::UnquotedRootString);
+        let any = self.stand.open == NONE && self.switches.allows(Repair::UnquotedRootString);
         if cut && !any && !spaced {
             // The end may have cut a number or literal: undecided, it holds no value yet.
             if partial_json_repair_kernels::utf8_text(word).is_some_and(crate::number::unfinished) {
@@ -3714,7 +3703,7 @@ impl Recovery<'_, '_> {
                 crate::scalars::Cut::Undecided => return Read::Cut { string: false },
                 // Nothing around a lone `tru` says that it is a value.
                 crate::scalars::Cut::Value(_)
-                    if self.open == NONE && crate::scalars::literal_of(word).is_none() =>
+                    if self.stand.open == NONE && crate::scalars::literal_of(word).is_none() =>
                 {
                     return Read::Cut { string: false };
                 }
@@ -3734,13 +3723,13 @@ impl Recovery<'_, '_> {
         }
         // The space after the word is layout, read and judged as such.
         if let Some(read) = read {
-            self.at = to;
+            self.stand.at = to;
             self.write_literal(read.value);
         } else {
             if !refused {
                 // `1.2.3` is a number no language spells, not a word.
                 let number = self.number_starts() && self.number_token() == Some(to);
-                let kind = if self.open == NONE {
+                let kind = if self.stand.open == NONE {
                     // Words with nothing around them are prose, not a value to refuse.
                     if !any && !self.fenced {
                         return Read::Cut { string: false };
@@ -3768,10 +3757,10 @@ impl Recovery<'_, '_> {
             return Read::Cut { string: false };
         }
         let mut to = end;
-        while let n @ 1.. = Self::space_before(&self.json[self.at..to]) {
+        while let n @ 1.. = Self::space_before(&self.json[self.stand.at..to]) {
             to -= n;
         }
-        self.within = None;
+        self.stand.within = None;
         self.write_word(to, end);
         self.placed();
         Read::Done
@@ -3799,11 +3788,11 @@ impl Recovery<'_, '_> {
         if key {
             self.forget(self.vals.len() - 1);
             self.drop_from(self.vals.len() - 1);
-        } else if self.dropping.is_none() && self.open != NONE && !self.in_object() {
+        } else if self.stand.dropping.is_none() && self.stand.open != NONE && !self.in_object() {
             path.pop();
         }
-        let open = self.open != NONE;
-        while self.open != NONE {
+        let open = self.stand.open != NONE;
+        while self.stand.open != NONE {
             self.close();
         }
         let stopped = self.room.as_mut().and_then(|room| room.stopped.take());
@@ -3822,7 +3811,8 @@ impl Recovery<'_, '_> {
     fn finish_cut(&mut self, string: bool) -> Option<AzaJsonCut> {
         let json = self.json.trim_ascii_end();
         // An object or list the source never bracketed is whole after a finished member.
-        if self.is_unbraced() && self.depth == 1 && !string && self.want == Want::Comma {
+        if self.is_unbraced() && self.stand.depth == 1 && !string && self.stand.want == Want::Comma
+        {
             self.close();
             return None;
         }
@@ -3831,14 +3821,14 @@ impl Recovery<'_, '_> {
             self.drop_key();
         }
         // A string the end cut took the layout there into its text.
-        self.last_end = if string { self.json.len() } else { json.len() };
-        while self.open != NONE {
+        self.stand.last_end = if string { self.json.len() } else { json.len() };
+        while self.stand.open != NONE {
             let kind = if self.in_object() {
                 Repair::UnclosedObject
             } else {
                 Repair::UnclosedArray
             };
-            self.note_for(kind, json.len(), self.open);
+            self.note_for(kind, json.len(), self.stand.open);
             self.close();
         }
         Some(cut)
@@ -3846,10 +3836,10 @@ impl Recovery<'_, '_> {
 
     /// The last value of the innermost open container and the step naming it.
     fn last_item(&self) -> Option<(Step<'static>, usize)> {
-        if self.open == NONE {
+        if self.stand.open == NONE {
             return None;
         }
-        let tag = self.vals[self.open].tag;
+        let tag = self.vals[self.stand.open].tag;
         let count = (tag >> 8) as usize;
         let last = self.vals.len() - 1;
         if count == 0 {
@@ -3880,7 +3870,7 @@ impl Recovery<'_, '_> {
         }
         let mut path = self.path();
         // Inside what is dropped for standing too deep the path names the container around it.
-        if self.dropping.is_some() {
+        if self.stand.dropping.is_some() {
             return AzaJsonCut {
                 path,
                 kind: K::Between,
@@ -3888,9 +3878,9 @@ impl Recovery<'_, '_> {
             };
         }
         // A key the end cut names nothing: the rest of its name is unknown.
-        if string && self.want == Want::Colon {
+        if string && self.stand.want == Want::Colon {
             path.pop();
-            let source = &self.json[self.key_at.min(self.json.len())..];
+            let source = &self.json[self.stand.key_at.min(self.json.len())..];
             let mut text = String::new();
             if let Some(quote @ (b'"' | b'\'')) = source.first() {
                 text.push(char::from(*quote));
@@ -3906,7 +3896,7 @@ impl Recovery<'_, '_> {
         // An unquoted key at the end may go on: it names nothing yet either.
         if !string
             && self.arriving()
-            && self.want == Want::Colon
+            && self.stand.want == Want::Colon
             && self
                 .vals
                 .last()
@@ -3921,7 +3911,7 @@ impl Recovery<'_, '_> {
         }
         // The word the end cut, read from the bytes there: no value may hold it.
         // One still arriving starts at the cursor and may hold spaces: `word wo`.
-        let arrives = json.get(self.at..).filter(|rest| {
+        let arrives = json.get(self.stand.at..).filter(|rest| {
             self.arriving()
                 && rest
                     .first()
@@ -3931,7 +3921,7 @@ impl Recovery<'_, '_> {
             0
         } else if let Some(rest) = arrives {
             rest.len()
-        } else if self.arriving() && self.at >= json.len() {
+        } else if self.arriving() && self.stand.at >= json.len() {
             // It was read, so it stands in the value: `[1 `.
             0
         } else {
@@ -3959,19 +3949,19 @@ impl Recovery<'_, '_> {
                 path,
                 kind: K::Missing,
                 // A key without its colon is named by the path; its value may have begun.
-                text: text().filter(|_| self.want == Want::Value || arrives.is_some()),
+                text: text().filter(|_| self.stand.want == Want::Value || arrives.is_some()),
             };
         }
         // `path` names the next item; every other kind names the container or its last item.
-        let array = self.open != NONE && !self.in_object();
+        let array = self.stand.open != NONE && !self.in_object();
         let item = self.last_item();
         // Text may still follow a closing quote and take it into the string.
         let closed = self.arriving()
-            && self.want == Want::Comma
-            && self.last_end == json.len()
+            && self.stand.want == Want::Comma
+            && self.stand.last_end == json.len()
             && json.last().is_some_and(|b| matches!(b, b'"' | b'\''))
             && matches!(&item, Some((_, at)) if kind_of(self.vals[*at].tag) == Kind::Str);
-        if (self.cut_word || closed)
+        if (self.stand.cut_word || closed)
             && let Some((step, _)) = item
         {
             if array {
@@ -4023,7 +4013,7 @@ impl Recovery<'_, '_> {
             path.pop();
         }
         let last = item.as_ref().map_or_else(
-            || (self.open == NONE).then(|| kind_of(self.vals[0].tag)),
+            || (self.stand.open == NONE).then(|| kind_of(self.vals[0].tag)),
             |&(_, at)| Some(kind_of(self.vals[at].tag)),
         );
         let kind = match last {

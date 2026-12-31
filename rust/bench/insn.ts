@@ -32,7 +32,15 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { originOf, subjectOf } from "../../bench/prior-art/inspection-scope";
 import { buildVariant, instructionJobs, plain, rustBench } from "./jobs";
 import { bindingsAt, leanBindings, compareBinding, historicalBindings } from "./profile-bindings";
-import { checkSchedule, CRATES, each, featureRows, NATIVE_CRATES, uncovered } from "./rival-matrix";
+import {
+  checkSchedule,
+  CRATES,
+  doesLess,
+  each,
+  featureRows,
+  NATIVE_CRATES,
+  uncovered,
+} from "./rival-matrix";
 import { $ } from "bun";
 
 import { benchFiles, json5Repairs, nativeSources } from "./bench-files";
@@ -3099,9 +3107,9 @@ try {
     `Overlapping flags · rival disagreement ${table.filter((r) => r.conflict).length} · revision comparison void ${table.filter((r) => r.changed).length} · incomplete root skip ${table.filter((r) => r.current.wholeSkip === false).length} · invalid or undercut models ${brokenModels.length}`,
   );
   if (compare) {
-    const cheaper = cheaperPeers(table);
+    const cheaper = cheaperPeers(table, doesLess);
     console.log(
-      `\nA RIVAL COSTS LESS (${cheaper.length} of ${table.length}), the widest gap first. A reason beside one says what is not shown yet: check that it does the same work, then start from its design.`,
+      `\nA RIVAL COSTS LESS (${new Set(cheaper.map(({ spec }) => spec)).size} of ${table.length}), the widest gap first. One that does less is no target. Any other reason says what is not shown yet: check that it does the same work, then start from its design.`,
     );
     for (const { spec, times, name, reason } of cheaper)
       console.log(

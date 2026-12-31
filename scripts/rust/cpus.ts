@@ -115,6 +115,8 @@ const CALLS = [
   "ours-view:poet@16",
   "ours-texts:twitter",
   "ours-last:twitter",
+  // One member of each record: what helps a walk through a short text took this a fiftieth more.
+  "path=statuses.*.user.name:twitter",
   "ours-last-parse:twitter",
   "ours-write:twitter",
   // Into a value read before: one path, then a thousand records by place and by name.

@@ -601,6 +601,14 @@ test("a rival that costs less is named, and why it is no proof yet", () => {
     ["ours-a:x", 1.5, "b-a:x"],
   ]);
   expect(named[0]?.reason).toBe("same delivery not established");
+  // A rival known to do less stays in view and never hides one that does the same work.
+  const lesser = (_: string, name: string) => (name === "b-a:x" ? "keeps less" : undefined);
+  const told = cheaperPeers(rows as unknown as Parameters<typeof cheaperPeers>[0], lesser);
+  expect(told.map(({ name, times, reason }) => [name, times, reason])).toEqual([
+    ["b-c:x", 7, "same delivery not established"],
+    ["b-a:x", 1.5, "does less: keeps less"],
+    ["c-a:x", 1.2, "same delivery not established"],
+  ]);
 });
 
 test("the least of many batches is one call's cost, and half of it is none", () => {

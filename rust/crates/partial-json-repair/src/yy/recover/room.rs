@@ -231,19 +231,19 @@ impl Recovery<'_, '_> {
         for at in first..self.vals.len() {
             room.costs.push(room.used);
             // What is read only to be dropped takes nothing.
-            if self.dropping.is_none_or(|dropping| at < dropping) {
+            if self.stand.dropping.is_none_or(|dropping| at < dropping) {
                 // A string is no value yet while it arrives.
                 let begun = cut && self.arriving();
                 room.used += self.cost(at, key == Some(at), begun);
             }
         }
         let read = first < self.vals.len();
-        let passed = core::mem::take(&mut room.passed) || self.within.is_some();
+        let passed = core::mem::take(&mut room.passed) || self.stand.within.is_some();
         #[cfg(feature = "select")]
         let passed = passed
             && self.counts(self.vals.len() - 1, key.is_some())
             && !self.text_leaves(self.token_at);
-        let over = read && self.dropping.is_none() && (room.used > room.limit || passed);
+        let over = read && self.stand.dropping.is_none() && (room.used > room.limit || passed);
         let left = room
             .limit
             .saturating_sub(room.costs.last().copied().unwrap_or(0));
@@ -263,14 +263,14 @@ impl Recovery<'_, '_> {
         let last = self.vals.len() - 1;
         let tag = self.vals[last].tag;
         let at = self.token_at;
-        let opened = self.open == last;
+        let opened = self.stand.open == last;
         let path = self.take_last();
         #[cfg(feature = "select")]
         self.passes_item();
         // A scalar may have consumed its comma before it was charged.
         // The limit still belongs to it, but the cursor has moved on.
         if !opened
-            && self.comma.is_none()
+            && self.stand.comma.is_none()
             && let Some(room) = &mut self.room
         {
             room.cut = Some(path.clone());
@@ -281,7 +281,7 @@ impl Recovery<'_, '_> {
             let object = kind_of(tag) == Kind::Object;
             let flags = tag & OTHER_CLOSER;
             if flags == 0 || !object {
-                self.at -= 1;
+                self.stand.at -= 1;
             }
             self.open(object, flags | KEYLESS);
         }
@@ -294,19 +294,19 @@ impl Recovery<'_, '_> {
     fn take_last(&mut self) -> AzaJsonSourcePath<'static> {
         let last = self.vals.len() - 1;
         let Val { tag, payload } = self.vals[last];
-        if self.open == last {
-            (self.open, self.want) = (payload as usize, Want::Comma);
-            self.depth -= 1;
-            self.flagged -= usize::from(tag & OTHER_CLOSER != 0);
+        if self.stand.open == last {
+            (self.stand.open, self.stand.want) = (payload as usize, Want::Comma);
+            self.stand.depth -= 1;
+            self.stand.flagged -= usize::from(tag & OTHER_CLOSER != 0);
         }
-        let want = core::mem::replace(&mut self.want, Want::Value);
+        let want = core::mem::replace(&mut self.stand.want, Want::Value);
         self.leave_repairs(last);
         self.drop_from(last);
-        self.save(self.open);
-        self.vals[self.open].tag -= 1 << 8;
+        self.save(self.stand.open);
+        self.vals[self.stand.open].tag -= 1 << 8;
         let path = self.path();
         self.leave_key();
-        self.want = want;
+        self.stand.want = want;
         path
     }
 
@@ -322,7 +322,7 @@ impl Recovery<'_, '_> {
     /// The values from `value` on are left out. What was repaired or refused in them was read all the
     /// same, so it stays with the container around them.
     fn leave_repairs(&mut self, value: usize) {
-        let open = self.open;
+        let open = self.stand.open;
         let from = self
             .log
             .repairs
@@ -403,7 +403,7 @@ impl Recovery<'_, '_> {
     /// The caller fails at the limit inside the number or word at the cursor, still arriving and so
     /// no value yet: the cut keeps the `left` units of its spelling that fit.
     fn stop_before(&mut self, left: usize) {
-        let spelled = String::from_utf8_lossy(&self.json[self.at..]);
+        let spelled = String::from_utf8_lossy(&self.json[self.stand.at..]);
         let mut units = 0;
         let fits = |c: &char| {
             units += c.len_utf16();
@@ -412,7 +412,7 @@ impl Recovery<'_, '_> {
         let text: String = spelled.trim_end().chars().take_while(fits).collect();
         let path = self.path();
         self.stop_cut(path, AzaJsonCutKind::Missing, Some(text));
-        self.stop_at(AzaJsonResource::Retained, self.at);
+        self.stop_at(AzaJsonResource::Retained, self.stand.at);
     }
 
     /// Where in the source the unit after the first `units` of the string at `from` starts.
@@ -457,9 +457,9 @@ impl Recovery<'_, '_> {
         let Some(room) = &self.room else {
             return;
         };
-        let spelled = self.json[self.at..].trim_ascii_end();
+        let spelled = self.json[self.stand.at..].trim_ascii_end();
         let units = utf16_units(spelled);
-        let dropping = self.dropping.is_some();
+        let dropping = self.stand.dropping.is_some();
         // What is not kept around it takes nothing, and neither does it before its end.
         #[cfg(feature = "select")]
         let value = usize::from(self.picks.is_none());
@@ -477,11 +477,11 @@ impl Recovery<'_, '_> {
                 crate::scalars::cut_literal(spelled, true),
                 crate::scalars::Cut::Text
             );
-        if self.open == NONE {
+        if self.stand.open == NONE {
             return;
         }
         #[cfg(feature = "select")]
-        if !self.counts(self.vals.len(), false) || self.text_leaves(self.at) {
+        if !self.counts(self.vals.len(), false) || self.text_leaves(self.stand.at) {
             return;
         }
         // A call holds its value in brackets, and may be one until its name is too long for any.
@@ -500,17 +500,17 @@ impl Recovery<'_, '_> {
             let Some(digits) = Digits::of(spelled) else {
                 return;
             };
-            Passing::Number(self.log.origin + self.at, digits)
+            Passing::Number(self.log.origin + self.stand.at, digits)
         } else {
             Passing::Word
         };
-        self.want = Want::Value;
+        self.stand.want = Want::Value;
         if !number {
-            self.note(Repair::UnquotedString, self.at);
+            self.note(Repair::UnquotedString, self.stand.at);
         }
         if !dropping {
             let path = self.path();
-            self.cut_by_limit(AzaJsonRepairKind::RetainedCut, self.at, path.clone());
+            self.cut_by_limit(AzaJsonRepairKind::RetainedCut, self.stand.at, path.clone());
             if let Some(room) = &mut self.room {
                 room.cut = Some(path);
             }
@@ -518,45 +518,45 @@ impl Recovery<'_, '_> {
         self.leave_key();
         #[cfg(feature = "select")]
         self.passes_item();
-        (self.want, self.comma) = (Want::Comma, None);
-        (self.at, self.last_end) = (self.json.len(), self.json.len());
-        self.passing = passing;
+        (self.stand.want, self.stand.comma) = (Want::Comma, None);
+        (self.stand.at, self.stand.last_end) = (self.json.len(), self.json.len());
+        self.stand.passing = passing;
         self.touched.set(self.token_rests);
     }
 
     /// Steps over the rest of a number or word that is left out. `false`: more of it may follow.
     pub(super) fn pass(&mut self) -> bool {
-        while let Some(&byte) = self.json.get(self.at)
+        while let Some(&byte) = self.json.get(self.stand.at)
             && !super::ends_text(byte)
         {
-            if let Passing::Number(from, digits) = self.passing {
+            if let Passing::Number(from, digits) = self.stand.passing {
                 if let Some(next) = digits.then(byte) {
                     if digits == Digits::Point && next == Digits::Spaced {
                         self.note_left_out(from, Repair::TrailingDotNumber);
                     }
-                    self.passing = Passing::Number(from, next);
+                    self.stand.passing = Passing::Number(from, next);
                 } else if digits == Digits::Spaced || byte == b'/' && digits.ends() {
                     // The number is over: a comment or another item follows.
                     break;
                 } else {
-                    self.passing = Passing::Word;
+                    self.stand.passing = Passing::Word;
                     self.note_left_out(from, Repair::UnquotedString);
                 }
             }
-            self.at += 1;
+            self.stand.at += 1;
         }
-        self.last_end = self.at;
-        if self.at == self.json.len() && self.arriving() {
+        self.stand.last_end = self.stand.at;
+        if self.stand.at == self.json.len() && self.arriving() {
             return false;
         }
-        if let Passing::Number(from, digits) = self.passing {
+        if let Passing::Number(from, digits) = self.stand.passing {
             if digits == Digits::Point {
                 self.note_left_out(from, Repair::TrailingDotNumber);
             } else if !digits.ends() {
                 self.note_left_out(from, Repair::InvalidNumber);
             }
         }
-        self.passing = Passing::Nothing;
+        self.stand.passing = Passing::Nothing;
         true
     }
 
@@ -564,7 +564,7 @@ impl Recovery<'_, '_> {
     fn note_left_out(&mut self, from: usize, kind: Repair) {
         let (repairs, refusals) = (self.log.repairs.len(), self.log.refusals.len());
         let origin = core::mem::replace(&mut self.log.origin, 0);
-        self.note_for(kind, from, self.open);
+        self.note_for(kind, from, self.stand.open);
         self.log.origin = origin;
         let path = self.room.as_ref().and_then(|room| room.cut.clone());
         let path = path.unwrap_or_default();
@@ -604,18 +604,18 @@ impl Recovery<'_, '_> {
         };
         #[cfg(not(feature = "select"))]
         let (goes, prunes, passes, word) = (self.room.is_some(), false, false, None::<usize>);
-        if !goes || self.open == NONE || !self.is_settled() {
+        if !goes || self.stand.open == NONE || !self.is_settled() {
             return 0;
         }
         let json = self.json;
-        let mut from = self.at.min(self.last_end);
-        if let Some(comma) = self.comma {
+        let mut from = self.stand.at.min(self.stand.last_end);
+        if let Some(comma) = self.stand.comma {
             from = from.min(comma);
         }
         from = from.saturating_sub(LOOK_BACK);
         let word = word.filter(|_| string.is_none());
         let within = string.and_then(|string| {
-            let value = self.within.is_none() && !passes;
+            let value = self.stand.within.is_none() && !passes;
             let from = string.lets_go(json, value, LOOK_BACK)?;
             Some((from, string))
         });
@@ -624,7 +624,7 @@ impl Recovery<'_, '_> {
         }
         let word = word
             .and_then(|given| given.checked_sub(LOOK_BACK))
-            .filter(|&given| given > self.at);
+            .filter(|&given| given > self.stand.at);
         from = word.unwrap_or(from);
         while from > 0 && json[from] & 0xC0 == 0x80 {
             from -= 1;
@@ -638,7 +638,7 @@ impl Recovery<'_, '_> {
         }
         #[cfg(feature = "select")]
         let read = self.vals.len();
-        let kept = match self.dropping {
+        let kept = match self.stand.dropping {
             _ if prunes => Some(self.leave_closed(Doc::ROOT)),
             #[cfg(feature = "select")]
             _ if self
@@ -655,26 +655,31 @@ impl Recovery<'_, '_> {
         #[cfg(feature = "select")]
         let cuts_token = within.is_some() || word.is_some();
         let began = self
+            .stand
             .began
-            .or((within.is_some() || word.is_some()).then_some(self.at));
-        self.began = began.map(|at| at.wrapping_sub(from));
+            .or((within.is_some() || word.is_some()).then_some(self.stand.at));
+        self.stand.began = began.map(|at| at.wrapping_sub(from));
         if let Some((_, string)) = within {
-            string.leaves(&json[self.at..from]);
-            self.within = Some(string.quote);
+            string.leaves(&json[self.stand.at..from]);
+            self.stand.within = Some(string.quote);
             string.start_at(from);
-            self.at = from;
+            self.stand.at = from;
         } else if word.is_some() {
-            self.within = Some(super::WORD);
-            self.at = from;
+            self.stand.within = Some(super::WORD);
+            self.stand.at = from;
         }
         let gone = from.min(self.held);
         self.text.drain(..gone);
         self.ahead = None;
         self.held -= gone;
-        for at in [&mut self.at, &mut self.last_end, &mut self.text_to] {
+        for at in [
+            &mut self.stand.at,
+            &mut self.stand.last_end,
+            &mut self.stand.text_to,
+        ] {
             *at = at.saturating_sub(from);
         }
-        self.key_at = self.key_at.wrapping_sub(from);
+        self.stand.key_at = self.stand.key_at.wrapping_sub(from);
         #[cfg(feature = "safe-text")]
         {
             self.plain_within = 0..0;
@@ -700,15 +705,15 @@ impl Recovery<'_, '_> {
                 *at = at.saturating_sub(from);
             }
         }
-        self.comma = self.comma.map(|at| at.saturating_sub(from));
+        self.stand.comma = self.stand.comma.map(|at| at.saturating_sub(from));
         self.source = self.source.from(from);
         self.json = self.source.bytes;
         self.log.origin += from;
-        self.unclosable = [None; 2];
-        (self.rows, self.let_go) = (None, true);
+        self.stand.unclosable = [None; 2];
+        (self.stand.rows, self.let_go) = (None, true);
         // An open string starts over from what is left of its text.
         let to = self.held;
-        self.restore(self.at.min(to), to);
+        self.restore(self.stand.at.min(to), to);
         #[cfg(feature = "select")]
         if self.picks.is_some() {
             let kept = kept.unwrap_or_else(|| (0..read).collect());
@@ -751,11 +756,11 @@ impl Recovery<'_, '_> {
     /// turn into a key or be opened again. The indices of those that stay.
     fn leave_closed(&mut self, top: usize) -> Vec<usize> {
         #[cfg(feature = "select")]
-        let innermost = self.open;
+        let innermost = self.stand.open;
         // Asked while `open` still names a place among the values as they stood.
         let key_pending = self.key_pending();
         let mut open = Vec::new();
-        let mut at = self.open;
+        let mut at = self.stand.open;
         while at != NONE && at >= top {
             open.push(at);
             at = self.vals[at].payload as usize;
@@ -787,7 +792,7 @@ impl Recovery<'_, '_> {
                 vals.push(self.vals[last - 1]);
             }
             if inner.is_none() {
-                self.open = here;
+                self.stand.open = here;
                 if let Some(last) = last {
                     self.leave_husk(last, &mut kept, &mut vals, &mut before);
                 }
@@ -811,7 +816,7 @@ impl Recovery<'_, '_> {
     /// Of the values only those at `kept` stayed: what else knows them by their place follows.
     pub(super) fn stay_only(&mut self, kept: &[usize]) {
         let now = |at: usize| kept.partition_point(|&old| old < at);
-        self.dropping = self.dropping.map(now);
+        self.stand.dropping = self.stand.dropping.map(now);
         if let Some(room) = &mut self.room {
             room.costs = kept
                 .iter()

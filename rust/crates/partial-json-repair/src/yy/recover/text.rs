@@ -561,7 +561,7 @@ impl Recovery<'_, '_> {
     }
 
     pub(super) fn place_quoted(&self, quote: u8) -> Place {
-        let open = self.open;
+        let open = self.stand.open;
         Place {
             quote,
             object: open != NONE && kind_of(self.vals[open].tag) == Kind::Object,
@@ -573,12 +573,12 @@ impl Recovery<'_, '_> {
     /// does not move.
     pub(super) fn quoted(&mut self, key: bool) -> Option<Quoted> {
         self.escapes = Escapes::default();
-        let within = self.within;
+        let within = self.stand.within;
         let read = self.read_quoted(key)?;
         // A later quote can replace a guessed closer even inside a
         // container that looks closed at this chunk boundary.
-        self.at_the_end |= self.touched.get();
-        let at = self.at;
+        self.stand.at_the_end |= self.touched.get();
+        let at = self.stand.at;
         if let Some(slash) = self.escapes.script.checked_sub(1) {
             self.note(Repair::JavascriptEscape, slash);
         }
@@ -604,11 +604,11 @@ impl Recovery<'_, '_> {
     }
 
     fn read_quoted(&mut self, key: bool) -> Option<Quoted> {
-        let at = self.at;
+        let at = self.stand.at;
         // A growing preview must not send the whole prefix back through quote recognition.
         #[cfg(test)]
         QUOTED_INPUT.set(QUOTED_INPUT.get() + self.json.len() - at);
-        if let Some(quote) = self.within {
+        if let Some(quote) = self.stand.within {
             #[cfg(feature = "select")]
             if quote == super::WORD {
                 return None;
@@ -618,7 +618,7 @@ impl Recovery<'_, '_> {
             }
             let read = self.judged(quote, key);
             if !read.cut {
-                self.within = None;
+                self.stand.within = None;
                 if let Some(room) = &mut self.room {
                     room.passed = true;
                 }
@@ -671,7 +671,7 @@ impl Recovery<'_, '_> {
                     .position(|w| w == quote)
                 else {
                     // Its closer may yet arrive.
-                    self.at_the_end = true;
+                    self.stand.at_the_end = true;
                     self.touched.set(true);
                     return None;
                 };
@@ -704,7 +704,7 @@ impl Recovery<'_, '_> {
 
     /// `"""…"""`, `\"…\"`, `&quot;…&quot;` and a Markdown fence.
     fn foreign(&mut self, key: bool) -> Option<Quoted> {
-        let at = self.at;
+        let at = self.stand.at;
         let rests = self.touched.get();
         let ForeignOpener::Read(found) = crate::scalars::foreign_string(self.units(at), true, !key)
         else {
@@ -791,7 +791,7 @@ impl Recovery<'_, '_> {
         key: bool,
         spelling: Spelling,
     ) -> Option<Quoted> {
-        let from = self.at + opener;
+        let from = self.stand.at + opener;
         let place = 1_u8
             << (u8::from(key) | u8::from(self.in_object()) << 1 | u8::from(self.in_tuple()) << 2);
         if close == b"`" && self.lone_ticks & place != 0 {
@@ -817,7 +817,7 @@ impl Recovery<'_, '_> {
             if n == close.len() && !judged
                 || follows.is_some_and(|next| byte == close[0] || self.item_follows(next))
             {
-                self.note(Repair::ForeignQuote, self.at);
+                self.note(Repair::ForeignQuote, self.stand.at);
                 return Some(self.store(
                     from,
                     &Body {
@@ -830,14 +830,14 @@ impl Recovery<'_, '_> {
             }
             i += n;
         }
-        self.at_the_end = true;
+        self.stand.at_the_end = true;
         self.touched.set(true);
         // A lone tick is a mark, not an opener.
         if close == b"`" {
             self.lone_ticks |= place;
             return None;
         }
-        self.note(Repair::ForeignQuote, self.at);
+        self.note(Repair::ForeignQuote, self.stand.at);
         Some(self.store(
             from,
             &Body {
@@ -851,7 +851,7 @@ impl Recovery<'_, '_> {
 
     /// The closing pair of `""x""`: an empty string touched by text is an opener written twice.
     fn doubled_close(&mut self, key: bool) -> Option<usize> {
-        let from = self.at + 2;
+        let from = self.stand.at + 2;
         if !matches!(self.byte(from), Some(b) if b >= 0x80 || b.is_ascii_alphanumeric()) {
             return None;
         }
@@ -860,7 +860,7 @@ impl Recovery<'_, '_> {
         // A missing second quote or separator can still turn an empty
         // token into a doubled one, even across a closing bracket.
         if quote + 1 >= self.json.len() {
-            self.at_the_end = true;
+            self.stand.at_the_end = true;
         }
         (self.byte(quote) == Some(b'"')
             && self.byte(quote + 1) == Some(b'"')
@@ -941,9 +941,9 @@ impl Recovery<'_, '_> {
         // the closer, and there is nothing to judge. `judge` finds the same by the same two steps.
         // In text still arriving `judge` goes on where it stopped instead.
         if self.live.is_none() {
-            let from = self.at + 1;
+            let from = self.stand.at + 1;
             let to = from + partial_json_repair_kernels::string_stop(&self.json[from..]);
-            if to >= self.text_to
+            if to >= self.stand.text_to
                 && self.json.get(to) == Some(&quote)
                 && match self.json.get(to + 1) {
                     Some(b':') => key,
@@ -972,8 +972,8 @@ impl Recovery<'_, '_> {
             self.log.repairs.truncate(repairs.0);
             self.log.refusals.truncate(repairs.1);
             self.touched.set(false);
-            self.restore(self.at, read.end.min(self.held));
-            self.text_to = doubt + 1;
+            self.restore(self.stand.at, read.end.min(self.held));
+            self.stand.text_to = doubt + 1;
             self.cut_by_limit(AzaJsonRepairKind::ReplayCut, doubt, self.path());
         }
     }
@@ -983,8 +983,8 @@ impl Recovery<'_, '_> {
     fn judge(&mut self, quote: u8, key: bool) -> (Quoted, Option<usize>) {
         let json = self.json;
         let literal = self.options.keep_script_escapes;
-        let open = self.at;
-        let root = self.open == NONE;
+        let open = self.stand.at;
+        let root = self.stand.open == NONE;
         let mut from = open + 1;
         let arriving = self.arriving();
         let carried = self.carried(open, key);
@@ -1058,7 +1058,7 @@ impl Recovery<'_, '_> {
                 i += 1;
                 continue;
             }
-            if i < self.text_to {
+            if i < self.stand.text_to {
                 reading.inner = !reading.inner;
                 reading.first.get_or_insert(i);
                 i += 1;
@@ -1072,7 +1072,7 @@ impl Recovery<'_, '_> {
             };
             let separator = self.separates(i + 1, key);
             if !doubled && let Some(next) = separator {
-                self.at_the_end |= next == json.len();
+                self.stand.at_the_end |= next == json.len();
                 if key || !reading.inner || self.item_follows(next) {
                     break closed;
                 }
@@ -1084,7 +1084,7 @@ impl Recovery<'_, '_> {
                 match self.snippet(open, i) {
                     Snippet::No => {}
                     Snippet::Open => {
-                        self.at_the_end = true;
+                        self.stand.at_the_end = true;
                         self.touched.set(true);
                         reading.snippets = false;
                     }
@@ -1224,8 +1224,8 @@ impl Recovery<'_, '_> {
     /// A string with quotes in it in a list without brackets names things in a sentence:
     /// `"a", "b" or "c"`.
     fn judge_sentence(&mut self) {
-        if self.is_unbraced() && self.depth == 1 && !self.in_object() {
-            self.signs = Signs::Prose;
+        if self.is_unbraced() && self.stand.depth == 1 && !self.in_object() {
+            self.stand.signs = Signs::Prose;
         }
     }
 
@@ -1264,7 +1264,7 @@ impl Recovery<'_, '_> {
             open,
             quote,
             key,
-            over: self.within.is_some(),
+            over: self.stand.within.is_some(),
             reading,
             read: open + 1,
             len: 0,
@@ -1354,7 +1354,7 @@ impl Recovery<'_, '_> {
     /// quotes has no partner, so it is a mark in the text (`"a 24" screen"`); an even number may be
     /// several quoted words of a sentence.
     fn is_one_text(&mut self, open: usize, quote: u8) -> bool {
-        self.at_the_end = true;
+        self.stand.at_the_end = true;
         self.touched.set(true);
         let text = self.json[open..].trim_ascii_end();
         quote == b'"'
@@ -1441,7 +1441,7 @@ impl Recovery<'_, '_> {
                 && let Some(separator) = self.separates(at + 1, false)
                 && separator < to
             {
-                let mut container = self.open;
+                let mut container = self.stand.open;
                 let fits = |closer: u8| {
                     if container == NONE {
                         return false;
@@ -1468,7 +1468,7 @@ impl Recovery<'_, '_> {
     fn lost_close(&mut self, open: usize, at: usize, quote: u8, key: bool) -> Option<usize> {
         let json = self.json;
         if !key && let Some(end) = self.next_record(open, at) {
-            if self.through == super::ReadThrough::Member && self.depth == 1 {
+            if self.through == super::ReadThrough::Member && self.stand.depth == 1 {
                 self.through = super::ReadThrough::RecordBreak;
             }
             return Some(end);
@@ -1532,7 +1532,7 @@ impl Recovery<'_, '_> {
         let length = json[start..].iter().position(|&b| b == b'\n');
         let next = length.and_then(|n| json[start + n..].iter().find(|b| !b.is_ascii_whitespace()));
         if next.is_none() {
-            self.at_the_end = true;
+            self.stand.at_the_end = true;
             self.touched.set(true);
             if self.arriving() {
                 return None;
@@ -1547,7 +1547,7 @@ impl Recovery<'_, '_> {
     /// Follows separators and brackets from after a value: whether the place they lead to is an
     /// object's (its key comes next). `None` when they cannot stand there.
     fn after_run(&self, run: &[u8]) -> Option<bool> {
-        let mut open = self.open;
+        let mut open = self.stand.open;
         // Containers the run itself opens, innermost in the lowest bit.
         let (mut inside, mut count) = (0_u32, 0);
         let (mut comma, mut line) = (false, false);
@@ -1613,7 +1613,7 @@ impl Recovery<'_, '_> {
     /// reads it so.
     fn guessed_end(&self, open: usize, to: usize) -> Option<usize> {
         let json = self.json;
-        if self.open == NONE || !self.switches.allows(Repair::GuessedStringEnd) {
+        if self.stand.open == NONE || !self.switches.allows(Repair::GuessedStringEnd) {
             return None;
         }
         self.touched.set(true);
@@ -1641,7 +1641,7 @@ impl Recovery<'_, '_> {
     /// The end of a string no later quote closes: closers at the very end that the text did not open
     /// are the document's.
     fn unclosed(&mut self, open: usize, quote: u8, key: bool) -> Body {
-        self.at_the_end = true;
+        self.stand.at_the_end = true;
         let json = self.json;
         let all = Body {
             to: json.len(),
@@ -1724,7 +1724,7 @@ impl Recovery<'_, '_> {
         if text.strip_suffix(&[other]).is_some_and(opens_quotation) {
             return all;
         }
-        let mut container = self.open;
+        let mut container = self.stand.open;
         for &b in &json[from..end] {
             if !matches!(b, b'}' | b']') {
                 continue;
@@ -1752,7 +1752,7 @@ impl Recovery<'_, '_> {
     // Only decode a whole identifier. A partial escape or punctuation can
     // belong to a literal key such as a path. Never rename part of one.
     pub(super) fn bare_key(&mut self, to: usize, end: usize) -> Val {
-        let from = self.at;
+        let from = self.stand.at;
         let escaped = self.json[from..to].contains(&b'\\');
         if escaped && let Some(name) = identifier(&self.json[from..to]) {
             let body = Body {
@@ -1773,9 +1773,9 @@ impl Recovery<'_, '_> {
     pub(super) fn write_word(&mut self, to: usize, layout_end: usize) {
         let stray = self.stray_close(layout_end);
         if stray == 0 {
-            let value = self.source_text(self.at, to);
+            let value = self.source_text(self.stand.at, to);
             self.vals.push(value);
-            (self.cut_word, self.at) = (to == self.json.len(), to);
+            (self.stand.cut_word, self.stand.at) = (to == self.json.len(), to);
             return;
         }
         let body = Body {
@@ -1783,10 +1783,10 @@ impl Recovery<'_, '_> {
             end: layout_end + stray,
             cut: to == self.json.len(),
         };
-        let read = self.store(self.at, &body, Spelling::Raw);
+        let read = self.store(self.stand.at, &body, Spelling::Raw);
         self.vals.push(read.value);
-        self.cut_word = read.cut;
-        self.at = read.end;
+        self.stand.cut_word = read.cut;
+        self.stand.at = read.end;
     }
 
     /// A string's value: the source range itself where it spells its own text.

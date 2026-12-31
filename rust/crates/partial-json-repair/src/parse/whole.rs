@@ -1280,23 +1280,27 @@ impl<'a, 'p> EveryValue<'a, 'p> {
     /// drops of it only what it holds.
     #[inline(never)]
     fn read_on(&mut self, bytes: usize) -> Poll<Option<Outcome<'a, AzaJsonDocument<'a>>>> {
-        let Some(mut roots) = self.roots.take() else {
-            return Poll::Ready(None);
-        };
         let options = self.options;
         let (lines, answered) = (&mut self.lines, &mut self.answered);
         let reached = &mut self.reached;
         let (item, roots) = match &self.text {
+            // Read where the state stands: moved out and back in it costs as much as a short value.
             CallText::Given(whole) => {
+                let Some(roots) = &mut self.roots else {
+                    return Poll::Ready(None);
+                };
                 let whole = WholeText {
                     reached: *reached,
                     ..*whole
                 };
-                let item = next_value(options, &mut roots, lines, true, answered, whole, bytes);
+                let item = next_value(options, roots, lines, true, answered, whole, bytes);
                 reach_on(&item, whole, roots.at(), reached);
-                (item, roots)
+                return item;
             }
             CallText::Decoded(text, input) => {
+                let Some(roots) = self.roots.take() else {
+                    return Poll::Ready(None);
+                };
                 let whole = WholeText {
                     reached: *reached,
                     ..text.whole(*input)

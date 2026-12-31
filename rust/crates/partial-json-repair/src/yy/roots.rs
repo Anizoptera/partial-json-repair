@@ -460,8 +460,16 @@ impl<'t, 'p> Roots<'t, 'p> {
         let begins = self.unpicked && !unpicked;
         self.unpicked = unpicked;
         if begins && let Some(reading) = self.reading.take() {
-            let again = self.start(reading.start, reading.alone, reading.fenced, reading.to);
-            self.reading = Some(Box::new(again));
+            let mut slot = None;
+            let Reading {
+                start,
+                alone,
+                fenced,
+                to,
+                ..
+            } = *reading;
+            self.start(&mut slot, start, alone, fenced, to);
+            self.reading = slot.map(Box::new);
         }
     }
 
@@ -873,12 +881,14 @@ impl<'t, 'p> Roots<'t, 'p> {
                 Some(_) if reading.reader.is_forced() => {
                     self.look = Look::Values;
                     let again = (reading.start, reading.alone, reading.fenced, reading.to);
-                    (slot, paused) = (Some(self.start(again.0, again.1, again.2, again.3)), None);
+                    paused = None;
+                    self.start(&mut slot, again.0, again.1, again.2, again.3);
                 }
                 Some(end) => {
                     if let Some(next) = self.next_record(reading) {
                         let again = (reading.start, reading.alone, reading.fenced);
-                        (slot, paused) = (Some(self.start(again.0, again.1, again.2, next)), None);
+                        paused = None;
+                        self.start(&mut slot, again.0, again.1, again.2, next);
                         continue;
                     }
                     match self.judge(reading, end) {
@@ -1015,7 +1025,7 @@ impl<'t, 'p> Roots<'t, 'p> {
         if !alone && !matches!(byte, b'{' | b'[') {
             return self.past_prose(start + 1, slot);
         }
-        *slot = Some(self.start(start, alone, fenced, None));
+        self.start(slot, start, alone, fenced, None);
         Found::Value
     }
 
@@ -1076,7 +1086,7 @@ impl<'t, 'p> Roots<'t, 'p> {
                     return if byte == b'`' {
                         Found::Nothing
                     } else {
-                        *slot = Some(self.start(at, false, false, None));
+                        self.start(slot, at, false, false, None);
                         Found::Value
                     };
                 }
@@ -1084,13 +1094,16 @@ impl<'t, 'p> Roots<'t, 'p> {
         }
     }
 
-    fn start(
+    /// Begins to read the value at `start` in `slot`, where it stays: its state is large, and each
+    /// move of it costs as much as a short value.
+    fn start<'s>(
         &mut self,
+        slot: &'s mut Option<Reading<'t, 'p>>,
         start: usize,
         alone: bool,
         fenced: bool,
         to: Option<usize>,
-    ) -> Reading<'t, 'p> {
+    ) -> &'s mut Reading<'t, 'p> {
         let log = Log {
             origin: start,
             start,
@@ -1105,7 +1118,7 @@ impl<'t, 'p> Roots<'t, 'p> {
             Expected::OneOfMany
         };
         self.tried = self.tried.saturating_add(1);
-        let mut reader = Recovery::new(
+        let reader = Recovery::new(
             self.text.to(to.unwrap_or(usize::MAX)).from(start),
             self.options,
             log,
@@ -1121,6 +1134,16 @@ impl<'t, 'p> Roots<'t, 'p> {
                     && (self.options.repair_broken || !left.doc.holds_raw_control(self.text.bytes))
             }),
         );
+        let reading = slot.insert(Reading {
+            reader,
+            start,
+            first: self.json[start],
+            alone,
+            fenced,
+            to,
+            waits: None,
+        });
+        let reader = &mut reading.reader;
         reader.fenced = fenced;
         reader.apart = self.apart;
         // The text has to be the same up to its end.
@@ -1150,15 +1173,7 @@ impl<'t, 'p> Roots<'t, 'p> {
             reader.log.index = self.read;
             reader.pick(Arc::clone(picking), self.next_id, self.given);
         }
-        Reading {
-            reader,
-            start,
-            first: self.json[start],
-            alone,
-            fenced,
-            to,
-            waits: None,
-        }
+        reading
     }
 
     /// How much undecided text the caller lets a stream hold.
@@ -1215,7 +1230,7 @@ impl<'t, 'p> Roots<'t, 'p> {
             return None;
         }
         // A word is only looked past: `callback({"a":1})` has a value in it.
-        let word = bare && !reader.spelled;
+        let word = bare && !reader.stand.spelled;
         self.at = if word { start + 1 } else { to.max(start + 1) };
         let whole = matches!(end, End::Cut { .. } | End::Stopped | End::Paused);
         // Text around brackets is no value; what they hold may be: `callback({"a":1})`.
@@ -1386,7 +1401,7 @@ impl<'t, 'p> Roots<'t, 'p> {
                 return Some(true);
             }
         }
-        if broke && reader.spelled && self.value_at(at)? {
+        if broke && reader.stand.spelled && self.value_at(at)? {
             (self.next, self.line_break) = (Some(at), true);
             return Some(true);
         }

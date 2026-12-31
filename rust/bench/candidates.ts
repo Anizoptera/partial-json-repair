@@ -477,26 +477,35 @@ export function peerRatio(
 
 // The rows where a rival that answered costs less, the widest gap first. A peer whose answer is not
 // shown to be the same is listed with that reason: left out, a gap of seven times stood in no report.
+// One that `doesLess` knows is no target, so the cheapest of the others stands beside it: alone, it
+// would hide a rival that does the whole job for less.
 export function cheaperPeers(
   rows: readonly { spec: string; current: Observation; entries: readonly FieldEntry[] }[],
+  doesLess: (spec: string, name: string) => string | undefined = () => undefined,
 ) {
   return rows
     .flatMap(({ spec, current, entries }) => {
-      const answered = entries.filter(
-        ({ value }) =>
-          value.ok !== false && value.sourceMatch !== false && value.insn > 0 && current.insn > 0,
-      );
-      const least = answered.toSorted((a, b) => a.value.insn - b.value.insn)[0];
-      return least === undefined || least.value.insn >= current.insn
-        ? []
-        : [
-            {
-              spec,
-              times: current.insn / least.value.insn,
-              name: least.name,
-              reason: least.reason,
-            },
-          ];
+      const cheaper = entries
+        .filter(
+          ({ value }) =>
+            value.ok !== false &&
+            value.sourceMatch !== false &&
+            value.insn > 0 &&
+            value.insn < current.insn,
+        )
+        .toSorted((a, b) => a.value.insn - b.value.insn);
+      const whole = cheaper.findIndex(({ name }) => doesLess(spec, name) === undefined);
+      return cheaper
+        .filter((_, at) => at === 0 || at === whole)
+        .map(({ name, value, reason }) => {
+          const less = doesLess(spec, name);
+          return {
+            spec,
+            times: current.insn / value.insn,
+            name,
+            reason: less === undefined ? reason : `does less: ${less}`,
+          };
+        });
     })
     .toSorted((a, b) => b.times - a.times);
 }
@@ -538,13 +547,14 @@ export function candidates<T extends Observation>(
         return "Missing answer count for this job";
       if (refused) return "subject failed";
       if (value.bytes !== subject.bytes) return "different input size or unit";
+      // Counted scalars say what is missing, so they come before a delivery nobody has shown.
+      if (different)
+        return `scalars recovered ${recovery?.leaves} vs current whole input ${ours ?? "unavailable"}`;
       if (
         (subject.sourceMatch === true || value.sourceMatch === true) &&
         checkedJob(spec, subject) !== checkedJob(name, value)
       )
         return "same delivery not established";
-      if (different)
-        return `scalars recovered ${recovery?.leaves} vs current whole input ${ours ?? "unavailable"}`;
       if (
         (subject.wholeSkip !== undefined || value.wholeSkip !== undefined) &&
         !(subject.wholeSkip === true && value.wholeSkip === true)

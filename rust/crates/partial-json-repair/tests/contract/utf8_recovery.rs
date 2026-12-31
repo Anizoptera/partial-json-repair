@@ -216,17 +216,35 @@ fn context_clips_utf16_units_without_replacing_split_surrogates() {
     parser.recover = parser
         .recover
         .without(AzaJsonSwitchableRepair::UnquotedString);
+    // Letters of one byte up to each edge, with a longer one just inside, on and just past it.
+    let near = (16..24).flat_map(|n| {
+        let letters = "a".repeat(n);
+        [
+            (format!("[\"é{letters}\",x]"), n + 5),
+            (format!("[x,\"{letters}é\"]"), 1),
+            (format!("[\"😀{letters}\",x]"), n + 6),
+            (format!("[x,\"{letters}😀\"]"), 1),
+        ]
+    });
     for (input, at) in [
         ("[x]".into(), 1_usize),
         (format!("[{}]", "😀".repeat(25)), 1),
         (format!("[x{}]", "😀".repeat(25)), 1),
         (format!("[\"{}\",x]", "😀".repeat(25)), 54),
         (format!("[\"{}\", x]", "😀".repeat(25)), 55),
-    ] {
+    ]
+    .into_iter()
+    .chain(near)
+    {
         let failed = parser.parse(input.as_str()).expect_err("policy refusal");
         let AzaJsonParseFailure::PolicyRefused { issue, .. } = failed.failure else {
             panic!("expected policy refusal");
         };
+        let of_bytes = parser.parse(input.as_bytes()).expect_err("policy refusal");
+        let AzaJsonParseFailure::PolicyRefused { issue: same, .. } = of_bytes.failure else {
+            panic!("expected policy refusal");
+        };
+        assert_eq!(same.context, issue.context, "{input}");
         // The reference slices in UTF-16, preserving a high or low surrogate at either edge.
         let expected: Vec<_> = input
             .encode_utf16()

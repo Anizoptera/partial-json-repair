@@ -982,9 +982,15 @@ impl<'a> Source<'a> {
     }
 
     fn context_until(&self, at: usize, end: usize) -> AzaJsonString<'a> {
-        if let Some((before, after)) = self.text_around(at, end) {
+        if let Some((text, middle)) = self.text_around(at, end) {
+            let (before, after) = text.split_at(middle);
             let (before, first) = context_edge(before, CONTEXT_RADIUS, true);
             let (after, last) = context_edge(after, CONTEXT_RADIUS, false);
+            if first.is_none() && last.is_none() {
+                // Both sides stand together in the caller's text, so nothing is copied.
+                let excerpt = &text[middle - before.len()..middle + after.len()];
+                return AzaJsonString::Text(Cow::Borrowed(excerpt));
+            }
             return context_text(before, after, first, last);
         }
         let bytes = match self.input {
@@ -1014,7 +1020,8 @@ impl<'a> Source<'a> {
 
     /// More than the excerpt around `at` takes on each side, where that is valid text: nearly always,
     /// and an excerpt taken unit by unit costs a stream of refused values several times their read.
-    fn text_around(&self, at: usize, end: usize) -> Option<(&str, &str)> {
+    /// The number is where `at` stands in it.
+    fn text_around(&self, at: usize, end: usize) -> Option<(&'a str, usize)> {
         let bytes = self.input.bytes_from(0)?;
         let inside = |place: &usize| bytes.get(*place).is_some_and(|byte| byte & 0xc0 == 0x80);
         // A character the edge of the window cuts lies beyond the radius, as four bytes always hold
@@ -1025,14 +1032,12 @@ impl<'a> Source<'a> {
         );
         let left = (left..=at).take(4).find(|place| !inside(place))?;
         let right = (at..=right).rev().take(4).find(|place| !inside(place))?;
-        let (before, after) = (left..at, at..right);
-        match self.input {
-            Units::Text(text) => Some((text.get(before)?, text.get(after)?)),
-            _ => {
-                let text = partial_json_repair_kernels::utf8_text;
-                Some((text(&bytes[before])?, text(&bytes[after])?))
-            }
-        }
+        let text = match self.input {
+            Units::Text(text) => text.get(left..right)?,
+            _ => partial_json_repair_kernels::utf8_text(&bytes[left..right])?,
+        };
+        let middle = at - left;
+        text.is_char_boundary(middle).then_some((text, middle))
     }
 
     fn joined_text(&self, text: Vec<u16>) -> AzaJsonString<'a> {
@@ -1048,6 +1053,15 @@ impl<'a> Source<'a> {
 
 /// Retain a UTF-16 prefix or suffix, separating a boundary's unpaired unit from valid text.
 fn context_edge(text: &str, mut units: usize, tail: bool) -> (&str, Option<u16>) {
+    // In ASCII a unit is a byte, so nothing has to be counted.
+    let near = if tail {
+        text.len().saturating_sub(units)..text.len()
+    } else {
+        0..units.min(text.len())
+    };
+    if text.as_bytes()[near.clone()].is_ascii() {
+        return (&text[near], None);
+    }
     let mut chars = text.char_indices();
     while let Some((at, ch)) = if tail {
         chars.next_back()

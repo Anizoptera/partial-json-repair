@@ -61,7 +61,7 @@ impl Recovery<'_, '_> {
             || self.kept.is_some()
             || self.places.is_some()
             || self.room.is_some()
-            || self.dropping.is_some();
+            || self.stand.dropping.is_some();
         #[cfg(feature = "select")]
         {
             followed |= self.picks.is_some();
@@ -69,7 +69,7 @@ impl Recovery<'_, '_> {
         if followed {
             return self.clean(None);
         }
-        let (mut depth, mut next) = (0, self.open);
+        let (mut depth, mut next) = (0, self.stand.open);
         while next != NONE {
             let Some(open) = open.get_mut(depth) else {
                 return self.clean(None);
@@ -83,7 +83,7 @@ impl Recovery<'_, '_> {
         }
         let open = &mut open[..depth];
         open.reverse();
-        let (at, written, want) = (self.at, self.vals.len(), self.want);
+        let (at, written, want) = (self.stand.at, self.vals.len(), self.stand.want);
         let mut last = 0;
         let closed = self.clean(Some(&mut last));
         if last > at {
@@ -91,7 +91,7 @@ impl Recovery<'_, '_> {
                 before: open,
                 since: Vec::new(),
             };
-            self.log_in_place(around, at..self.at.min(last + 1), written, want);
+            self.log_in_place(around, at..self.stand.at.min(last + 1), written, want);
         }
         closed
     }

@@ -662,7 +662,7 @@ impl Recovery<'_, '_> {
         if cut.is_none() && self.key_pending() {
             end -= 1;
         }
-        end = end.min(self.dropping.unwrap_or(end));
+        end = end.min(self.stand.dropping.unwrap_or(end));
         // The end of a scalar the caller stopped in is no end of it.
         if cut.is_some_and(|cut| !cut.ended)
             && picks.what.delivery != Delivery::Values
@@ -701,7 +701,7 @@ impl Recovery<'_, '_> {
         let waits = !late && self.last_scalar_waits(picks);
         // The open containers not walked yet, and the innermost one that is.
         let mut opened = Vec::new();
-        let mut older = self.open;
+        let mut older = self.stand.open;
         while older != NONE && older >= picks.next {
             opened.push(older);
             older = self.vals[older].payload as usize;
@@ -741,7 +741,7 @@ impl Recovery<'_, '_> {
                     at -= usize::from(level.object);
                     break;
                 }
-                if waits && level.at == self.open && self.is_last_scalar(at) {
+                if waits && level.at == self.stand.open && self.is_last_scalar(at) {
                     at -= usize::from(level.object);
                     break;
                 }
@@ -814,7 +814,7 @@ impl Recovery<'_, '_> {
     /// walk can tell that, as it knows the container of each value it meets.
     fn last_scalar_waits(&self, picks: &Picks) -> bool {
         // A colon after it would make it a key.
-        let may_be_key = self.want == Want::Comma
+        let may_be_key = self.stand.want == Want::Comma
             && !self.in_object()
             && picks.begun.is_none()
             && self
@@ -822,7 +822,8 @@ impl Recovery<'_, '_> {
                 .last()
                 .is_some_and(|val| kind_of(val.tag) == Kind::Str);
         // The end of the input may have cut it: that is told with the root.
-        let may_be_cut = !self.arriving() && self.last_end >= self.json.trim_ascii_end().len();
+        let may_be_cut =
+            !self.arriving() && self.stand.last_end >= self.json.trim_ascii_end().len();
         may_be_key || may_be_cut && !self.key_pending()
     }
 
@@ -839,12 +840,12 @@ impl Recovery<'_, '_> {
             return true;
         };
         let end = self.vals.len() - usize::from(self.key_pending());
-        let end = end.min(self.dropping.unwrap_or(end));
+        let end = end.min(self.stand.dropping.unwrap_or(end));
         let object = self.in_object();
         picks.next >= end
             || self.is_last_scalar(end - 1)
                 && picks.next + usize::from(object) >= end - 1
-                && self.last_child(self.open, object) == Some(end - 1)
+                && self.last_child(self.stand.open, object) == Some(end - 1)
     }
 
     /// Finds the levels of the open containers up to `to`, which were walked before.
@@ -1207,8 +1208,8 @@ impl Recovery<'_, '_> {
             return true;
         }
         let parent = match self.vals.get(at) {
-            Some(val) if at == self.open => val.payload as usize,
-            _ => self.open,
+            Some(val) if at == self.stand.open => val.payload as usize,
+            _ => self.stand.open,
         };
         if key {
             return false;
@@ -1237,7 +1238,8 @@ impl Recovery<'_, '_> {
         }
         let word = &self.json[at.min(self.json.len())..];
         let starts = word.first();
-        if self.began.is_some() || matches!(starts, Some(b'"' | b'\'' | b'`' | b'&' | 0x80..)) {
+        if self.stand.began.is_some() || matches!(starts, Some(b'"' | b'\'' | b'`' | b'&' | 0x80..))
+        {
             return true;
         }
         let number = starts.is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.'));
@@ -1264,10 +1266,10 @@ impl Recovery<'_, '_> {
         let whole = |bits: &PathWalk, state: u64| bits.done(state);
         let last = {
             let object = self.in_object();
-            self.last_child(self.open, object)
+            self.last_child(self.stand.open, object)
                 .unwrap_or(self.vals.len())
         };
-        let innermost = self.open;
+        let innermost = self.stand.open;
         let mut open = Vec::new();
         let mut at = innermost;
         while at != NONE {
@@ -1409,8 +1411,8 @@ impl Recovery<'_, '_> {
                     tag: val.tag,
                     payload: parent,
                 });
-                if at == self.open {
-                    self.open = here;
+                if at == self.stand.open {
+                    self.stand.open = here;
                 }
                 around.push(Around {
                     here,
@@ -1546,7 +1548,7 @@ impl Recovery<'_, '_> {
 
     /// The item read last was left out: those after it keep their place.
     pub(super) fn passes_item(&mut self) {
-        let open = self.open;
+        let open = self.stand.open;
         if let Some(level) = self
             .picks
             .as_mut()
@@ -1690,7 +1692,7 @@ impl Recovery<'_, '_> {
     #[cold]
     fn pick_arriving_picking(&mut self, string: bool) {
         // Something before it may yet read another way.
-        if self.token_rests || self.dropping.is_some() || !self.arriving() {
+        if self.token_rests || self.stand.dropping.is_some() || !self.arriving() {
             return;
         }
         let Some(mut picks) = self.picks.take() else {
@@ -1724,7 +1726,11 @@ impl Recovery<'_, '_> {
     }
 
     fn give_arriving(&mut self, picks: &mut Picks, string: bool, to: usize) {
-        let Some(level) = picks.levels.last().filter(|level| level.at == self.open) else {
+        let Some(level) = picks
+            .levels
+            .last()
+            .filter(|level| level.at == self.stand.open)
+        else {
             return;
         };
         if level.dead {
@@ -1918,8 +1924,8 @@ impl Recovery<'_, '_> {
 
     /// Up to where the word the text ends in is text whatever follows. In a source every token is.
     fn word_to(&self, picks: &Picks) -> Option<usize> {
-        let (at, json) = (self.at, self.json);
-        let key = self.in_object() && !self.key_pending() || self.want == Want::Comma;
+        let (at, json) = (self.stand.at, self.json);
+        let key = self.in_object() && !self.key_pending() || self.stand.want == Want::Comma;
         if key && picks.begun.is_none() || at >= json.len() {
             return None;
         }
@@ -2008,7 +2014,11 @@ impl Recovery<'_, '_> {
         let Some(picks) = &self.picks else {
             return false;
         };
-        let Some(level) = picks.levels.last().filter(|level| level.at == self.open) else {
+        let Some(level) = picks
+            .levels
+            .last()
+            .filter(|level| level.at == self.stand.open)
+        else {
             return false;
         };
         if level.object && !self.key_pending() {
@@ -2042,7 +2052,7 @@ impl Recovery<'_, '_> {
         picks.next = now(picks.next);
         if let Some(begun) = &mut picks.begun {
             begun.given = begun.given.saturating_sub(from);
-            if within && self.within == Some(super::WORD) {
+            if within && self.stand.within == Some(super::WORD) {
                 begun.sent = begun.given;
             } else if within {
                 // The first byte stands for the opening quote.

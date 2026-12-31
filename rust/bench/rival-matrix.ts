@@ -191,6 +191,50 @@ const CANNOT: Record<string, { jobs: string[]; why: string }[]> = Object.fromEnt
   ]),
 );
 
+/** Calls that cost less because they leave out work their row asks for. Each reason is read in the
+ * source of the rival or of the timed call, and holds for the rows named alone. */
+const LESS: { row: RegExp; rival: RegExp; why: string }[] = [
+  {
+    row: /^ours-skip:file\/jiter-unicode_dense$/u,
+    rival: /^(?:jiter|serde_json)-skip:/u,
+    why: "passes over a string without checking its UTF-8",
+  },
+  {
+    row: /^ours-reader:/u,
+    rival: /^serde_json-many:/u,
+    why: "reads bytes it already holds, no `io::Read`",
+  },
+  {
+    row: /^ours-(?:sel-)?opt-resolve:/u,
+    rival: /^(?:yyjson|simdjson|sonic-rs)/u,
+    why: "resolves no repeated name: its document keeps every member",
+  },
+  {
+    row: /^ours-sel-opt-locations:/u,
+    rival: /^(?:yyjson|simdjson)/u,
+    why: "returns no location in the source",
+  },
+  {
+    row: /^ours-unbounded:deep\//u,
+    rival: /^deser-incomplete-/u,
+    why: "returns the first 127 levels as a success",
+  },
+  {
+    row: /^ours-many:(?:lossy|damage-jsonl-record)\//u,
+    rival: /^(?:sonic-rs|simdjson|serde_json)-many:/u,
+    why: "reads no record behind the first damaged one",
+  },
+  {
+    row: /^ours-skip-frequent:/u,
+    rival: /^(?!(?:jaq|qj|succinctly)-)/u,
+    why: "leaves nothing out: the names to skip stay in its document",
+  },
+];
+
+/** What a cheaper rival leaves out on this row, if anything is known. */
+export const doesLess = (spec: string, rival: string): string | undefined =>
+  LESS.find((known) => known.row.test(spec) && known.rival.test(rival))?.why;
+
 /** Each (crate, job) pair with no subject on the job's rival list and no reason above. */
 export function uncovered(rivals: Record<string, string[]>): string[] {
   const missing: string[] = [];

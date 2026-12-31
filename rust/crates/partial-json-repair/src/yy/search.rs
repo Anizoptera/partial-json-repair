@@ -14,7 +14,7 @@ use alloc::{borrow::Cow, vec::Vec};
 
 use super::{
     Doc, Kind, SharedDoc,
-    at_path::{Every, Placed, value_at_path, value_from},
+    at_path::{Every, NONE_LISTED, Placed, value_at_path, value_from},
     excerpts::{Excerpt, Excerpts, closing_quote},
     found::{Alone, Found, Hit, Place},
     names::{searchable, spells_none},
@@ -196,7 +196,7 @@ pub(crate) fn search_below(
     }
     let depth = options.max_depth.get().checked_sub(to.len())?;
     let mut every = Every::of(input, utf8, depth, true);
-    let mut listed = None;
+    let mut listed = NONE_LISTED;
     let mut text = None;
     let (mut key, mut end) = next_key(input, 0, label);
     while key < input.len() {
