@@ -22,7 +22,7 @@
  * pushes a tag and writes to no branch but its own.
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, cpSync, linkSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { basename, join } from "node:path";
 
@@ -44,6 +44,45 @@ const BUILDS = {
   avx2: { flags: "-Ctarget-cpu=x86-64-v3", needs: ["avx2", "bmi2"] },
 } as const;
 type Build = keyof typeof BUILDS;
+/** A text of 4 MB with an escape about every hundred bytes, where no processor can learn its place. A
+ * published file is read over and over, so there it learns every place, as it never does for a caller. */
+const MESSAGE = "generated-message";
+const generated = () => {
+  let seed = 99;
+  const below = (most: number) => {
+    // oxlint-disable-next-line no-bitwise -- the generator every C library has, on 31 bits
+    seed = (Math.imul(seed, 1_103_515_245) + 12_345) & 0x7f_ff_ff_ff;
+    // oxlint-disable-next-line no-bitwise -- its low bits repeat soon
+    return (seed >>> 9) % most;
+  };
+  const rare = [
+    String.raw`\n`,
+    String.raw`\n`,
+    String.raw`\n`,
+    String.raw`\"`,
+    String.raw`\\`,
+    "é",
+  ];
+  const text = Array.from(
+    { length: 4 << 20 },
+    () => rare[below(600)] ?? String.fromCharCode(97 + below(26)),
+  );
+  return `{"type":"user","content":"${text.join("")}"}`;
+};
+/** The files the calls read, in `into`. */
+const caseFiles = async (into: string) => {
+  const published = await benchFiles();
+  for (const name of readdirSync(published))
+    if (name.endsWith(".json"))
+      try {
+        linkSync(join(published, name), join(into, name));
+      } catch {
+        // The two folders may stand on different volumes.
+        copyFileSync(join(published, name), join(into, name));
+      }
+  writeFileSync(join(into, `${MESSAGE}.json`), generated());
+  return into;
+};
 /** Whole calls, `<call>:<published file>@<bytes a feed>`: text, numbers, escapes, short values,
  * indentation, a live view fed in tokens and in packets, text beyond ASCII, a search, a parse behind a
  * search, a write, and text as a JavaScript host holds it. */
@@ -59,6 +98,10 @@ const CALLS = [
   "ours:event_stacktrace_10kb",
   "ours-stream:event_stacktrace_10kb@4096",
   "ours-stream:gsoc-2018@4096",
+  `ours:${MESSAGE}`,
+  `ours-stream:${MESSAGE}@4096`,
+  `ours-skip:${MESSAGE}`,
+  "ours-skip:event_stacktrace_10kb",
   "ours:jiter-string_array",
   "ours:jiter-short_numbers",
   "ours-repair:twitter",
@@ -202,7 +245,7 @@ const compare = (
   }
   for (const [call, given] of answers)
     if (given.size !== 1) throw new Error(`the builds answer ${call} differently`);
-  console.log(`${"call".padEnd(30)} ns/byte  ${builds.slice(1).join("  ")}  (time / default)`);
+  console.log(`${"call".padEnd(42)} ns/byte  ${builds.slice(1).join("  ")}  (time / default)`);
   for (const call of CALLS) {
     const base = times.get(`default ${call}`) ?? [];
     const ratios = builds.slice(1).map((build) => {
@@ -210,7 +253,7 @@ const compare = (
       const each = own.map((time, round) => time / (base[round] ?? Number.NaN));
       return `${middle(each).toFixed(3)} [${Math.min(...each).toFixed(2)}-${Math.max(...each).toFixed(2)}]`;
     });
-    console.log(`${call.padEnd(30)} ${middle(base).toFixed(3)}  ${ratios.join("  ")}`);
+    console.log(`${call.padEnd(42)} ${middle(base).toFixed(3)}  ${ratios.join("  ")}`);
   }
 };
 
@@ -237,7 +280,8 @@ const answers = async () => {
 const time = async () => {
   const builds = runnable(offered());
   console.log(`${processor(offered())}; builds: ${builds.join(", ")}`);
-  const cases = await benchFiles();
+  using files = scratchDir("pjr-cpus-");
+  const cases = await caseFiles(files.path);
   using old = scratchDir("pjr-cpus-");
   // A runner holds the last two snapshots.
   if (spawnSync("git", ["cat-file", "-e", "HEAD^:rust/bench/lean"], { cwd: ROOT }).status === 0)
@@ -304,7 +348,8 @@ const least = (a: Cost, b: Cost): Cost => ({
 /** The loop while a change is made: only the crate is built, no rival, so an answer takes a minute.
  * Without calls named, all of them, and what moved. */
 const here = async (commit: string, named: readonly string[]) => {
-  const cases = await benchFiles();
+  using files = scratchDir("pjr-cpus-");
+  const cases = await caseFiles(files.path);
   using old = scratchDir("pjr-cpus-");
   const sources = earlier(commit, old.path);
   const targets = [[], ["--target", "x86_64-apple-darwin"]];
@@ -392,7 +437,8 @@ const here = async (commit: string, named: readonly string[]) => {
 const remote = async (host: string, commit?: string) => {
   const target = "x86_64-pc-windows-gnu";
   run(["rustup", "target", "add", target]);
-  const cases = await benchFiles();
+  using files = scratchDir("pjr-cpus-");
+  const cases = await caseFiles(files.path);
   // This machine's processor cannot say what that one offers; one that lacks AVX2 fails at once.
   const builds: Build[] = [
     "default",

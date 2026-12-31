@@ -16,9 +16,26 @@ pub(crate) fn on_lanes<W: Work>(work: W) -> Result<W::Done, W> {
     ))]
     return Ok(neon::run(work));
     #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-    return ssse3::run(work);
+    return on_x86(work);
     #[allow(unreachable_code, reason = "on the targets without lanes")]
     Err(work)
+}
+
+/// `work` on the widest lanes this CPU has.
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+#[inline(always)]
+fn on_x86<W: Work>(mut work: W) -> Result<W::Done, W> {
+    if let Some(widest) = crate::Widest::found() {
+        match wide::on_avx512(work, widest) {
+            Ok(done) => return Ok(done),
+            Err(same) => work = same,
+        }
+    }
+    // Registers of 16 bytes take so many steps a block that one escape after the other is faster.
+    match crate::Wide::found() {
+        Some(wide) => Ok(wide::on_avx2(work, wide)),
+        None => Err(work),
+    }
 }
 
 /// The bytes of a block that a backslash escapes. `first`: 1 when its first byte is one, and then whether the
@@ -33,6 +50,17 @@ pub(crate) fn behind_backslash(backslash: u64, first: &mut u64) -> u64 {
     let (even, over) = odd_starts.overflowing_add(backslash);
     *first = u64::from(over);
     (EVEN ^ even << 1) & follows
+}
+
+/// Whether this processor works on blocks, for tests of what only they do.
+#[cfg(test)]
+pub(crate) fn has_lanes() -> bool {
+    struct Nothing;
+    impl Work for Nothing {
+        type Done = ();
+        fn run<L: Lanes>(self, _: L) {}
+    }
+    on_lanes(Nothing).is_ok()
 }
 
 /// For each set of the eight bytes of half a register, the places of those outside it, in order.
@@ -121,9 +149,25 @@ pub(crate) trait Lanes: Copy {
     fn meant(self, block: Self::Block, behind: u64) -> Option<Self::Block>;
     /// `block` with the lanes from `at` on, 64 at most, out of `further`.
     fn joined(self, block: Self::Block, further: Self::Block, at: u32) -> Self::Block;
+    /// Whether [`Self::squeezed`] moves all bytes together, for which others have [`Self::closed_up`].
+    const SQUEEZES: bool = false;
+    /// The bytes of `block` at the places in `kept` moved together, in one step.
+    fn squeezed(self, _block: Self::Block, _kept: u64) -> Self::Block {
+        unreachable!("only where it `SQUEEZES`")
+    }
     /// Each eight bytes without those in `dropped`, moved together.
-    fn closed_up(self, block: Self::Block, dropped: u64) -> [[u8; 8]; 8];
+    fn closed_up(self, _block: Self::Block, _dropped: u64) -> [[u8; 8]; 8] {
+        unreachable!("not where it `SQUEEZES`")
+    }
 }
+
+#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+#[allow(
+    unsafe_code,
+    clippy::multiple_unsafe_ops_per_block,
+    reason = "vectors on registers, loads and stores of whole arrays; the CPU was asked first"
+)]
+mod wide;
 
 #[cfg(all(
     any(feature = "simd", feature = "simd-index"),
@@ -325,208 +369,6 @@ mod neon {
                 core::arch::aarch64::vcreate_u64(first * EACH),
                 core::arch::aarch64::vcreate_u64((first + 1) * EACH),
             )
-        }
-    }
-}
-
-#[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
-#[allow(
-    unsafe_code,
-    clippy::multiple_unsafe_ops_per_block,
-    reason = "SSSE3 on registers, loads and stores of whole arrays; the CPU was asked first"
-)]
-mod ssse3 {
-    use super::{ESCAPES, FROM, KEPT, NAMES};
-    use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cvtsi128_si64,
-        _mm_loadl_epi64, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8,
-        _mm_srli_epi16, _mm_storeu_si128, _mm_xor_si128,
-    };
-
-    /// `Err`: this CPU cannot.
-    #[inline]
-    pub(super) fn run<W: super::Work>(work: W) -> Result<W::Done, W> {
-        #[target_feature(enable = "ssse3,popcnt")]
-        fn on<W: super::Work>(work: W) -> W::Done {
-            work.run(Ssse3(()))
-        }
-        if std::is_x86_feature_detected!("ssse3") && std::is_x86_feature_detected!("popcnt") {
-            // SAFETY: the CPU has just been found to have both.
-            return Ok(unsafe { on(work) });
-        }
-        Err(work)
-    }
-
-    /// Made in `run` alone.
-    #[derive(Clone, Copy)]
-    struct Ssse3(());
-
-    type Block = [__m128i; 4];
-
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn bits(block: Block) -> u64 {
-        let [a, b, c, d] = block.map(|lanes| u64::from(_mm_movemask_epi8(lanes).cast_unsigned()));
-        a | b << 16 | c << 32 | d << 48
-    }
-
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn picked(set: __m128i, one: __m128i, other: __m128i) -> __m128i {
-        _mm_or_si128(_mm_and_si128(set, one), _mm_andnot_si128(set, other))
-    }
-
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn meant(block: Block, behind: u64) -> Option<Block> {
-        // SAFETY: loads of whole tables.
-        let (spelled, stands) = unsafe {
-            (
-                _mm_loadu_si128(ESCAPES.0.as_ptr().cast()),
-                _mm_loadu_si128(ESCAPES.1.as_ptr().cast()),
-            )
-        };
-        const EACH: i64 = 0x0101_0101_0101_0101;
-        let weights = _mm_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
-        let behind = _mm_set1_epi64x(behind.cast_signed());
-        let mut wrong = _mm_setzero_si128();
-        let mut nth = 0;
-        let all = block.map(|lanes| {
-            // Each lane sees the byte of the mask that holds its own bit.
-            let spread = _mm_set_epi64x((nth + 1) * EACH, nth * EACH);
-            nth += 2;
-            let own = _mm_and_si128(_mm_shuffle_epi8(behind, spread), weights);
-            let here = _mm_cmpeq_epi8(own, weights);
-            // The bits a shift of eight lanes at once brings in from the one beside are cut off with the rest.
-            let place = _mm_xor_si128(lanes, _mm_srli_epi16::<4>(lanes));
-            let place = _mm_and_si128(place, _mm_set1_epi8(15));
-            let known = _mm_cmpeq_epi8(_mm_shuffle_epi8(spelled, place), lanes);
-            wrong = _mm_or_si128(wrong, _mm_andnot_si128(known, here));
-            picked(here, _mm_shuffle_epi8(stands, place), lanes)
-        });
-        (_mm_movemask_epi8(wrong) == 0).then_some(all)
-    }
-
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn names_escape(block: Block) -> u64 {
-        // SAFETY: loads of whole tables.
-        let (low, high) = unsafe {
-            (
-                _mm_loadu_si128(NAMES.0.as_ptr().cast()),
-                _mm_loadu_si128(NAMES.1.as_ptr().cast()),
-            )
-        };
-        let half = _mm_set1_epi8(15);
-        !bits(block.map(|lanes| {
-            let ends = _mm_shuffle_epi8(low, _mm_and_si128(lanes, half));
-            let starts = _mm_and_si128(_mm_srli_epi16::<4>(lanes), half);
-            let both = _mm_and_si128(ends, _mm_shuffle_epi8(high, starts));
-            _mm_cmpeq_epi8(both, _mm_setzero_si128())
-        }))
-    }
-
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn closed_up(block: Block, dropped: u64) -> [[u8; 8]; 8] {
-        let mut out = [[0; 8]; 8];
-        let sets = dropped.to_le_bytes();
-        for (nth, eight) in out.iter_mut().enumerate() {
-            // SAFETY: a load of a whole table entry.
-            let kept = unsafe { _mm_loadl_epi64(KEPT[usize::from(sets[nth])].as_ptr().cast()) };
-            let kept = _mm_or_si128(kept, _mm_set1_epi8(if nth % 2 == 1 { 8 } else { 0 }));
-            let moved = _mm_shuffle_epi8(block[nth / 2], kept);
-            *eight = _mm_cvtsi128_si64(moved).to_le_bytes();
-        }
-        out
-    }
-
-    // SAFETY of every call below: only `run` makes an `Ssse3`, on a CPU that has it.
-    impl super::Lanes for Ssse3 {
-        type Block = Block;
-
-        #[inline(always)]
-        fn load(self, block: &[u8; 64]) -> Block {
-            let at = |nth: usize| block.as_ptr().wrapping_add(16 * nth).cast();
-            // SAFETY: the array holds the bytes read, at any alignment.
-            unsafe { [0, 1, 2, 3].map(|nth| _mm_loadu_si128(at(nth))) }
-        }
-
-        #[inline(always)]
-        fn store(self, block: Block, to: &mut [u8; 64]) {
-            for (nth, lanes) in block.into_iter().enumerate() {
-                // SAFETY: the array has room for the bytes written.
-                unsafe { _mm_storeu_si128(to.as_mut_ptr().add(16 * nth).cast(), lanes) }
-            }
-        }
-
-        #[inline(always)]
-        fn is_plain(self, block: Block) -> bool {
-            // SAFETY: registers alone, of the SSE2 every such CPU has.
-            unsafe {
-                let of = |lanes| {
-                    _mm_or_si128(
-                        _mm_cmpeq_epi8(lanes, _mm_set1_epi8(b'"'.cast_signed())),
-                        _mm_cmpeq_epi8(lanes, _mm_set1_epi8(b'\\'.cast_signed())),
-                    )
-                };
-                let [a, b, c, d] = block;
-                let any = _mm_or_si128(_mm_or_si128(of(a), of(b)), _mm_or_si128(of(c), of(d)));
-                _mm_movemask_epi8(any) == 0
-            }
-        }
-
-        #[inline(always)]
-        fn equal(self, block: Block, byte: u8) -> u64 {
-            // SAFETY: as above.
-            unsafe {
-                let byte = _mm_set1_epi8(byte.cast_signed());
-                bits(block.map(|lanes| _mm_cmpeq_epi8(lanes, byte)))
-            }
-        }
-
-        #[inline(always)]
-        fn quote_or_control(self, block: Block) -> u64 {
-            // SAFETY: as above.
-            unsafe {
-                let (quote, last) = (_mm_set1_epi8(b'"'.cast_signed()), _mm_set1_epi8(0x1F));
-                bits(block.map(|lanes| {
-                    let control = _mm_cmpeq_epi8(_mm_min_epu8(lanes, last), lanes);
-                    _mm_or_si128(_mm_cmpeq_epi8(lanes, quote), control)
-                }))
-            }
-        }
-
-        #[inline(always)]
-        fn names_escape(self, block: Block) -> u64 {
-            // SAFETY: as above.
-            unsafe { names_escape(block) }
-        }
-
-        #[inline(always)]
-        fn meant(self, block: Block, behind: u64) -> Option<Block> {
-            // SAFETY: as above.
-            unsafe { meant(block, behind) }
-        }
-
-        #[inline(always)]
-        fn joined(self, block: Block, next: Block, at: u32) -> Block {
-            debug_assert!(at <= 64);
-            // SAFETY: `at` is 64 at most, so the 64 bytes read are inside the table; else as above.
-            unsafe {
-                let set = FROM.as_ptr().add(64 - at as usize);
-                [0, 1, 2, 3].map(|nth| {
-                    let set = _mm_loadu_si128(set.add(16 * nth).cast());
-                    picked(set, next[nth], block[nth])
-                })
-            }
-        }
-
-        #[inline(always)]
-        fn closed_up(self, block: Block, dropped: u64) -> [[u8; 8]; 8] {
-            // SAFETY: as above.
-            unsafe { closed_up(block, dropped) }
         }
     }
 }

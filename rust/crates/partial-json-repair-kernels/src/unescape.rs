@@ -93,8 +93,16 @@ fn unescape_with<L: Lanes>(lanes: L, text: &mut [u8], mut from: usize, mut to: u
             quiet = 0;
         }
         let (backslash, quote) = (lanes.equal(block, b'\\'), lanes.equal(block, b'"'));
-        // No block starts behind a backslash that is none's escape itself.
-        let behind = behind_backslash(backslash, &mut 0);
+        // No block starts behind a backslash that is none's escape itself, and one alone is none's. To tell
+        // that saves x86 an eighth of the steps, and Arm none.
+        let behind = if cfg!(target_arch = "x86_64")
+            && !L::SQUEEZES
+            && backslash & backslash.wrapping_sub(1) == 0
+        {
+            backslash << 1
+        } else {
+            behind_backslash(backslash, &mut 0)
+        };
         let dropped = backslash & !behind;
         let closing = quote & !behind;
         if closing != 0 {
@@ -157,6 +165,14 @@ fn write_block<L: Lanes>(
 ) -> Option<usize> {
     debug_assert!(to < from && from + 64 <= text.len());
     let out = text.as_mut_ptr().wrapping_add(to);
+    if L::SQUEEZES {
+        // The same steps for any number of escapes, few enough that no way around them pays.
+        let kept = !dropped & own;
+        let block = lanes.squeezed(lanes.meant(block, behind)?, kept);
+        // SAFETY: `to` is before `from`, so 64 bytes from there end inside the block read, before its last byte.
+        unsafe { lanes.store(block, &mut *out.cast::<[u8; 64]>()) };
+        return Some(kept.count_ones() as usize);
+    }
     let own_bytes = own.count_ones() as usize;
     if dropped & dropped.wrapping_sub(1) == 0 && dropped >> 63 == 0 {
         // The same steps for none and one, since which it is no processor can guess: behind the escape the text
@@ -219,7 +235,7 @@ pub fn unescape(text: &mut [u8], from: usize, to: usize) -> Unescaped {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::thinned;
+    use crate::{lanes::has_lanes, tests::thinned};
     use std::vec::Vec;
 
     /// One escape at a time, as the standard has it, up to where the blocks stop.
@@ -293,11 +309,14 @@ mod tests {
                 written: to,
                 ..
             } = super::unescape(&mut text, 2, 1);
+            if !has_lanes() {
+                assert_eq!((from, to), (2, 1));
+                continue;
+            }
             assert!(
                 from == at || odd != b"\"" && from < at && at - from <= 65,
                 "{from} of {at}"
             );
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             assert!(from > 100, "{from}");
             assert_eq!(
                 text[1..to],
@@ -319,7 +338,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn a_text_with_few_escapes_is_told_from_one_with_many() {
         for (every, mostly_plain) in [(900, true), (60, false)] {
             let mut text = b"\\n".to_vec();
@@ -329,7 +347,8 @@ mod tests {
             }
             text.extend_from_slice(b"\"");
             text.extend_from_slice(&[0; 64]);
-            assert_eq!(super::unescape(&mut text, 2, 1).mostly_plain, mostly_plain);
+            let told = super::unescape(&mut text, 2, 1).mostly_plain;
+            assert!(told == mostly_plain || !has_lanes());
         }
     }
 }

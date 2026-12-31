@@ -68,7 +68,7 @@ if (existsSync(KERNELS)) {
   // `simdutf8` 0.1.5 works out where to read ahead behind the end of a text, in its AVX2 form alone. The
   // processor takes no harm from it, yet Miri ends there: so that crate is read without AVX2.
   for (const [name, features, lanes, tests] of [
-    ["miri: kernels with AVX2", "std,simd,simd-index", "+ssse3,+popcnt,+avx2", []],
+    ["miri: kernels with AVX2", "std,simd,simd-index", "+popcnt,+avx2,+bmi1,+bmi2,+pclmulqdq", []],
     ["miri: UTF-8 checks", "std,simd,simd-index,simd-utf8", "+ssse3,+popcnt", ["utf8"]],
   ] as const)
     step(
