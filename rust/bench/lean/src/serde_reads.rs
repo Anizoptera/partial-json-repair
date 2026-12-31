@@ -1,0 +1,121 @@
+//! The readers behind serde and `parse_converted`: each passes whitespace, strings and numbers with the
+//! same steps as `parse`, in a loop of its own. A change to such a step is counted in all of them.
+
+use partial_json_repair::from_slice;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::hint::black_box;
+
+/// A document with its numbers converted.
+pub fn converted(input: &[u8]) -> usize {
+    usize::from(black_box(partial_json_repair::parse_converted(input)).is_some())
+}
+
+/// A check of a whole document that keeps nothing.
+pub fn skip(input: &[u8]) -> usize {
+    usize::from(from_slice::<IgnoredAny>(input).is_ok())
+}
+
+/// A walk past every value that keeps nothing: how many there are.
+pub fn iter(input: &[u8]) -> usize {
+    from_slice::<Values>(input).map_or(0, |values| values.0)
+}
+
+struct Values(usize);
+
+struct Walk;
+
+macro_rules! scalars {
+    ($($visit:ident: $value:ty,)*) => {$(
+        fn $visit<E>(self, value: $value) -> Result<Values, E> {
+            black_box(value);
+            Ok(Values(1))
+        }
+    )*};
+}
+
+impl<'de> Deserialize<'de> for Values {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(Walk)
+    }
+}
+
+impl<'de> Visitor<'de> for Walk {
+    type Value = Values;
+
+    fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("any value")
+    }
+
+    scalars! {
+        visit_bool: bool,
+        visit_i64: i64,
+        visit_u64: u64,
+        visit_f64: f64,
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Values, E> {
+        black_box(text.len());
+        Ok(Values(1))
+    }
+
+    fn visit_unit<E>(self) -> Result<Values, E> {
+        Ok(Values(1))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Values, A::Error> {
+        let mut count = 1;
+        while let Some(Values(below)) = items.next_element()? {
+            count += below;
+        }
+        Ok(Values(count))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Values, A::Error> {
+        let mut count = 1;
+        while members.next_key::<Values>()?.is_some() {
+            count += members.next_value::<Values>()?.0;
+        }
+        Ok(Values(count))
+    }
+}
+
+/// A record as a caller declares it.
+#[derive(serde::Deserialize)]
+struct Record {
+    id: u64,
+    name: String,
+    score: f64,
+    active: bool,
+    tags: Vec<String>,
+}
+
+/// Two hundred records into the type a caller declares, whatever the case.
+pub fn typed(_: &[u8]) -> usize {
+    static RECORDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let records: Vec<_> = (0..200)
+            .map(|nth| {
+                format!(
+                    r#"{{"id":{nth},"name":"user {nth}","score":{}.{},"active":{},"tags":["a","tag {nth}"]}}"#,
+                    nth % 7,
+                    nth * 37 % 1000,
+                    nth % 3 == 0
+                )
+            })
+            .collect();
+        format!("[{}]", records.join(","))
+    });
+    let records = from_slice::<Vec<Record>>(RECORDS.as_bytes()).unwrap_or_default();
+    records
+        .iter()
+        .map(|record| {
+            black_box((record.id, record.score, record.active));
+            record.name.len() + record.tags.len()
+        })
+        .sum()
+}
+
+/// Records of a source, each as the type its caller names, with the place where it ends.
+pub fn records(input: &[u8]) -> usize {
+    let records = partial_json_repair::AzaJsonParser::default().records::<Values, _>(input);
+    records.filter(Result::is_ok).count()
+}

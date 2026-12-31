@@ -230,7 +230,11 @@ pub(crate) fn text_stop<const ASCII: bool>(bytes: &[u8]) -> usize {
         let found: [uint8x16_t; 4] = core::array::from_fn(|i| hits(Neon::load(&parts[i]).0));
         let any = or(or(found[0], found[1]), or(found[2], found[3]));
         if low_u64(pairwise(any, any)) != 0 {
-            break;
+            for (part, found) in found.into_iter().enumerate() {
+                if let Some(lane) = first_lane(found) {
+                    return at + 16 * part + lane;
+                }
+            }
         }
         at += 64;
     }
@@ -342,6 +346,44 @@ pub(crate) fn between_quotes(quotes: u64) -> u64 {
     )]
     let low = product as u64;
     low
+}
+
+/// [`crate::Blocks::marked`]: four masks, two to a reduction as in [`nesting`].
+#[inline(always)]
+pub(crate) fn marked(block: &[u8; 64], names: &crate::FirstBytes) -> crate::Marked {
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    let weights = Neon::load(&WEIGHTS).0;
+    let (chunks, _) = block.as_chunks::<16>();
+    let v: [uint8x16_t; 4] = core::array::from_fn(|i| Neon::load(&chunks[i]).0);
+    let tree = |m: [uint8x16_t; 4]| -> uint8x16_t {
+        let a = pairwise(and(m[0], weights), and(m[1], weights));
+        let b = pairwise(and(m[2], weights), and(m[3], weights));
+        pairwise(a, b)
+    };
+    let pair = |x: uint8x16_t, y: uint8x16_t| -> (u64, u64) {
+        let both = pairwise(x, y);
+        (low_u64(both), high_u64(both))
+    };
+    let first = Neon::load(&names.by_low_half);
+    let is_first = |x: uint8x16_t| {
+        let half = and(x, splat(15));
+        // SAFETY: NEON is enabled for this build (module `cfg`).
+        let there = unsafe { vqtbl1q_u8(first.0, half) };
+        // SAFETY: NEON is enabled for this build (module `cfg`).
+        unsafe { vceqq_u8(there, x) }
+    };
+    let is_bracket = |x: uint8x16_t| {
+        let folded = or(x, splat(0x20));
+        or(eq(folded, b'{'), eq(folded, b'}'))
+    };
+    let (quote, backslash) = pair(tree(v.map(|x| eq(x, b'"'))), tree(v.map(|x| eq(x, b'\\'))));
+    let (brackets, firsts) = pair(tree(v.map(is_bracket)), tree(v.map(is_first)));
+    crate::Marked {
+        quote,
+        backslash,
+        brackets,
+        firsts,
+    }
 }
 
 /// [`crate::nesting`]. The last pairwise add of a lone reduction folds a vector onto itself and wastes

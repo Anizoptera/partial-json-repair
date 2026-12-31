@@ -42,6 +42,8 @@ pub type Report<'a> = Option<alloc::boxed::Box<AzaJsonDiagnostics<'a>>>;
 ///
 /// `complete` is derived from `cut`, so "complete with a cut" and "incomplete without one" cannot be
 /// built. The value itself is never changed to show incompleteness.
+///
+/// Take a part out with `completion.cut.take()`: it cannot be moved out by a pattern.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AzaJsonCompletion {
     /// Where the source ended inside the value; `None` when the source finished it. Boxed because it
@@ -55,6 +57,22 @@ pub struct AzaJsonCompletion {
     /// (`AzaJsonSelectedParser::stop_after_matches`): the source offset past which nothing was read,
     /// so nothing after it was checked. `None` whenever the whole input was read.
     pub unchecked_from: Option<usize>,
+}
+
+// As for the limits below: every outcome is dropped and nearly none holds a cut, yet the code that frees one
+// saved six registers before it looked. Records of ten bytes took 5% longer.
+impl Drop for AzaJsonCompletion {
+    #[inline(always)]
+    fn drop(&mut self) {
+        #[cold]
+        #[inline(never)]
+        fn release(cut: alloc::boxed::Box<AzaJsonCut>) {
+            drop(cut);
+        }
+        if let Some(cut) = self.cut.take() {
+            release(cut);
+        }
+    }
 }
 
 /// The limits that cut content from a value, read as a slice.

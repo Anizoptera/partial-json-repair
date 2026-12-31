@@ -130,9 +130,8 @@ fn repairs_preserve_digits_and_independent_policy() {
     }
 }
 
-// Red when an exact number stored as a span of the input (`DocumentBuilder::exact_number`) is
-// detached wrongly: `into_owned` must move it into the owned side store, since a span left behind
-// reads freed input and an arena entry reads as the wrong number.
+// Red when a value that outlives its input still reads its digits there: `into_owned` has to leave it with
+// a text of its own.
 #[test]
 fn exact_numbers_read_the_same_borrowed_and_owned() {
     let parser = AzaJsonParser {

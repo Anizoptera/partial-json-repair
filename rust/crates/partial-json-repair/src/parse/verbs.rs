@@ -1090,7 +1090,7 @@ mod tests {
                 show(cut),
                 "{input}"
             );
-            let got_kind = got.completion.and_then(|c| c.cut).map(|c| c.kind);
+            let got_kind = got.completion.and_then(|c| Some(c.cut.as_ref()?.kind));
             assert_eq!(got_kind, Some(kind), "{input}");
         }
         assert_eq!(show("0."), alloc::format!("{:?}", parse("0").value.root()));
@@ -1113,7 +1113,11 @@ mod tests {
                 .iter()
                 .map(|item| alloc::format!("{item:?}"))
                 .collect();
-            (items, got.completion.and_then(|completion| completion.cut))
+            (
+                items,
+                got.completion
+                    .and_then(|mut completion| completion.cut.take()),
+            )
         };
         let show = |value: crate::AzaJson<'_>| alloc::format!("{value:?}");
         let (inf, neg) = (

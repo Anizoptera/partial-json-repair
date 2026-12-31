@@ -21,8 +21,6 @@ simd-index = []
 # UTF-8 validation (`utf8_text`) by `simdutf8`, the validator sonic-rs runs: `ours:transcript/1024` read
 # 5.82/B on it against 5.93/B on our own NEON lookup check, so it is the one validator here.
 simd-utf8 = ["dep:simdutf8"]
-# NEON JSON string escaping alone (`escape_into`), judged as its own tier like `simd-index`.
-escape-neon = []
 # Asking an x86_64 CPU at run time for the wider vectors it has.
 std = ["simdutf8?/std"]
 

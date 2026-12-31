@@ -11,6 +11,8 @@
 
 #[cfg(feature = "select")]
 use super::matched::{Answer, FirstMatches};
+#[cfg(feature = "std")]
+use super::whole::{CallText, WholeText};
 use super::whole::{EveryValue, FirstCall, Verb};
 use super::{AzaJsonInput, WHOLE_INPUT_SLICE, bare};
 use crate::AzaJsonDocument;
@@ -181,6 +183,31 @@ impl<'a, 'p> AzaJsonManyOperation<'a, 'p> {
             Some(failure) => Many::Refused(Some(Err(bare(failure, options.diagnostics)))),
             None => Many::Values(Box::new(EveryValue::new(options, input))),
         })
+    }
+
+    /// The values of `text`, whose settings are known to stand.
+    #[cfg(feature = "std")]
+    pub(super) fn over(options: &'p AzaJsonParser, text: CallText<'a>) -> Self {
+        Self(Many::Values(Box::new(EveryValue::over(options, text))))
+    }
+
+    /// Those from `line` on ([`EveryValue::starting_at`]).
+    #[cfg(feature = "std")]
+    pub(super) fn starting_at(
+        options: &'p AzaJsonParser,
+        text: WholeText<'a>,
+        line: usize,
+    ) -> Self {
+        let values = EveryValue::starting_at(options, text, line);
+        Self(Many::Values(Box::new(values)))
+    }
+
+    #[cfg(feature = "std")]
+    pub(super) fn values(&mut self) -> Option<&mut EveryValue<'a, 'p>> {
+        match &mut self.0 {
+            Many::Values(values) => Some(values),
+            Many::Refused(_) => None,
+        }
     }
 }
 

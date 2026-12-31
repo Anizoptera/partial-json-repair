@@ -8,26 +8,29 @@ Batch changes sharing a decision. Use the quick loop in `rust/docs/gate.md` and 
 
 **Done** means: the named input returns the stated result through every public call the entry names, a test holds it and was seen red first, and the entry is deleted.
 
-**THE QUEUE** holds the next work on the crate. The last batch passed its closing checks.
+**THE QUEUE** holds the next work on the crate, correct JSON before damaged and the largest gap first.
 
-1. **A list whose items each have one closer too many costs more a byte the longer it is.** For `[[1]],[2]],…` typed records take 221 instructions a byte in 24 KB and 454 in 192 KB, and a live view fed 64 bytes at a time takes 18 times what other damage costs (`damaged/extra-close` in `rust/bench/shapes.ts`). A caller with a long damaged reply waits for it.
-  - [ ] Name what is read again for each closer, and read it once. The sweep then lists `extra-close` under neither heading.
+1. **Rows where a rival costs less, the largest ratio first.** Judge each by cycles as well as instructions: a row can take fewer instructions and still wait (`rust/docs/reader-work.md#where-the-next-read-begins`). Every fix is counted on Arm and x86, and no other row may cost more.
+  - [ ] Text read with its numbers converted (`ours-converted`): 1.2 times the cycles of simdjson on `apache_builds` and of yyjson on `marine_ik` and `jiter-big`, 1.03 to 1.08 on `canada`, `poet`, `instruments`, `jiter-pass1` and `random`, with fewer instructions on all. The time goes to wrong guesses of where a string or a number ends. `rust/docs/rejected-designs.md` lists what lost already, so this needs a new premise.
+  - [ ] Small nested input (`jiter-pass2`, 52 bytes): `parse` 1.1 times yyjson, `ours-iter` 1.2 times the instructions of jiter, `ours-skip` 1.5 times its cycles.
+  - [ ] `ours-many:records-string`, records of one string each: the instructions of simdjson and 1.2 times its cycles. Ours leave as an outcome each, simdjson's as a cursor.
+  - [ ] `get-stop:transcript`, one field at the start of a text: 0.94 of the instructions of sonic-rs and 1.25 times its cycles, 40 more a call.
+  - [ ] Looking up an item in a parsed value (`ours-edit-items`): 1.4 times the instructions of simd-json, cycles 1.06. Making a list item by item (`ours-edit-push`): 1.2 times the instructions of serde_json, fewer cycles.
+  - [ ] `ours-rs-canada-second`, the second number of each point: 1.1 times the instructions of simdjson, cycles 1.03. `ours-rs-google-steps` and `ours-search-rare`: 1.1 times the instructions, fewer cycles.
+  - [ ] Say in the row's record where a cheaper rival does less, since that is no gap: `json5-*` (no JSON5 read, only refused or passed on), `ours-unbounded:deep`, `ours-skip:jiter-unicode_dense` (jiter passes over a string without checking its UTF-8), `ours-span:lossy`, `ours-many:lossy` and `damage-*` (other values), `ours-view` against a rival that reads again, `ours-skip-frequent`, `ours-opt-*` and `ours-sel-opt-*` (a setting the rival lacks), `ours-reader:records-number` (ours reads from a reader, serde_json a slice).
 
 ## Small oddities
 
 - [ ] Rust: `parse` of a list of literals (`ours:jiter-true_array`) takes 2.3% more instructions and 5 to 6% more cycles on Arm than at `115259cd`, and about 10% fewer instructions on x86. `ac642af2` already gave back most of the cycles that reading ahead had lost.
 - [ ] Rust: `ours:jiter-string_array` takes about 11% longer on the AMD EPYC 9V45 than at `e9391052`, in two runs. Instructions and cycles are level on Arm and in the x86 translation, so where the code lies in memory is the likely cause, not a proven one.
+- [ ] Rust: a live view of `[[1]],[2]],…`, a list whose items each close it once too often, copies all values at each feed (`damaged/extra-close` in `rust/bench/shapes.ts`): 3,200 instructions a byte in 192 KB, 980 in 24 KB. Every view tries a list around the root and takes it away again.
+- [ ] TypeScript: reading a long log on several workers, as `parse_many_on_threads` does in Rust, is missing.
 - [ ] TypeScript: a selection over values joined by commas without brackets (`[1],[2]`) sees only the first; a whole read returns the list of both.
 
 ## Rivals not counted yet
 
-None of these decides open work: the search design is chosen. Give new ones their own count of just their rows, since `insn.ts` refuses to compare builds whose dependencies differ.
-
-- [ ] **Check the answers of rivals on clean input.** 2,359 calls are recorded without a verdict.
 - [ ] **Rivals' own benchmark cases:** add each input file and operation they publish that serves a caller job and is missing here.
-- [ ] **Benchmark deltajson.** Read from its source: it stops at the first syntax error and copies every finished value for each snapshot, so it can only be a rival for clean live views. The release is younger than Cargo's publish cooldown; count it once that has passed.
-- [ ] **Benchmark JSONSki** ([Rust wrapper](https://github.com/automatalab/jsonski)) on direct paths, first match and all matches. It skips containers without reading their members.
-- [ ] **Benchmark the rsonpath author's lookup-table design** ([paper](https://gienieczko.com/rsonpath-lut-paper)) if its code runs; otherwise price its table from the paper on our inputs.
+- [ ] **Benchmark JSONSki** ([Rust wrapper](https://github.com/automatalab/jsonski)) on direct paths, first match and all matches. It needs an x86 processor with AVX2, so only a runner can time it.
 
 ## Held until the maintainer authorizes it
 

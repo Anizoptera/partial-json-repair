@@ -148,10 +148,6 @@ pub(crate) struct Log {
     /// arithmetic writes it; the stream keeps what is told of it (`Buffer::keep_places`). Compare
     /// such counts signed.
     pub(crate) origin: usize,
-    /// Where each value of the root starts and ends, for a caller who has selected values located
-    /// and may not have their text any more.
-    #[cfg(feature = "select")]
-    pub(crate) values: Option<Vec<(usize, usize)>>,
     /// Where the root starts. The text being read may start later, once its start was let go.
     pub(crate) start: usize,
     pub(crate) repairs: Vec<Logged>,
@@ -165,20 +161,32 @@ pub(crate) struct Log {
     pub(super) malformed: usize,
     /// Which value of the input it is about, counted from zero.
     pub(crate) index: usize,
+    /// The caller's limit on errors, or a depth they want to fail at, ended the read here.
+    pub(crate) stopped: bool,
+    /// Something in it but a wrong closer was read by where the text ends.
+    pub(super) rests_on_the_end: bool,
+    /// Made once there is something to put there. The log goes with a value from its first byte to the
+    /// caller's answer, and of a short one more was spent on moving empty lists than on reading it.
+    pub(crate) seldom: Option<alloc::boxed::Box<Seldom>>,
+}
+
+/// What few values have something to say of.
+#[derive(Clone, Default)]
+pub(crate) struct Seldom {
+    /// Where each value of the root starts and ends, for a caller who has selected values located
+    /// and may not have their text any more.
+    #[cfg(feature = "select")]
+    pub(crate) values: Option<Vec<(usize, usize)>>,
     /// What a limit of the caller's cut: the first place of each kind.
     pub(crate) limited: Vec<(AzaJsonRepairKind, usize, AzaJsonSourcePath<'static>)>,
     /// The limit on kept content or on undecided text the caller wants to fail at, and where.
     pub(crate) limit: Option<(crate::AzaJsonResource, usize)>,
-    /// The caller's limit on errors, or a depth they want to fail at, ended the read here.
-    pub(crate) stopped: bool,
     /// Dangerous keys met, by their place among the parser's names, and how often.
     pub(crate) blocked: Vec<(usize, usize)>,
     /// How many repairs of each kind left with parts of the value handed out before.
     pub(crate) earlier: Vec<(AzaJsonRepairKind, usize)>,
     /// What wrong closers were read by, for the lines behind (`precedent`).
     pub(super) closers: ClosersAsked,
-    /// Something else in it was read by where the text ends.
-    pub(super) rests_on_the_end: bool,
 }
 
 /// By which counts of the closers left in the text wrong ones were read. A count further on that
@@ -229,6 +237,32 @@ impl ClosersAsked {
 }
 
 impl Log {
+    /// For a change that puts something there.
+    pub(crate) fn seldom_mut(&mut self) -> &mut Seldom {
+        self.seldom.get_or_insert_default()
+    }
+
+    /// What a limit of the caller's cut.
+    pub(crate) fn limited(&self) -> &[(AzaJsonRepairKind, usize, AzaJsonSourcePath<'static>)] {
+        self.seldom.as_ref().map_or(&[], |seldom| &seldom.limited)
+    }
+
+    pub(crate) fn limit(&self) -> Option<(crate::AzaJsonResource, usize)> {
+        self.seldom.as_ref()?.limit
+    }
+
+    /// See [`Seldom::values`].
+    #[cfg(feature = "select")]
+    pub(crate) fn values(&self) -> Option<&Vec<(usize, usize)>> {
+        self.seldom.as_ref()?.values.as_ref()
+    }
+
+    /// What wrong closers were read by, if any was met.
+    pub(super) fn closers(&self) -> Option<&ClosersAsked> {
+        let closers = &self.seldom.as_ref()?.closers;
+        (!closers.is_empty()).then_some(closers)
+    }
+
     /// Whether it holds nothing a caller is told, and nothing in the value rests on where the text ends
     /// but how wrong closers were read.
     pub(super) fn is_silent(&self) -> bool {
@@ -237,24 +271,28 @@ impl Log {
             && self.malformed == 0
             && self.repairs.is_empty()
             && self.refusals.is_empty()
-            && self.limited.is_empty()
-            && self.limit.is_none()
-            && self.blocked.is_empty()
-            && self.earlier.is_empty()
+            && self.seldom.as_ref().is_none_or(|seldom| {
+                seldom.limited.is_empty()
+                    && seldom.limit.is_none()
+                    && seldom.blocked.is_empty()
+                    && seldom.earlier.is_empty()
+            })
     }
 
     /// Every place it holds but its own start, and whether it is told as a refusal.
     pub(super) fn places(&mut self, mut each: impl FnMut(&mut usize, bool)) {
         self.repairs.iter_mut().for_each(|r| each(&mut r.at, false));
         self.refusals.iter_mut().for_each(|r| each(&mut r.at, true));
-        self.limited
-            .iter_mut()
-            .for_each(|(_, at, _)| each(at, false));
-        if let Some((_, at)) = &mut self.limit {
+        let Some(seldom) = &mut self.seldom else {
+            return;
+        };
+        let limited = seldom.limited.iter_mut();
+        limited.for_each(|(_, at, _)| each(at, false));
+        if let Some((_, at)) = &mut seldom.limit {
             each(at, false);
         }
         #[cfg(feature = "select")]
-        for (from, to) in self.values.iter_mut().flatten() {
+        for (from, to) in seldom.values.iter_mut().flatten() {
             each(from, false);
             each(to, false);
         }
@@ -263,7 +301,11 @@ impl Log {
     /// The values moved within their document, each to its place in `moved` or away (`NONE`).
     #[cfg(feature = "select")]
     pub(crate) fn values_moved(&mut self, moved: &[usize]) {
-        let Some(values) = &mut self.values else {
+        let Some(values) = self
+            .seldom
+            .as_mut()
+            .and_then(|seldom| seldom.values.as_mut())
+        else {
             return;
         };
         let old = core::mem::take(values);
@@ -322,8 +364,8 @@ impl Log {
         at: usize,
         path: impl FnOnce() -> AzaJsonSourcePath<'static>,
     ) {
-        if self.limited.iter().all(|(known, ..)| *known != kind) {
-            self.limited.push((kind, at, path()));
+        if self.limited().iter().all(|(known, ..)| *known != kind) {
+            self.seldom_mut().limited.push((kind, at, path()));
         }
     }
 
@@ -331,9 +373,10 @@ impl Log {
         let Some(key) = options.dangerous_key_index(key) else {
             return;
         };
-        match self.blocked.iter_mut().find(|(seen, _)| *seen == key) {
+        let blocked = &mut self.seldom_mut().blocked;
+        match blocked.iter_mut().find(|(seen, _)| *seen == key) {
             Some((_, count)) => *count += 1,
-            None => self.blocked.push((key, 1)),
+            None => blocked.push((key, 1)),
         }
     }
 
@@ -708,6 +751,8 @@ pub(super) struct Recovery<'t, 'p> {
     /// With a decoded prefix, unclosed_to is the read cursor and this
     /// is the write cursor. Offsets survive a move of the text buffer.
     decoded_to: Option<core::num::NonZeroUsize>,
+    /// Kept over a pause: a reader that knew nothing would guess anew at every piece of a stream.
+    blocks_from: super::BlocksFrom,
     /// Every number recovery normalized. Its values stand past the input's end (`Self::digits_at`)
     /// until the document is finished.
     digits: Vec<u8>,
@@ -888,6 +933,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
             reach,
             unclosed_to: 0,
             decoded_to: None,
+            blocks_from: super::BlocksFrom::default(),
             digits: Vec::new(),
             vals,
             open: NONE,
@@ -974,6 +1020,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
             unlisted,
             malformed_at,
             options: _,
+            blocks_from,
             text,
             held,
             reach,
@@ -1041,6 +1088,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
             unlisted,
             malformed_at,
             options,
+            blocks_from,
             text,
             held,
             reach,
@@ -1110,9 +1158,10 @@ impl<'t, 'p> Recovery<'t, 'p> {
         let read = core::mem::take(&mut self.unclosed_to);
         self.hold(self.reach.min(self.json.len()));
         let base = self.text.as_mut_ptr();
-        let mut reader = Growing::reader(base, self.held, &mut self.vals, 0);
+        let mut reader = Growing::reader((base, self.held), &mut self.vals, 0, self.blocks_from);
         let at = |i| base.wrapping_add(i);
         let closed = reader.text_on(at(self.at + 1), at(written), at(read));
+        self.blocks_from = reader.blocks_from;
         if let Some((value, after)) = closed {
             let end = reader.offset(after) as usize;
             match (self.want, self.json[..self.held].get(end)) {
@@ -1238,7 +1287,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         };
         self.note_places();
         self.count_what_stayed();
-        self.log.rests_on_the_end = self.at_the_end && self.log.closers.is_empty();
+        self.log.rests_on_the_end = self.at_the_end && self.log.closers().is_none();
         #[cfg(feature = "select")]
         if let Some(picks) = &picks {
             picks.spell_out_left(self);
@@ -1263,7 +1312,7 @@ impl<'t, 'p> Recovery<'t, 'p> {
         if unbraced && let Some(root) = vals.first_mut() {
             root.tag |= UNBRACED;
         }
-        let mut doc = Doc { text, vals };
+        let mut doc = Doc::of(text, vals);
         #[cfg(feature = "select")]
         if let Some(picks) = &picks {
             picks.forget_noted(&mut log);
@@ -1286,15 +1335,17 @@ impl<'t, 'p> Recovery<'t, 'p> {
             doc.log_keys(json, places.as_deref(), options, &settled, &mut log);
             #[cfg(feature = "select")]
             {
-                log.values = places.filter(|_| locates);
-                log.values_moved(settled.moved());
+                if let Some(places) = places.filter(|_| locates) {
+                    log.seldom_mut().values = Some(places);
+                    log.values_moved(settled.moved());
+                }
             }
             doc.vals = settled.vals;
             kept = None;
         } else {
             #[cfg(feature = "select")]
-            {
-                log.values = places.filter(|_| locates);
+            if let Some(places) = places.filter(|_| locates) {
+                log.seldom_mut().values = Some(places);
             }
         }
         #[cfg(feature = "select")]
@@ -1947,11 +1998,8 @@ impl Recovery<'_, '_> {
                 path.insert(0, Step::Index(0));
             }
         }
-        for (.., path) in log
-            .limited
-            .iter_mut()
-            .filter(|(_, at, _)| list && inside(*at))
-        {
+        let limited = log.seldom.iter_mut().flat_map(|seldom| &mut seldom.limited);
+        for (.., path) in limited.filter(|(_, at, _)| list && inside(*at)) {
             path.insert(0, Step::Index(0));
         }
         // Closed containers hold their size, not positions, so the values may move together.
@@ -2244,7 +2292,7 @@ impl Recovery<'_, '_> {
         loop {
             let passed = !extra || self.between_tokens();
             // Whether this is data at all may still be open: then the read goes on to find out.
-            if self.log.stopped && (self.log.limit.is_some() || self.is_settled()) {
+            if self.log.stopped && (self.log.limit().is_some() || self.is_settled()) {
                 return End::Stopped;
             }
             if !passed {
@@ -2434,7 +2482,7 @@ impl Recovery<'_, '_> {
                             }
                             if self.room.is_some() {
                                 self.charge(true);
-                                if self.log.limit.is_some() {
+                                if self.log.limit().is_some() {
                                     return End::Stopped;
                                 }
                             }
@@ -2688,6 +2736,7 @@ impl Recovery<'_, '_> {
             high: false,
             lone: false,
             last_length: super::LastLength::default(),
+            blocks_from: self.blocks_from,
             trailing: in_place && self.switches.allows(Repair::TrailingComma),
             stop: Stop::NEVER,
             comments: Some(&mut passed),
@@ -2708,6 +2757,7 @@ impl Recovery<'_, '_> {
         };
         let closed = reader.containers::<true>(cur, &from);
         let (stop, left, lone) = (reader.stop, reader.depth_left, reader.lone);
+        self.blocks_from = reader.blocks_from;
         self.restore(window, self.held.min(window + PAD));
         self.depth = self.depth + depth_left - left;
         let before = (self.comma.take(), self.last_end);

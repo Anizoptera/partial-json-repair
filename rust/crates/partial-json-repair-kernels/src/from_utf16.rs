@@ -291,6 +291,7 @@ mod ssse3 {
 #[cfg(test)]
 mod tests {
     use super::{Plain, push_utf16, write};
+    use crate::tests::thinned;
     use core::mem::MaybeUninit;
     use std::vec::Vec;
 
@@ -302,9 +303,9 @@ mod tests {
             0xFFFF,
         ];
         for of in [0x61_u16, 0x416, 0x65E5] {
-            for len in (0..40).chain([63, 64, 65, 72, 130]) {
-                for at in 0..len {
-                    for first in odd {
+            for len in thinned((0..40).chain([63, 64, 65, 72, 130]), 11) {
+                for at in thinned(0..len, 7) {
+                    for first in thinned(odd.into_iter(), 5) {
                         for second in [of, 0xD83D, 0xDE42] {
                             let mut units = std::vec![of; len];
                             units[at] = first;

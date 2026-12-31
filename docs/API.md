@@ -439,7 +439,7 @@ value IS recovered JSON.
 `AzaJsonRecover` and `Deserialize`, and choosing by trait would change defaults, repairs and error
 lists when a derive or feature is added.
 
-`from_str`, `from_slice` and `from_reader` keep serde_json's promise: strict JSON, whole input. A repair, prose or a second value returns `AzaJsonTypedFailure::NotStrict` with the recovered value and the first repair's kind and path, so code that swaps serde_json imports never accepts damaged input silently. `parse_typed` accepts the same input; ask for a report to see what changed. Both allow whitespace, a byte-order mark (UTF-16 and UTF-32 bytes included) and duplicate keys, and turn an unpaired surrogate escape into U+FFFD.
+`from_str`, `from_slice` and `from_reader` keep serde_json's promise: strict JSON, whole input. A repair, prose or a second value returns `AzaJsonTypedFailure::NotStrict` with the recovered value and the first repair's kind and path, so code that swaps serde_json imports never accepts damaged input silently. `parse_typed` accepts the same input; ask for a report to see what changed. Both allow whitespace, a byte-order mark (UTF-16 and UTF-32 bytes included) and duplicate keys. No Rust string holds an unpaired surrogate: the strict calls refuse one with `AzaJsonTypedFailure::Conversion`, which keeps the value, and `parse_typed` replaces it and lists its path in `replaced`.
 
 Rust typed readers keep the original I/O error and any available recovery, including completion and requested diagnostics. `from_reader` retains the first recovered value; `records` retains its undelivered record and never repeats records already returned. A failed read never returns an ordinary typed success.
 
@@ -564,7 +564,9 @@ Rust calls by job. A free function uses the defaults, the method of the same nam
 | Job | Call | Gives |
 | --- | --- | --- |
 | Read one value | `parse` | `AzaJsonDocument` with its completion |
+| Look something up in a parsed value | `AzaJsonDocument::get` and `item`, then `number`, `text` or `value` | An `AzaJsonPlace`: two words, so a way of many steps builds nothing |
 | Read every value of a text | `parse_many` | An iterator of outcomes, each value read when it is asked for |
+| Read a long log on all cores | `parse_many_on_threads` [`std`] | What your function makes of each stretch of values, in order. 64 MB of records take about a tenth of the time on 12 cores |
 | Get clean JSON text | `repair` | The source itself where nothing had to change |
 | Locate a value in prose | `find_json_span` | Its extent |
 | Fill a struct from a damaged reply | `parse_typed` [`serde`] | The struct and the paths of replaced text. A cut value is a failure that carries what was recovered |
@@ -585,9 +587,9 @@ Rust calls by job. A free function uses the defaults, the method of the same nam
 
 `AzaJsonDocument::root()` returns an `AzaJson<'_>` view of null, booleans, numbers, lossless strings, arrays, ordered objects, or
 explicitly enabled undefined. `AzaJsonNumber<'a>` distinguishes ordinary floating point from exact
-tokens. Deserializing preserves that distinction: an exact number reaches the narrowest integer that
-holds it, and a magnitude no double can hold reaches a text field as its digits rather than becoming
-infinity. `AzaJsonString<'a>` carries recovered strings, repaired text and diagnostic context; it exposes
+tokens. Deserializing gives a number as the type asks for it. An integer field, 128 bits wide included,
+gets every digit or an error. A `String`, an `AzaJsonDocument` or an `AzaJsonRaw` gets the digits of an exact number. A float, and a type that asks for
+nothing in particular (`serde_json::Value`), gets the nearest double, and an error past what that float can hold. `AzaJsonString<'a>` carries recovered strings, repaired text and diagnostic context; it exposes
 checked `as_str()` and lossless `code_units()`. Object lookup accepts text or code units, so a lone surrogate key remains addressable.
 `into_owned()` releases the result's dependency on source storage. Public wrappers hide storage
 layout; they do not expose a particular hash table or string encoding as a permanent contract.
@@ -608,7 +610,7 @@ returns a `Stream` of typed results without choosing an executor. It is a siblin
 `async` module because `async` is a keyword: a module of that name is only reachable as `r#async`,
 a wart every call site would pay. Preserve the source error type as a generic parameter.
 
-Reading a JSON Lines file in Rust: map it into memory (the `memmap2` crate) and call `parse_many` on the mapped bytes. That is the cheapest route and keeps memory flat at any file size, since the page cache holds the bytes; reading the file into a `String` or `Vec` first costs a few percent more work and memory equal to the file. A source that is not a file (a socket, a pipe) goes through `parse_stream(read_chunks(reader))`: memory stays flat too, at about 1.7 times the work of the mapped read.
+Reading a JSON Lines file in Rust: map it into memory (the `memmap2` crate) and call `parse_many` on the mapped bytes. That is the cheapest route and keeps memory flat at any file size, since the page cache holds the bytes; reading the file into a `String` or `Vec` first costs a few percent more work and memory equal to the file. `parse_many_on_threads` lets several cores read the same bytes at once. A source that is not a file (a socket, a pipe) goes through `parse_stream(read_chunks(reader))`: memory stays flat too, at about 1.7 times the work of the mapped read.
 Drop stops parser-owned work; callers needing asynchronous source cleanup explicitly await `close` —
 in Rust `into_source` hands the source back for that, since no `Drop` can await.
 The same drain core serves synchronous, asynchronous, and manual callers.
@@ -1623,8 +1625,8 @@ if (shown.ok && shown.value !== undefined) {
 from serde conversion, `parse_typed::<T: Deserialize>`: projection gives partials, schema repairs and
 every departure from the shape; serde runs the caller's `Deserialize` and stops at its first error. A conversion failure
 carries the recovered `AzaJson` value beside the serde error. Typed projection returns `AzaJsonSuccess<AzaJsonConverted<T>>`: `value.value` holds the application value and `value.replaced` lists lone-surrogate replacement paths, independently of requested diagnostics; `fail_fast` refuses those conversions. Serde's `flatten`, internally tagged and
-untagged enums buffer through serde's private content type, which loses 128-bit integers and exact
-numbers; such types should derive `AzaJsonRecover`.
+untagged enums buffer through serde's private content type, which holds no 128-bit integer and no exact
+number, so those arrive as the nearest double; such types should derive `AzaJsonRecover`.
 
 ## Inputs
 

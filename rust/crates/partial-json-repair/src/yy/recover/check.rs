@@ -639,28 +639,20 @@ pub(super) fn number_end(json: &[u8], at: usize) -> Option<usize> {
 
 /// Where the closing quote of the JSON string whose body starts at `at` stands, if it is one.
 #[inline(always)]
-pub(crate) fn string_end(json: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        at = plain_to(json, at);
-        match *json.get(at)? {
-            b'"' => return Some(at),
-            b'\\' => at = escape_end(json, at)?,
-            _ => return None,
-        }
+pub(crate) fn string_end(json: &[u8], at: usize) -> Option<usize> {
+    // Most strings hold no escape, and those the first stop ends.
+    let mut end = at + partial_json_repair_kernels::string_stop(json.get(at..)?);
+    if json.get(end) != Some(&b'"') {
+        end = partial_json_repair_kernels::text_end(json, end);
     }
+    (json.get(end) == Some(&b'"')).then_some(end)
 }
 
 /// [`string_end`] of a string that may hold control bytes as they are.
 #[cold]
-pub(super) fn string_end_past_controls(json: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        at = plain_to(json, at);
-        match *json.get(at)? {
-            b'"' => return Some(at),
-            0..0x20 => at += 1,
-            _ => at = escape_end(json, at)?,
-        }
-    }
+pub(super) fn string_end_past_controls(json: &[u8], at: usize) -> Option<usize> {
+    let end = partial_json_repair_kernels::text_end_past_controls(json, at);
+    (json.get(end) == Some(&b'"')).then_some(end)
 }
 
 /// The first byte at or after `at` that a JSON string cannot hold as it is.

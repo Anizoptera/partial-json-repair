@@ -13,7 +13,7 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 use super::{
-    Doc, Kind,
+    Doc, Kind, SharedDoc,
     at_path::{Every, Placed, value_at_path, value_from},
     excerpts::{Excerpt, Excerpts, closing_quote},
     found::{Alone, Found, Hit, Place},
@@ -131,16 +131,20 @@ pub(crate) fn search_each(
     input: &[u8],
     labels: &AnyDepth,
     options: &AzaJsonParser,
-    each: &mut impl FnMut(&Doc, usize),
+    each: &mut impl FnMut(&SharedDoc, usize),
 ) -> Option<()> {
     if !options.repairs_all() {
         return None;
     }
     let mut excerpts = Excerpts::of(input, false, options.max_depth.get());
     reach(input, labels, options, &mut excerpts, &mut |reached| {
-        let doc = reached.recovered.as_ref();
+        let recovered = reached.recovered.map(SharedDoc::from);
+        let doc = match &recovered {
+            Some(doc) => doc,
+            None => reached.excerpts.doc(),
+        };
         for &(at, _) in reached.matches {
-            each(doc.unwrap_or_else(|| reached.excerpts.doc()), at);
+            each(doc, at);
         }
         reached.excerpts.clear();
     })
@@ -149,13 +153,13 @@ pub(crate) fn search_each(
 /// The document that holds what was found below one key.
 pub(crate) enum Holds<'r> {
     /// With what was read before, if that is kept.
-    Shared(&'r Doc),
+    Shared(&'r SharedDoc),
     /// Recovery read the value alone.
-    Alone(Doc),
+    Alone(SharedDoc),
 }
 
 impl Holds<'_> {
-    pub(crate) const fn doc(&self) -> &Doc {
+    pub(crate) const fn doc(&self) -> &SharedDoc {
         match self {
             Self::Shared(doc) => doc,
             Self::Alone(doc) => doc,
@@ -192,6 +196,7 @@ pub(crate) fn search_below(
     }
     let depth = options.max_depth.get().checked_sub(to.len())?;
     let mut every = Every::of(input, utf8, depth, true);
+    let mut listed = None;
     let mut text = None;
     let (mut key, mut end) = next_key(input, 0, label);
     while key < input.len() {
@@ -210,7 +215,7 @@ pub(crate) fn search_below(
         let next = (known && !to.is_empty()).then(|| next_key(input, start, label));
         if let Some(next) = next
             && !super::at_path::array_contains_label(input, start, next.0)
-            && let Some(close) = every.follow(start, to)
+            && let Some(close) = every.follow(start, to, &mut listed)
             && next.0 >= close
         {
             if let Some(places) = &mut every.places
@@ -255,7 +260,7 @@ pub(crate) fn search_below(
                 from = from.max(key + len);
                 if doc.bytes(Doc::ROOT + 1) == label {
                     below(Below {
-                        holds: Holds::Alone(doc),
+                        holds: Holds::Alone(doc.into()),
                         values: &[(start, from, Doc::ROOT + 2)],
                         whole: true,
                     });

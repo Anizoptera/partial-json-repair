@@ -12,9 +12,8 @@ use core::cmp::Ordering;
 
 #[cfg(any(test, feature = "conformance"))]
 use crate::canonical::{AzaJsonCanonical, write_f64};
-use crate::document::node::{Kind, Node};
-use crate::document::store::{Document, DocumentBuilder, Open};
-use crate::document::view::{Items, Members};
+use crate::document::view::{Items, Members, Place};
+use crate::yy::{DocHandle, build::Written};
 
 /// A JSON string, or a JavaScript one that JSON cannot spell.
 ///
@@ -35,32 +34,141 @@ pub enum AzaJsonString<'a> {
 
 /// The reference tokens of an RFC 6901 pointer, `~1` and `~0` unescaped; `None` when a non-empty
 /// pointer lacks its leading `/`. The empty pointer yields no token: it names the root.
-pub(crate) fn pointer_tokens(pointer: &str) -> Option<impl Iterator<Item = Cow<'_, str>>> {
-    let rest = if pointer.is_empty() {
-        None
-    } else {
-        Some(pointer.strip_prefix('/')?)
-    };
-    Some(
-        rest.into_iter()
-            .flat_map(|rest| rest.split('/'))
-            .map(|token| {
-                if token.contains('~') {
-                    Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
-                } else {
-                    Cow::Borrowed(token)
+#[inline]
+pub(crate) fn pointer_tokens(pointer: &str) -> Option<PointerTokens<'_>> {
+    match pointer.as_bytes().first() {
+        Some(b'/') => Some(PointerTokens {
+            pointer,
+            next: Some(1),
+        }),
+        Some(_) => None,
+        None => Some(PointerTokens {
+            pointer,
+            next: None,
+        }),
+    }
+}
+
+/// See [`pointer_tokens`]. A pointer is read anew at every lookup, and its tokens are too short for a
+/// search to repay its call: eight bytes at a time in one word tell where one ends and its escapes.
+pub(crate) struct PointerTokens<'p> {
+    pointer: &'p str,
+    /// Where the next token starts; `None`: that was the last.
+    next: Option<usize>,
+}
+
+impl PointerTokens<'_> {
+    /// The eight bytes at `at`, zeros behind the end of the pointer.
+    #[inline(always)]
+    fn eight(&self, at: usize) -> u64 {
+        let all = self.pointer.as_bytes();
+        let rest = &all[at..];
+        if let Some(eight) = rest.first_chunk::<8>() {
+            return u64::from_le_bytes(*eight);
+        }
+        match all.last_chunk::<8>() {
+            Some(last) => u64::from_le_bytes(*last)
+                .checked_shr(8 * (8 - rest.len()) as u32)
+                .unwrap_or(0),
+            None => rest
+                .iter()
+                .rev()
+                .fold(0, |word, &byte| word << 8 | u64::from(byte)),
+        }
+    }
+
+    /// Where the token at `from` ends, and whether it holds an escape.
+    #[inline(always)]
+    fn end(&self, from: usize) -> (usize, bool) {
+        /// The top bit of each byte of `word` that is `byte`: none is missed, and the lowest is right.
+        const fn marks(word: u64, byte: u8) -> u64 {
+            let ones = u64::MAX / 0xff;
+            let word = word ^ (ones * byte as u64);
+            word.wrapping_sub(ones) & !word & (ones << 7)
+        }
+        let (mut at, mut escaped) = (from, false);
+        while at < self.pointer.len() {
+            let word = self.eight(at);
+            let (ends, escapes) = (marks(word, b'/'), marks(word, b'~'));
+            if ends != 0 {
+                let before = ends.isolate_lowest_one() - 1;
+                return (
+                    at + (ends.trailing_zeros() / 8) as usize,
+                    escaped | (escapes & before != 0),
+                );
+            }
+            escaped |= escapes != 0;
+            at += 8;
+        }
+        (self.pointer.len(), escaped)
+    }
+}
+
+impl<'p> Iterator for PointerTokens<'p> {
+    type Item = Cow<'p, str>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let from = self.next?;
+        let (end, escaped) = self.end(from);
+        self.next = (end < self.pointer.len()).then_some(end + 1);
+        let token = self.pointer.get(from..end)?;
+        Some(if escaped {
+            Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+        } else {
+            Cow::Borrowed(token)
+        })
+    }
+}
+
+/// Every pointer of up to seven letters, and those longer than a word: the tokens a plain split gives.
+#[cfg(test)]
+#[test]
+fn a_pointer_falls_into_the_tokens_a_plain_split_gives() {
+    let mut pointers = alloc::vec![String::new()];
+    let mut from = 0;
+    for _ in 0..7 {
+        let to = pointers.len();
+        for at in from..to {
+            for letter in ["a", "/", "~", "\u{e9}"] {
+                pointers.push(alloc::format!("{}{letter}", pointers[at]));
+            }
+        }
+        from = to;
+    }
+    for front in ["", "/abcdefg", "/~1~0abcd/", "/statuses/entities/"] {
+        for pointer in &pointers {
+            let pointer = alloc::format!("{front}{pointer}");
+            let tokens = pointer_tokens(&pointer).map(Iterator::collect::<Vec<_>>);
+            let expected = match pointer.strip_prefix('/') {
+                Some(rest) => {
+                    let split = rest.split('/');
+                    Some(
+                        split
+                            .map(|t| Cow::from(t.replace("~1", "/").replace("~0", "~")))
+                            .collect(),
+                    )
                 }
-            }),
-    )
+                None => pointer.is_empty().then(Vec::new),
+            };
+            assert_eq!(tokens, expected, "{pointer}");
+        }
+    }
 }
 
 /// The array index a pointer token names: plain decimal digits, no leading zero (RFC 6901 §4).
 /// `None` for anything else, so `"01"` or `"-"` never reads an element.
+#[inline]
 pub(crate) fn pointer_index(token: &str) -> Option<usize> {
-    let plain = !token.is_empty()
-        && token.bytes().all(|b| b.is_ascii_digit())
-        && (token.len() == 1 || !token.starts_with('0'));
-    if plain { token.parse().ok() } else { None }
+    let digits = token.as_bytes();
+    if digits.is_empty() || (digits.len() > 1 && digits[0] == b'0') {
+        return None;
+    }
+    digits.iter().try_fold(0_usize, |index, digit| {
+        let digit = digit.wrapping_sub(b'0');
+        (digit < 10).then_some(())?;
+        index.checked_mul(10)?.checked_add(digit.into())
+    })
 }
 
 impl<'a> AzaJsonString<'a> {
@@ -382,19 +490,33 @@ impl<'v> AzaJsonObject<'v> {
     /// Whether a member under this key is here.
     #[must_use]
     pub fn contains_key(&self, key: &AzaJsonString<'_>) -> bool {
-        self.0.get(key).is_some()
+        self.0.get(key.bytes()).is_some()
     }
 
     /// The value of a member, by UTF-8 text or UTF-16 code units, without allocating a lookup key.
     /// The same key comparison serves lookup and duplicate replacement, including lone surrogates.
     #[must_use]
     pub fn get<'key>(&self, key: impl Into<AzaJsonString<'key>>) -> Option<AzaJson<'v>> {
-        self.0.get(&key.into())
+        self.0.get(key.into().bytes())
     }
 
-    /// The member at `position` in source order, for walks that step through members by index.
-    pub(crate) fn member(&self, position: usize) -> (AzaJsonString<'v>, AzaJson<'v>) {
-        self.0.member(position)
+    /// Two keys replacing unpaired surrogates would make one, where some two are. A name the source gave twice
+    /// is no such pair.
+    pub(crate) fn merged_by_replacement(&self) -> Option<(AzaJsonString<'v>, AzaJsonString<'v>)> {
+        let lone = |key: &AzaJsonString<'_>| matches!(key, AzaJsonString::Wtf8(_));
+        if !self.members().any(|(key, _)| lone(&key)) {
+            return None;
+        }
+        let mut keys: Vec<_> = (self.members().enumerate())
+            .map(|(nth, (key, _))| (key.lossy_text().into_owned(), nth, key))
+            .collect();
+        keys.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        keys.windows(2).find_map(|pair| match pair {
+            [(one, _, first), (other, _, second)] if one == other && first != second => {
+                Some((first.clone(), second.clone()))
+            }
+            _ => None,
+        })
     }
 
     /// The members, in source order. An iterator rather than a slice, because members are stored
@@ -436,9 +558,8 @@ impl core::fmt::Debug for AzaJsonObject<'_> {
 #[derive(Clone)]
 pub struct AzaJsonMembers<'v> {
     range: Members<'v>,
-    // The next member's key node in a yy object (`Members::cursor`), so a walk steps once per member.
+    // Where the next member's key stands (`Members::cursor`), so a walk steps once per member.
     cursor: usize,
-    // Member ordinals, so both stores count the same way.
     next: usize,
     end: usize,
     // The cursors of the members left, once the walk goes from the end (`Members::cursors`).
@@ -457,25 +578,13 @@ impl<'v> Iterator for AzaJsonMembers<'v> {
     fn next(&mut self) -> Option<Self::Item> {
         (self.next < self.end).then(|| {
             self.next += 1;
-            self.range.step(&mut self.cursor, self.next - 1)
+            self.range.step(&mut self.cursor)
         })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let left = self.end - self.next;
         (left, Some(left))
-    }
-
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        if self.range.cursor() != 0 {
-            // A yy cursor moves one value at a time.
-            for _ in 0..n {
-                self.next()?;
-            }
-            return self.next();
-        }
-        self.next = self.next.saturating_add(n).min(self.end);
-        self.next()
     }
 }
 
@@ -488,10 +597,7 @@ impl DoubleEndedIterator for AzaJsonMembers<'_> {
             self.back = self.range.cursors(self.cursor, self.end - self.next);
         }
         self.end -= 1;
-        Some(match self.back.pop() {
-            Some(mut cursor) => self.range.step(&mut cursor, self.end),
-            None => self.range.member(self.end),
-        })
+        Some(self.range.step(&mut self.back.pop()?))
     }
 }
 
@@ -516,8 +622,9 @@ impl<'v> AzaJsonArray<'v> {
 
     /// The item at `index`, or `None` past the end.
     #[must_use]
+    #[inline]
     pub fn get(&self, index: usize) -> Option<AzaJson<'v>> {
-        (index < self.0.len()).then(|| self.0.get(index))
+        self.0.get(index)
     }
 
     /// The items, in source order.
@@ -563,7 +670,7 @@ impl<'v> IntoIterator for &AzaJsonArray<'v> {
 #[derive(Clone)]
 pub struct AzaJsonItems<'v> {
     range: Items<'v>,
-    // The next item's node in a yy array (`Items::cursor`), so a walk steps once per item.
+    // Where the next item stands (`Items::cursor`), so a walk steps once per item.
     cursor: usize,
     next: usize,
     end: usize,
@@ -587,25 +694,13 @@ impl<'v> Iterator for AzaJsonItems<'v> {
     fn next(&mut self) -> Option<Self::Item> {
         (self.next < self.end).then(|| {
             self.next += 1;
-            self.range.step(&mut self.cursor, self.next - 1)
+            self.range.step(&mut self.cursor)
         })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let left = self.end - self.next;
         (left, Some(left))
-    }
-
-    fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        if self.range.cursor() != 0 {
-            // A yy cursor moves one value at a time.
-            for _ in 0..n {
-                self.next()?;
-            }
-            return self.next();
-        }
-        self.next = self.next.saturating_add(n).min(self.end);
-        self.next()
     }
 }
 
@@ -618,10 +713,7 @@ impl DoubleEndedIterator for AzaJsonItems<'_> {
             self.back = self.range.cursors(self.cursor, self.end - self.next);
         }
         self.end -= 1;
-        Some(match self.back.pop() {
-            Some(mut cursor) => self.range.step(&mut cursor, self.end),
-            None => self.range.get(self.end),
-        })
+        Some(self.range.step(&mut self.back.pop()?))
     }
 }
 
@@ -666,28 +758,33 @@ impl<'v> AzaJson<'v> {
     pub fn pointer(&self, pointer: &str) -> Option<Self> {
         // Shares `pointer_tokens` and `pointer_index` with the raw-input path
         // (`AzaJsonPathSegment::pointer`), so a pointer names the same value on both routes.
-        let mut value = self.clone();
-        for token in pointer_tokens(pointer)? {
-            value = match &value {
-                Self::Object(object) => object.get(token.as_ref())?,
-                Self::Array(items) => items.get(pointer_index(&token)?)?,
-                _ => return None,
-            };
+        let mut tokens = pointer_tokens(pointer)?;
+        if tokens.next.is_none() {
+            return Some(self.clone());
         }
-        Some(value)
+        let here = match self {
+            Self::Object(object) => object.0.0,
+            Self::Array(items) => items.0.0,
+            _ => return None,
+        };
+        // Places are walked, and the one value at the end is built.
+        let there = tokens.try_fold(here, |place, token| place.step(&token))?;
+        Some(there.value())
     }
 
     /// The value of member `key` (the last one when it repeats), when this is an object.
     #[must_use]
+    #[inline]
     pub fn get(&self, key: &str) -> Option<Self> {
         match self {
-            Self::Object(object) => object.get(key),
+            Self::Object(object) => object.0.get(key.as_bytes()),
             _ => None,
         }
     }
 
     /// Item `index`, when this is an array.
     #[must_use]
+    #[inline]
     pub fn item(&self, index: usize) -> Option<Self> {
         match self {
             Self::Array(items) => items.get(index),
@@ -712,24 +809,26 @@ impl<'v> AzaJson<'v> {
         // A chat view asks on every token. Preorder puts the answer just
         // before the subtree end, even for a subtree of a larger batch.
         // The last slot cannot be a key since every visible key has a value.
-        let mut value = self.clone();
-        loop {
-            value = match value {
-                Self::Array(AzaJsonArray(Items::Yy(doc, at, _, reads)))
-                | Self::Object(AzaJsonObject(Members::Yy(doc, at, _, reads))) => {
-                    let leaf = crate::document::view::yy_value(doc, doc.next(at) - 1, reads);
-                    return (!leaf.is_container()).then_some(leaf);
-                }
-                // A built document stores siblings together in index order.
-                Self::Array(items) => items.iter().next_back()?,
-                Self::Object(object) => object.members().next_back()?.1,
-                leaf => return Some(leaf),
-            };
-        }
+        let Some(place) = self.container() else {
+            return Some(self.clone());
+        };
+        let (doc, at, reads) = place.open();
+        let leaf = crate::document::view::yy_value(doc, doc.next(at) - 1, reads);
+        (!leaf.is_container()).then_some(leaf)
     }
 
     pub(crate) fn is_container(&self) -> bool {
-        matches!(self, Self::Array(_) | Self::Object(_))
+        self.container().is_some()
+    }
+
+    /// Where it stands, when it is a list or an object.
+    #[inline]
+    pub(crate) fn container(&self) -> Option<Place<'v>> {
+        match self {
+            Self::Array(AzaJsonArray(Items(place)))
+            | Self::Object(AzaJsonObject(Members(place))) => Some(*place),
+            _ => None,
+        }
     }
 
     #[cfg(any(feature = "schema", feature = "normalize"))]
@@ -771,39 +870,23 @@ impl<'v> AzaJson<'v> {
     /// a member, so the caller keeps the lossless value instead.
     pub fn replace_lone_surrogates(&self) -> Result<AzaJsonDocument<'static>, AzaJsonKeyCollision> {
         let mut out = AzaJsonBuilder::default();
-        // The source objects being copied, innermost last: a collision names the earlier source
-        // key, which sits at the position the replaced key collided with.
-        let mut objects: Vec<AzaJsonObject<'_>> = Vec::new();
         for event in self.events() {
             match event {
                 Event::Value(Self::Array(_)) => out.open_array(),
                 Event::Value(Self::Object(object)) => {
-                    objects.push(object);
-                    out.open_object_like(object.null_prototype());
+                    if let Some((first, second)) = object.merged_by_replacement() {
+                        return Err(AzaJsonKeyCollision {
+                            first: first.into_owned(),
+                            second: second.into_owned(),
+                        });
+                    }
+                    out.open_as(true, object.null_prototype(), false);
                 }
                 Event::Value(Self::String(text)) => out.value(AzaJson::String(lossy(text))),
                 Event::Value(leaf) => out.value(leaf_owned(leaf)),
-                Event::Key(_, key) => {
-                    let replaced = lossy(key.clone());
-                    // A duplicate the source itself wrote was already resolved by recovery, so any
-                    // equality here is replacement's doing.
-                    if let Some(at) = out.position(&replaced)
-                        && let Some(object) = objects.last()
-                    {
-                        return Err(AzaJsonKeyCollision {
-                            first: object.member(at).0.clone().into_owned(),
-                            second: key.clone().into_owned(),
-                        });
-                    }
-                    out.key(replaced);
-                }
+                Event::Key(_, key) => out.key(lossy(key)),
                 Event::Item(_) => {}
-                Event::End(end) => {
-                    if matches!(end, Self::Object(_)) {
-                        objects.pop();
-                    }
-                    out.close();
-                }
+                Event::End(_) => out.close(),
             }
         }
         Ok(out
@@ -866,12 +949,12 @@ impl<'v> Iterator for Events<'v> {
         match container {
             AzaJson::Array(items) if step < items.len() => {
                 *at += 1;
-                self.next = Some(items.0.step(cursor, step));
+                self.next = Some(items.0.step(cursor));
                 return Some(Event::Item(step));
             }
             AzaJson::Object(object) if step < object.len() => {
                 *at += 1;
-                let (key, value) = object.0.step(cursor, step);
+                let (key, value) = object.0.step(cursor);
                 self.next = Some(value);
                 return Some(Event::Key(step, key));
             }
@@ -937,118 +1020,143 @@ impl core::fmt::Debug for AzaJson<'_> {
 }
 
 /// Builds a value in preorder: open a container, add its members (an object's as key then value),
-/// close it, and [`Self::finish`] returns the [`AzaJsonDocument`]. Producers write through this
-/// instead of editing built values, because the Document that replaces the heap tree (D0) builds
-/// the same way and never edits a closed range. A repeated key keeps its first position and takes
-/// the last value, as JavaScript assignment does.
+/// close it, and [`Self::finish`] returns the [`AzaJsonDocument`]. A repeated key keeps its first position
+/// and takes the last value, as JavaScript assignment does.
 #[derive(Default)]
 pub struct AzaJsonBuilder<'a> {
-    nodes: DocumentBuilder<'a>,
-    /// Open containers, outermost first, each with the key awaiting its value. A key is written
-    /// only when its value arrives, so a key with no value never leaves a member half-made.
-    open: Vec<(Open, Option<AzaJsonString<'a>>)>,
-    root: Option<Node>,
+    written: Written,
+    /// Open containers, outermost first.
+    open: Vec<Opened<'a>>,
+}
+
+/// A container a builder is in.
+struct Opened<'a> {
+    at: usize,
+    count: usize,
+    object: bool,
+    /// Whether a name given twice is one member.
+    once: bool,
+    /// It has no place: it was opened in an object before a key was given.
+    lost: bool,
+    /// The key awaiting its value. It is written only when that arrives, so a key with no value never
+    /// leaves a member half-made.
+    key: Option<AzaJsonString<'a>>,
 }
 
 impl<'a> AzaJsonBuilder<'a> {
     /// Opens an array; its items follow, then [`Self::close`].
     pub fn open_array(&mut self) {
-        let open = self.nodes.open(Kind::Array, false);
-        self.open.push((open, None));
+        self.open_as(false, false, false);
     }
 
     /// Opens an object; each member follows as [`Self::key`] then its value, then [`Self::close`].
     pub fn open_object(&mut self) {
-        self.open_object_like(false);
+        self.open_as(true, false, true);
     }
 
-    /// [`Self::open_object`] keeping a copied object's JavaScript prototype shape, which only
-    /// the canonical form and the byte boundary read; a Rust caller never chooses it.
-    pub(crate) fn open_object_like(&mut self, null_prototype: bool) {
-        let open = self.nodes.open(Kind::Object, null_prototype);
-        self.open.push((open, None));
+    /// [`Self::open_object`] or [`Self::open_array`]. `null_prototype`: a copied object's JavaScript prototype
+    /// shape, which only the canonical form and the byte boundary read; a Rust caller never chooses it.
+    /// `once`: a name given twice is one member.
+    pub(crate) fn open_as(&mut self, object: bool, null_prototype: bool, once: bool) {
+        let lost = !self.begins();
+        self.open.push(Opened {
+            at: self.written.open(object, null_prototype),
+            count: 0,
+            object,
+            once,
+            lost,
+            key: None,
+        });
     }
 
     /// The key of the next member of the innermost object.
     pub fn key(&mut self, key: AzaJsonString<'a>) {
-        if let Some((_, slot)) = self.open.last_mut() {
-            *slot = Some(key);
+        if let Some(open) = self.open.last_mut() {
+            open.key = Some(key);
         }
     }
 
     /// Adds a whole value: the root, the next array item, or the value of the pending key. A
-    /// container is copied in, borrowing its text from the document it came from.
+    /// container is copied in with the text it names.
     pub fn value(&mut self, value: AzaJson<'a>) {
-        let node = if value.is_container() {
-            self.nodes.copy(value)
-        } else {
-            self.nodes.leaf(value)
-        };
-        self.place(node);
-    }
-
-    fn place(&mut self, node: Node) {
-        let Some((open, key)) = self.open.last_mut() else {
-            self.root = Some(node);
+        if !self.begins() {
             return;
-        };
-        if open.is_object() {
-            debug_assert!(key.is_some(), "an object member without a key");
-            let Some(key) = key.take() else {
-                return;
-            };
-            self.nodes.push_key(open, key);
         }
-        self.nodes.place(Some(open), node);
+        match value.container() {
+            Some(place) => {
+                let (doc, at, reads) = place.open();
+                self.written.copy(doc, at..doc.next(at), reads);
+            }
+            None => self.written.scalar(value),
+        }
     }
 
-    /// Adds a whole document by moving its tables in: its text is never copied.
+    /// Counts the value about to be written where it belongs, behind its key; whether it belongs anywhere.
+    fn begins(&mut self) -> bool {
+        let Some(open) = self.open.last_mut() else {
+            // Another root takes the place of the one before.
+            self.written.clear();
+            return true;
+        };
+        if open.object {
+            debug_assert!(open.key.is_some(), "an object member without a key");
+            let Some(key) = open.key.take() else {
+                return false;
+            };
+            self.written.text(key);
+        }
+        open.count += 1;
+        true
+    }
+
+    /// Adds a whole document.
     #[cfg(any(feature = "schema", feature = "normalize", feature = "edit"))]
     pub(crate) fn document(&mut self, value: AzaJsonDocument<'a>) {
-        let node = match value.0.into_store() {
-            Store::Scalar(scalar) => return self.value(scalar.value()),
-            Store::Doc { document, root } => self
-                .nodes
-                .append(alloc::sync::Arc::unwrap_or_clone(document), root),
-            // A yy value is read through its view and copied in.
+        match value.0.into_store() {
+            Store::Scalar(scalar) => self.value(scalar.value()),
             Store::Yy { doc, at, reads } => {
-                let owned = AzaJsonDocument::from(crate::document::view::yy_value(&doc, at, reads))
-                    .into_owned();
-                let Store::Doc { document, root } = owned.0.into_store() else {
-                    return;
-                };
-                self.nodes.append(
-                    alloc::sync::Arc::unwrap_or_clone(document).into_owned(),
-                    root,
-                )
+                if self.begins() {
+                    self.written.copy(&doc, at..doc.next(at), reads);
+                }
             }
-        };
-        self.place(node);
+        }
     }
 
-    /// Where `key` already sits in the innermost open object, before it is added.
-    pub(crate) fn position(&self, key: &AzaJsonString<'_>) -> Option<usize> {
-        let (open, _) = self.open.last()?;
-        open.is_object()
-            .then(|| self.nodes.member(open, key))
-            .flatten()
+    /// Adds `count` items or members to the innermost container as they stand together in `doc`.
+    #[cfg(feature = "edit")]
+    pub(crate) fn stretch(
+        &mut self,
+        doc: &crate::yy::Doc,
+        whole: core::ops::Range<usize>,
+        count: usize,
+        reads: crate::stored::Reads,
+    ) {
+        if let Some(open) = self.open.last_mut() {
+            open.count += count;
+            self.written.copy(doc, whole, reads);
+        }
     }
 
     /// Closes the innermost open container.
     pub fn close(&mut self) {
-        if let Some((open, _)) = self.open.pop() {
-            let node = self.nodes.close(open);
-            self.place(node);
+        if let Some(open) = self.open.pop() {
+            if open.lost {
+                self.written.leave_out(open.at);
+            } else {
+                self.written.close(open.at, open.count, open.once);
+            }
         }
     }
 
-    /// The built value; `None` when nothing was added. Containers still open are dropped.
+    /// The built value; `None` when nothing was added, or a container is still open.
     #[must_use]
     pub fn finish(self) -> Option<AzaJsonDocument<'a>> {
         debug_assert!(self.open.is_empty(), "finish with an open container");
-        let root = self.root?;
-        let (document, root) = self.nodes.finish(root);
-        Some(AzaJsonDocument::from_parts(document, root))
+        if !self.open.is_empty() || self.written.is_empty() {
+            return None;
+        }
+        let (doc, reads) = self.written.finish();
+        Some(AzaJsonDocument::yy(doc, reads))
     }
 }
 
@@ -1067,24 +1175,14 @@ const _: () =
 
 use crate::stored::{Packed, StoreRef};
 
-/// Where the value lives: a source slice, our Document, or a yy document delivered without
-/// converting (public types never shape a route, `rust/AGENTS.md`).
+/// Where the value lives.
 #[derive(Clone)]
 pub(crate) enum Store<'a> {
+    /// One string, word or number, borrowed.
     Scalar(crate::stored::SourceScalar<'a>),
-    Doc {
-        /// Behind a pointer: outcomes and failures carry a document by value, and five tables
-        /// inline would make every one of them large to move. Shared (`Arc`, not `Box`) so the
-        /// matches of one selected parse can all read the parse's own Document instead of each
-        /// copying its value into a new one (`Builder::share`); clones are then a reference
-        /// count, and `into_owned` copies only this root's subtree when the Document is shared.
-        document: alloc::sync::Arc<Document<'a>>,
-        /// The root's node index in `document`.
-        root: usize,
-    },
-    /// A value of a yy document (`crate::yy`): whole input the yy reader parsed, read in place.
+    /// A value of a document (`crate::yy`), read in place.
     Yy {
-        doc: alloc::sync::Arc<crate::yy::Doc>,
+        doc: DocHandle,
         at: usize,
         reads: crate::stored::Reads,
     },
@@ -1100,52 +1198,42 @@ impl<'a> AzaJsonDocument<'a> {
         Self::of(Store::Scalar(scalar))
     }
 
-    pub(crate) fn from_parts(document: Document<'a>, root: usize) -> Self {
-        Self::of(Store::Doc {
-            document: alloc::sync::Arc::new(document),
-            root,
-        })
-    }
-
     /// The root of a yy document (`parse/verbs.rs` `yy_whole`).
     pub(crate) fn yy(doc: crate::yy::Doc, reads: crate::stored::Reads) -> Self {
         Self::of(Store::Yy {
-            doc: crate::yy::shared(doc),
+            doc: crate::yy::DocHandle::new(doc),
             at: crate::yy::Doc::ROOT,
             reads,
         })
     }
 
-    /// The yy document this value stands in, its index there, and how it reads.
-    #[cfg(feature = "select")]
+    /// The yy document this value stands in, its index there, and how it reads; the value itself when it
+    /// stands in none.
+    #[cfg(any(feature = "select", feature = "edit"))]
     pub(crate) fn into_yy(
         self,
-    ) -> Option<(
-        alloc::sync::Arc<crate::yy::Doc>,
-        usize,
-        crate::stored::Reads,
-    )> {
+    ) -> Result<(crate::yy::DocHandle, usize, crate::stored::Reads), Self> {
         match self.0.into_store() {
-            Store::Yy { doc, at, reads } => Some((doc, at, reads)),
-            Store::Doc { .. } | Store::Scalar(_) => None,
+            Store::Yy { doc, at, reads } => Ok((doc, at, reads)),
+            store => Err(Self::of(store)),
         }
     }
 
     /// A root of a yy document other roots share (one `parse_many` batch).
     #[inline]
     pub(crate) fn yy_shared(
-        doc: alloc::sync::Arc<crate::yy::Doc>,
+        doc: crate::yy::DocHandle,
         at: usize,
         reads: crate::stored::Reads,
     ) -> Self {
         Self::of(Store::Yy { doc, at, reads })
     }
 
-    /// The yy document it is a value of; `None`: it is one of our own.
-    pub(crate) fn yy_doc(&self) -> Option<&crate::yy::Doc> {
+    /// The yy document it is a value of; `None`: it is a scalar with none around it.
+    pub(crate) fn yy_doc(&self) -> Option<&crate::yy::SharedDoc> {
         match self.0.store() {
             crate::stored::StoreRef::Yy(doc, ..) => Some(doc),
-            crate::stored::StoreRef::Doc { .. } | StoreRef::Scalar(_) => None,
+            StoreRef::Scalar(_) => None,
         }
     }
 
@@ -1155,19 +1243,18 @@ impl<'a> AzaJsonDocument<'a> {
         self.0.yy_alone()
     }
 
+    /// See [`crate::yy::DocHandle::alone_to_lengthen`].
+    #[inline]
+    pub(crate) fn yy_to_lengthen(&mut self) -> Option<&mut crate::yy::Doc> {
+        self.0.yy_to_lengthen()
+    }
+
     /// Has `change` write in the yy document it is a value of; whether it did.
     pub(crate) fn change_yy(
         &mut self,
-        change: impl FnOnce(&mut alloc::sync::Arc<crate::yy::Doc>) -> bool,
+        change: impl FnOnce(&mut crate::yy::DocHandle) -> bool,
     ) -> bool {
         self.0.change_yy(change)
-    }
-
-    fn null() -> Self {
-        let mut nodes = DocumentBuilder::default();
-        let root = nodes.leaf(AzaJson::Null);
-        let (document, root) = nodes.finish(root);
-        Self::from_parts(document, root)
     }
 
     /// An array of `items`, in order.
@@ -1182,7 +1269,7 @@ impl<'a> AzaJsonDocument<'a> {
         out.finish().unwrap_or_else(|| AzaJson::Null.into())
     }
 
-    /// An array of whole documents, moved in, so producers composing owned values copy nothing.
+    /// An array of whole documents.
     #[cfg(any(feature = "schema", feature = "normalize"))]
     pub(crate) fn array_of(items: impl IntoIterator<Item = AzaJsonDocument<'a>>) -> Self {
         let mut out = AzaJsonBuilder::default();
@@ -1213,47 +1300,15 @@ impl<'a> AzaJsonDocument<'a> {
     pub(crate) fn yy_value(&self) -> Option<(&crate::yy::Doc, usize)> {
         match self.0.store() {
             StoreRef::Yy(doc, at, _) => Some((doc, at)),
-            StoreRef::Doc { .. } | StoreRef::Scalar(_) => None,
+            StoreRef::Scalar(_) => None,
         }
     }
 
     #[cfg(feature = "serde")]
     /// The address of the padded input copy the adopted parse's strings point into; `None` when
-    /// they point into the input itself (our reader's Document). Typed borrowing maps through it.
+    /// they point into the input itself. Typed borrowing maps through it.
     pub(crate) fn copy_base(&self) -> Option<usize> {
         self.0.copy_base()
-    }
-
-    /// Hands each item or member of this container over as a document of its own, sharing this one's
-    /// storage.
-    #[cfg(feature = "edit")]
-    pub(crate) fn each_child(&self, mut take: impl FnMut(Option<AzaJsonString<'a>>, Self)) {
-        match self.clone().0.into_store() {
-            Store::Scalar(_) => {}
-            Store::Yy { doc, at, reads } => {
-                let object = doc.kind(at) == crate::yy::Kind::Object;
-                let mut child = at + 1;
-                for _ in 0..doc.len(at) {
-                    let key = object.then(|| {
-                        let key = AzaJsonString::from_wtf8(doc.bytes(child).to_vec().into());
-                        child += 1;
-                        key
-                    });
-                    take(key, Self::yy_shared(doc.clone(), child, reads));
-                    child = doc.next(child);
-                }
-            }
-            Store::Doc { document, root } => {
-                let node = document.nodes[root];
-                let range = crate::document::view::Range::new(&document, node);
-                let object = node.kind() == Kind::Object;
-                let step = if object { 2 } else { 1 };
-                for at in (range.first()..range.first() + range.count()).step_by(step) {
-                    let key = object.then(|| document.text_value(document.nodes[at]));
-                    take(key, Self::shared(document.clone(), at + step - 1));
-                }
-            }
-        }
     }
 
     /// The same value with the members of every object in the byte order of their keys, as
@@ -1265,9 +1320,9 @@ impl<'a> AzaJsonDocument<'a> {
             Store::Scalar(scalar) => Self::scalar(scalar),
             Store::Yy { mut doc, at, reads } => {
                 let sorted = doc.sorted(at);
-                match alloc::sync::Arc::get_mut(&mut doc) {
+                match doc.alone() {
                     Some(own) => own.replace_values(sorted),
-                    None => doc = alloc::sync::Arc::new(doc.with_values(sorted)),
+                    None => doc = crate::yy::DocHandle::new(doc.with_values(sorted)),
                 }
                 Self::of(Store::Yy {
                     doc,
@@ -1275,66 +1330,31 @@ impl<'a> AzaJsonDocument<'a> {
                     reads,
                 })
             }
-            Store::Doc { document, root } => {
-                let mut out = AzaJsonBuilder::default();
-                let object = |node: usize| document.nodes[node].kind() == Kind::Object;
-                // What is left to write, last first: a value, a member's key, or a closer.
-                enum Left {
-                    Value(usize),
-                    Key(usize),
-                    Close,
-                }
-                let mut left = alloc::vec![Left::Value(root)];
-                while let Some(next) = left.pop() {
-                    let at = match next {
-                        Left::Value(at) => at,
-                        Left::Key(at) => {
-                            out.key(document.text_value(document.nodes[at]));
-                            continue;
-                        }
-                        Left::Close => {
-                            out.close();
-                            continue;
-                        }
-                    };
-                    let node = document.nodes[at];
-                    if !matches!(node.kind(), Kind::Object | Kind::Array) {
-                        let node = out.nodes.copy_from(&document, node);
-                        out.place(node);
-                        continue;
-                    }
-                    let range = crate::document::view::Range::new(&document, node);
-                    let nodes = range.first()..range.first() + range.count();
-                    left.push(Left::Close);
-                    if object(at) {
-                        out.open_object_like(range.null_prototype());
-                        let mut keys: Vec<usize> = nodes.step_by(2).collect();
-                        keys.sort_by(|&a, &b| {
-                            let name = |at: usize| document.text_bytes(document.nodes[at]);
-                            name(a).cmp(name(b))
-                        });
-                        left.extend(
-                            keys.iter()
-                                .rev()
-                                .flat_map(|&key| [Left::Value(key + 1), Left::Key(key)]),
-                        );
-                    } else {
-                        out.open_array();
-                        left.extend(nodes.rev().map(Left::Value));
-                    }
-                }
-                out.finish().unwrap_or_else(Self::null)
-            }
         }
+    }
+
+    /// Where the value stands, unless it is a scalar with no document around it.
+    #[inline(always)]
+    pub(crate) fn place(&self) -> Option<Place<'_>> {
+        self.0.place()
     }
 
     /// The value, to match on and read.
     #[must_use]
     #[inline]
     pub fn root(&self) -> AzaJson<'_> {
+        // Most roots are lists or objects, which are found further into at once.
+        if let Some((doc, at, reads)) = self.0.yy()
+            && let Some(value) = crate::document::view::yy_container(doc, at, reads)
+        {
+            return value;
+        }
+        self.any_root()
+    }
+
+    fn any_root(&self) -> AzaJson<'_> {
         match self.0.store() {
             StoreRef::Scalar(scalar) => scalar.value(),
-            StoreRef::Doc { document, root } => document.value(root),
             StoreRef::Yy(doc, at, reads) => crate::document::view::yy_value(doc, at, reads),
         }
     }
@@ -1350,45 +1370,24 @@ impl<'a> AzaJsonDocument<'a> {
 
     /// Detaches the value from the source it borrows.
     ///
-    /// What a consumer keeping a value past the parse needs, and what a STREAM needs at every chunk
-    /// boundary: the buffer grows, so nothing may still borrow it when it does. Already-owned parts
-    /// move rather than copy, so a value crossing many boundaries is copied once, not once per
-    /// chunk.
+    /// What a consumer keeping a value past the parse needs. Only a lone string or number borrows it: any
+    /// other value stands in a text of its own, and nothing is copied.
     #[must_use]
     pub fn into_owned(self) -> AzaJsonDocument<'static> {
-        let (document, root) = match self.0.into_store() {
-            Store::Scalar(scalar) => {
-                let mut out = DocumentBuilder::default();
-                let root = out.leaf(scalar.value());
-                let (document, root) = out.finish(root);
-                return AzaJsonDocument::from_parts(document, root);
-            }
-            Store::Doc { document, root } => (document, root),
-            // The port tree owns its bytes (a padded copy of the input), so it borrows nothing.
-            // The yy document owns its text (a padded copy of the input).
-            Store::Yy { doc, at, reads } => {
-                return AzaJsonDocument::of(Store::Yy { doc, at, reads });
-            }
-        };
-        match alloc::sync::Arc::try_unwrap(document) {
-            Ok(document) => AzaJsonDocument::of(Store::Doc {
-                document: alloc::sync::Arc::new(document.into_owned()),
-                root,
-            }),
-            // Other matches still read this Document: copy only this root's subtree, never the
-            // whole Document once per match.
-            Err(shared) => {
-                let mut out = DocumentBuilder::default();
-                let root = out.copy_from(&shared, shared.nodes[root]);
-                let (document, root) = out.finish(root);
-                AzaJsonDocument::from_parts(document, root).into_owned()
-            }
+        match self.0.into_store() {
+            Store::Scalar(scalar) => match scalar.value() {
+                AzaJson::Null => AzaJson::Null.into(),
+                AzaJson::Bool(value) => AzaJson::Bool(value).into(),
+                value => {
+                    let mut out = Written::default();
+                    out.scalar(value);
+                    let (doc, reads) = out.finish();
+                    AzaJsonDocument::yy(doc, reads)
+                }
+            },
+            // The document owns its text.
+            Store::Yy { doc, at, reads } => AzaJsonDocument::of(Store::Yy { doc, at, reads }),
         }
-    }
-
-    /// A root inside a Document other documents also read (`Builder::share`).
-    pub(crate) fn shared(document: alloc::sync::Arc<Document<'a>>, root: usize) -> Self {
-        Self::of(Store::Doc { document, root })
     }
 }
 
@@ -1419,13 +1418,15 @@ impl core::fmt::Debug for AzaJsonDocument<'_> {
     }
 }
 
-/// Copies the value into a document of its own, borrowing its text from where it came from.
+/// Copies the value into a document of its own; a text it borrows stays where it is.
 impl<'a> From<AzaJson<'a>> for AzaJsonDocument<'a> {
     fn from(value: AzaJson<'a>) -> Self {
+        if let Some(scalar) = crate::stored::SourceScalar::of(&value) {
+            return Self::scalar(scalar);
+        }
         let mut out = AzaJsonBuilder::default();
         out.value(value);
-        // `value` always adds the root, so `finish` has one; `null` only satisfies the type.
-        out.finish().unwrap_or_else(Self::null)
+        out.finish().expect("the value just added")
     }
 }
 

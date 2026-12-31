@@ -54,7 +54,7 @@ fn open_comment_scans() {
         let output = AzaJsonParser::default().repair(source).unwrap();
         assert_eq!(output.value.as_str(), Some("[1,2]"));
         assert_eq!(
-            output.completion.unwrap().cut.unwrap().kind,
+            output.completion.unwrap().cut.as_ref().unwrap().kind,
             crate::AzaJsonCutKind::Between
         );
         // Selection tests also spell independently without recovery's annotations.

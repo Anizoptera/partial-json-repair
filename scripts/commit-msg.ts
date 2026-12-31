@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import { findLeaks, leakReport, privateTokens } from "./private-tokens";
-import { owed } from "./owed";
+import { owed, SHAPES_DUE } from "./owed";
 import { uncitedPerfClaim } from "./perf-claim";
 import { PLAN, queueReport, stagedQueue } from "./queue";
 
@@ -109,6 +109,13 @@ if (crateCode) {
     if (debt.length > 0)
       console.error(["commit-msg: checks before this commit", ...debt].join("\n"));
   } else {
+    console.error(`commit-msg: ${SHAPES_DUE}`);
+    // Neither the gate nor a count sees a read outside its memory, and nobody recalls a command that no
+    // check runs: it had been failing unseen, and what it judges with it.
+    if (staged.some((path) => path.startsWith("rust/crates/partial-json-repair-kernels/src/")))
+      console.error(
+        "commit-msg: this changes the unsafe kernels. Run `bun run rust:prove` before the push: it alone finds memory they misuse. Fix what it finds, and a step that cannot run too.",
+      );
     // A partial change need not close a task. Only the author can judge completion.
     console.error(
       `commit-msg: if this changes the status of ${named} in ${PLAN}, update it in this commit. Leave it alone for partial work that changes no task.`,

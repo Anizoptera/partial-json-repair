@@ -107,7 +107,7 @@ impl AzaJsonSelectedParser {
     }
 
     fn matches_in(&self, value: AzaJsonDocument<'_>) -> Option<Arc<Found<'static>>> {
-        let (doc, root, reads) = value.into_yy()?;
+        let (doc, root, reads) = value.into_yy().ok()?;
         let mut within = [Within {
             value: root,
             nth: 0,
@@ -218,7 +218,7 @@ impl AzaJsonSelectedParser {
         value: AzaJsonDocument<'_>,
         rest: impl Iterator<Item = (usize, usize)>,
     ) -> Option<Matches> {
-        let (doc, root, reads) = value.into_yy()?;
+        let (doc, root, reads) = value.into_yy().ok()?;
         let values = core::iter::once((root, first)).chain(rest);
         let mut within: Vec<_> = values
             .map(|(value, nth)| Within {
@@ -1014,7 +1014,7 @@ mod tests {
         let parser = AzaJsonParser::default();
         let reads = Reads::of(&parser);
         let lines = inputs.join("\n");
-        let mut roots = alloc::collections::VecDeque::new();
+        let mut roots = Vec::new();
         let (batch, _) = crate::yy::read_lines(
             lines.as_bytes(),
             crate::yy::Lines {

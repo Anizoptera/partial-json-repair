@@ -190,7 +190,7 @@ fn to_value_equals_parsing_the_written_text() {
 
 #[test]
 fn another_format_converts_into_a_document() {
-    // serde_json's reader and its `Value` both describe themselves, so either becomes a Document
+    // serde_json's reader and its `Value` both describe themselves, so either becomes a value
     // equal to parsing the same text, big integers past 2^53 included.
     let text = r#"{"a":[1,-2,2.5,true,null,"s"],"big":18446744073709551615,"o":{},"e":[]}"#;
     let parsed = partial_json_repair::AzaJsonParser::default()

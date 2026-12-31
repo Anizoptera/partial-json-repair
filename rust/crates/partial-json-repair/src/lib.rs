@@ -107,6 +107,7 @@ pub(crate) mod number;
 mod options;
 mod outcome;
 mod parse;
+mod place;
 #[cfg(feature = "std")]
 mod read;
 #[cfg(all(feature = "serde", feature = "std"))]
@@ -204,6 +205,8 @@ pub use outcome::{
 };
 #[cfg(feature = "select")]
 pub use parse::AzaJsonSelectedManyOperation;
+#[cfg(feature = "std")]
+pub use parse::AzaJsonValueRun;
 #[cfg(feature = "slice-edges")]
 #[doc(hidden)]
 pub use parse::WHOLE_INPUT_SLICE;
@@ -214,6 +217,7 @@ pub use parse::{
 };
 #[cfg(feature = "derive")]
 pub use partial_json_repair_derive::AzaJsonRecover;
+pub use place::AzaJsonPlace;
 #[cfg(feature = "std")]
 pub use read::{AzaJsonReadChunks, read_chunks};
 #[cfg(feature = "record-shape")]

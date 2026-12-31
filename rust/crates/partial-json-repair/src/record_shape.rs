@@ -18,7 +18,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{AzaJson, AzaJsonParser};
+use crate::{
+    AzaJson, AzaJsonParser,
+    yy::on_demand::{Allowed, OnDemand, Text, read_with, starts_clean},
+};
 
 /// The value kinds a shape distinguishes: JSON's six (numbers are one kind, whatever their
 /// spelling), plus `undefined` where a recovery reads it.
@@ -123,11 +126,13 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
         h = fold(h ^ u64::from_le_bytes(*chunk), K0);
     }
     if !tail.is_empty() {
-        let mut last = [0u8; 8];
-        if let Some(prefix) = last.get_mut(..tail.len()) {
-            prefix.copy_from_slice(tail);
-        }
-        h = fold(h ^ u64::from_le_bytes(last), K1);
+        // The rest in the low bytes of a word, zeros above: read with what stands before it where there is
+        // enough of that, since to copy so few bytes takes a call.
+        let last = match bytes.last_chunk::<8>() {
+            Some(last) => u64::from_le_bytes(*last) >> (8 * (8 - tail.len())),
+            None => (tail.iter().rev()).fold(0, |word, &byte| word << 8 | u64::from(byte)),
+        };
+        h = fold(h ^ last, K1);
     }
     h
 }
@@ -216,24 +221,18 @@ pub(crate) fn entries_of(
     }
 }
 
-/// An open container on the skeleton walk: its path, and for an object whether a key comes next.
+/// An open container on the skeleton walk: its close bracket, and the path of an object or of a list's items.
 struct Frame {
     path: u64,
-    object: bool,
-    key_next: bool,
+    close: u8,
 }
 
-/// The skeleton walk: the record's entries from its structure alone, never decoding a value. A
-/// value's kind is its first byte; a string body is skipped with the `string_stop` kernel (no
-/// unescaping; the input is `&str`, so UTF-8 is already proven); a number is checked by the one
-/// number grammar (`rfc_number`) and literals by their exact spelling, so a malformed token is
-/// declined here and never fingerprinted differently from what recovery reads. A key, a
-/// discriminator value or a string that may hold a document is decoded with the one string
-/// decoder (`parse::strict::decode_rest`) only when it holds a backslash, so its hash is of the
-/// unescaped text. Anything else this walk is not certain of is declined; the caller then takes
-/// the parse routes. A string that may hold a document is queued on `pending` under its layer's
-/// root path. Entries are rooted at `root` (a nested document's layer). `false` leaves `entries`
-/// and `pending` partial for the caller to cut back.
+/// The skeleton walk: the record's entries from its structure alone, with no value built. It is a target of
+/// the one reader of clean JSON (`OnDemand`), so what is clean is decided there; a key, a discriminator
+/// value and a string that may hold a document are decoded, any other string is passed. A string that may
+/// hold a document is queued on `pending` under its layer's root path. Entries are rooted at `root` (a nested
+/// document's layer). `false`: recovery has to read the record, and `entries` and `pending` are partial for
+/// the caller to cut back.
 fn skeleton(
     text: &str,
     root: u64,
@@ -242,161 +241,114 @@ fn skeleton(
     frames: &mut Vec<Frame>,
     pending: &mut Vec<(u64, String)>,
 ) -> bool {
-    let record = text.as_bytes();
-    frames.clear();
-    // A string body `start..end`, unescaped only when `escaped`; `None` when it does not decode.
-    let decoded =
-        |start: usize, end: usize, escaped: bool| -> Option<alloc::borrow::Cow<'_, str>> {
-            if !escaped {
-                return text.get(start..end).map(alloc::borrow::Cow::Borrowed);
-            }
-            let backslash = start + record.get(start..end)?.iter().position(|b| *b == b'\\')?;
-            let mut out = String::from(text.get(start..backslash)?);
-            crate::escapes::decode_rest(text, &mut out, backslash).ok()?;
-            Some(alloc::borrow::Cow::Owned(out))
-        };
-    let mut at = 0usize;
-    let mut key = 0u64;
-    let mut discriminator = false;
-    let ws =
-        |at: usize| at + partial_json_repair_kernels::skip_ws(record.get(at..).unwrap_or_default());
-    // The end of a string body starting at `from` (after its opening quote) and whether it holds
-    // a backslash; `None` when it is unterminated.
-    let string_end = |from: usize| -> Option<(usize, bool)> {
-        let mut at = from;
-        let mut escaped = false;
-        loop {
-            at += partial_json_repair_kernels::string_stop(record.get(at..)?);
-            match record.get(at)? {
-                b'"' => return Some((at, escaped)),
-                b'\\' => {
-                    escaped = true;
-                    at += 2;
-                }
-                // A single quote is text inside a double-quoted string.
-                b'\'' => at += 1,
-                // A raw control byte is damage: recovery may judge a line break as the string's
-                // end, so only the recovering route may decide what it means.
-                _ => return None,
-            }
-        }
+    let allowed = Allowed {
+        max_depth: usize::MAX,
+        utf8: true,
+        // Recovery may judge a raw line break as the string's end, so only it may decide what one means.
+        raw_controls: false,
+        trailing_commas: false,
+        malformed_unread: false,
     };
+    starts_clean(text.as_bytes())
+        && read_with(text.as_bytes(), allowed, |from| {
+            entries_below(from, root, discriminators, entries, frames, pending)
+        })
+        .is_some()
+}
+
+fn entries_below(
+    from: &mut OnDemand<'_, '_>,
+    root: u64,
+    discriminators: &[&str],
+    entries: &mut Vec<u64>,
+    frames: &mut Vec<Frame>,
+    pending: &mut Vec<(u64, String)>,
+) -> Option<()> {
+    frames.clear();
+    // Of the value that comes next.
+    let (mut path, mut discriminator) = (root, false);
     loop {
-        at = ws(at);
-        // A key, or the close of an object, where one is due.
-        if let Some(frame) = frames.last_mut()
-            && frame.object
-            && frame.key_next
-        {
-            if record.get(at) != Some(&b'"') {
-                return false;
-            }
-            let Some((end, escaped)) = string_end(at + 1) else {
-                return false;
-            };
-            let Some(name) = decoded(at + 1, end, escaped) else {
-                return false;
-            };
-            key = hash_bytes(name.as_bytes());
-            discriminator = is_discriminator(name.as_bytes(), discriminators);
-            frame.key_next = false;
-            at = ws(end + 1);
-            if record.get(at) != Some(&b':') {
-                return false;
-            }
-            at = ws(at + 1);
-        }
-        // The value starting at `at`: its path, then its kind.
-        let (path, value_discriminator) = match frames.last_mut() {
-            None => (root, false),
-            Some(frame) if frame.object => (member_path(frame.path, key), discriminator),
-            Some(frame) => (item_path(frame.path), false),
-        };
-        match *record.get(at).unwrap_or(&0) {
+        match from.peek() {
             b'"' => {
-                let Some((end, escaped)) = string_end(at + 1) else {
-                    return false;
-                };
-                // Prose pays a scan of its leading whitespace only: a body can decode to a document
+                let mark = from.mark();
+                // Prose pays a look at its leading whitespace only: a body can decode to a document
                 // only when its first decoded non-space character is `{` or `[`, read in place
                 // (escapes included) so a body opening with `\n` or `\"` is never decoded to learn it.
-                let candidate = opens_document(&record[at + 1..end]);
-                if value_discriminator || candidate {
-                    let Some(body) = decoded(at + 1, end, escaped) else {
-                        return false;
-                    };
-                    let value = value_discriminator.then(|| body.as_bytes());
+                let candidate = opens_document(from.passed_text()?);
+                if discriminator || candidate {
+                    from.back_to(mark);
+                    let (Text::Lent(body) | Text::Unescaped(body)) = from.text()?;
+                    let value = discriminator.then_some(body.as_bytes());
                     entries.push(entry(path, Kind::String, value));
                     if candidate && may_hold_document(body.as_bytes()) {
-                        pending.push((layer_path(path), body.into_owned()));
+                        pending.push((layer_path(path), body.into()));
                     }
                 } else {
                     entries.push(entry(path, Kind::String, None));
                 }
-                at = end + 1;
             }
             open @ (b'{' | b'[') => {
                 let object = open == b'{';
-                entries.push(entry(
-                    path,
-                    if object { Kind::Object } else { Kind::Array },
-                    None,
-                ));
-                frames.push(Frame {
-                    path,
-                    object,
-                    key_next: object,
-                });
-                at = ws(at + 1);
-                // An empty container closes at once.
-                if record.get(at) == Some(if object { &b'}' } else { &b']' }) {
-                    frames.pop();
-                    at += 1;
-                } else {
+                let kind = if object { Kind::Object } else { Kind::Array };
+                entries.push(entry(path, kind, None));
+                from.enter()?;
+                let close = open + 2;
+                if from.follows(close, true)? {
+                    let path_below = if object { path } else { item_path(path) };
+                    frames.push(Frame {
+                        path: path_below,
+                        close,
+                    });
+                    (path, discriminator) = next_path(from, frames, discriminators)?;
                     continue;
                 }
             }
-            b't' if record[at..].starts_with(b"true") => {
-                entries.push(entry(path, Kind::Bool, None));
-                at += 4;
-            }
-            b'f' if record[at..].starts_with(b"false") => {
-                entries.push(entry(path, Kind::Bool, None));
-                at += 5;
-            }
-            b'n' if record[at..].starts_with(b"null") => {
-                entries.push(entry(path, Kind::Null, None));
-                at += 4;
-            }
+            b't' if from.word(b"true") => entries.push(entry(path, Kind::Bool, None)),
+            b'f' if from.word_false() => entries.push(entry(path, Kind::Bool, None)),
+            b'n' if from.word(b"null") => entries.push(entry(path, Kind::Null, None)),
             b'-' | b'0'..=b'9' => {
-                let Some(number) = crate::number::rfc_number(&record[at..]) else {
-                    return false;
-                };
+                from.pass_number()?;
                 entries.push(entry(path, Kind::Number, None));
-                at += number.len;
             }
-            _ => return false,
+            _ => return None,
         }
-        // After a value: the next member or item, or closers, or the end of the record.
+        // Behind a value: out of every container that ends here, on to the next member or item.
         loop {
-            at = ws(at);
-            let Some(frame) = frames.last_mut() else {
-                return at == record.len();
+            let Some(frame) = frames.last() else {
+                return Some(());
             };
-            match record.get(at) {
-                Some(b',') => {
-                    frame.key_next = frame.object;
-                    at += 1;
-                    break;
-                }
-                Some(b'}') if frame.object => {}
-                Some(b']') if !frame.object => {}
-                _ => return false,
+            if from.follows(frame.close, false)? {
+                break;
             }
             frames.pop();
-            at += 1;
         }
+        (path, discriminator) = next_path(from, frames, discriminators)?;
     }
+}
+
+/// The path of the member or item that comes next in the innermost container, its key passed, and whether
+/// that names a discriminator.
+#[inline(always)]
+fn next_path(
+    from: &mut OnDemand<'_, '_>,
+    frames: &[Frame],
+    discriminators: &[&str],
+) -> Option<(u64, bool)> {
+    let frame = frames.last()?;
+    if frame.close == b']' {
+        return Some((frame.path, false));
+    }
+    if from.peek() != b'"' {
+        return None;
+    }
+    let (Text::Lent(name) | Text::Unescaped(name)) = from.text()?;
+    let name = name.as_bytes();
+    let next = (
+        member_path(frame.path, hash_bytes(name)),
+        is_discriminator(name, discriminators),
+    );
+    from.colon()?;
+    Some(next)
 }
 
 /// The shape fingerprint of one record (one JSONL line, one JSON cell): equal for two records
@@ -418,7 +370,14 @@ pub struct AzaJsonRecordShapes {
     frames: Vec<Frame>,
     /// Documents held in string values, still to read: each layer's root path and decoded text.
     pending: Vec<(u64, String)>,
+    /// The fingerprints of entries met before, each beside the hash of those entries in the order they were
+    /// read: the records of a log come in a few shapes, and to sort the entries anew costs more than to read
+    /// the record's keys. Empty until the first record.
+    met: Vec<(u64, u64)>,
 }
+
+/// How many shapes are remembered, each at the place the low bits of its hash name.
+const MET: usize = 64;
 
 impl AzaJsonRecordShapes {
     /// The fingerprint of one record; see [`record_shape`]. A string value whose decoded text is
@@ -432,6 +391,7 @@ impl AzaJsonRecordShapes {
             entries,
             frames,
             pending,
+            met,
         } = self;
         entries.clear();
         pending.clear();
@@ -451,7 +411,15 @@ impl AzaJsonRecordShapes {
                 pending.truncate(pending_before);
             }
         }
-        finish(entries)
+        // Not from K0: the first entry would be multiplied by zero.
+        let read = entries.iter().fold(K2, |h, &e| mix(h, e));
+        met.resize(MET, (0, 0));
+        let known = &mut met[read as usize % MET];
+        // No entry hashes to 0 but one in 2^64.
+        if known.0 != read {
+            *known = (read, finish(entries));
+        }
+        known.1
     }
 }
 

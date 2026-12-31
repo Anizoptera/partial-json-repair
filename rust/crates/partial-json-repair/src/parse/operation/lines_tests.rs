@@ -417,3 +417,76 @@ fn each_refused_line_tells_its_own_place() {
     let lossy = told(malformed.as_slice().into());
     assert_eq!(lossy[lossy.len() - 20..], expected[expected.len() - 20..]);
 }
+
+/// A comma that starts a line says that the object before it was closed too early, whichever reader took
+/// that object and wherever a step ends.
+#[test]
+fn a_member_behind_a_closed_line_is_kept() {
+    let clean = "{\"id\":[1,2]}\n";
+    for (tail, last) in [
+        ("{\"a\":1}\n,\"b\":2}\n", &["{\"a\":1,\"b\":2}"][..]),
+        ("{\"a\":1}\r\n\r\n , \"b\":2}\n", &["{\"a\":1,\"b\":2}"]),
+        ("{\"a\":1}\n,{\"b\":2}\n", &["{\"a\":1}", "{\"b\":2}"]),
+    ] {
+        for before in [0, 1, 3] {
+            let text = clean.repeat(before) + tail;
+            let options = AzaJsonParser::default();
+            let expected =
+                core::iter::repeat_n("{\"id\":[1,2]}", before).chain(last.iter().copied());
+            let expected: Vec<_> = expected.collect();
+            for bytes in (1..=text.len()).chain([usize::MAX]) {
+                let whole = crate::parse::whole::CallText::of(AzaJsonInput::from(&*text), &options);
+                let mut values = crate::parse::whole::EveryValue::over(&options, whole);
+                let mut read = Vec::new();
+                loop {
+                    match values.step(bytes) {
+                        core::task::Poll::Pending => {}
+                        core::task::Poll::Ready(None) => break,
+                        core::task::Poll::Ready(Some(item)) => {
+                            read.push(crate::to_string(&item.unwrap().value).unwrap());
+                        }
+                    }
+                }
+                assert_eq!(read, expected, "{text:?} in steps of {bytes}");
+            }
+        }
+    }
+}
+
+/// Lines of several kinds are one batch: a line the loop at hand is not for ends that loop, not the batch,
+/// or each few bytes would copy up to 64 KB.
+#[cfg(feature = "select")]
+#[test]
+fn lines_of_every_kind_share_a_batch() {
+    let kinds = [
+        "{}",
+        "\"\"",
+        "[]",
+        "7",
+        "{\"a\":1}",
+        "true",
+        "[1,2]",
+        "\"s\"",
+        "null",
+    ];
+    let options = AzaJsonParser::default();
+    for (from, to) in (0..kinds.len()).flat_map(|from| (0..kinds.len()).map(move |to| (from, to))) {
+        let line = |n: usize| kinds[if n.is_multiple_of(2) { from } else { to }];
+        let text: Vec<_> = (0..40).map(line).collect();
+        let text = text.join("\n") + "\n";
+        let whole = crate::parse::whole::CallText::of(AzaJsonInput::from(&*text), &options);
+        let mut values = crate::parse::whole::EveryValue::over(&options, whole);
+        assert!(matches!(
+            values.step(usize::MAX),
+            core::task::Poll::Ready(Some(Ok(_)))
+        ));
+        let waiting = values.take_batch().map_or(0, |(_, rest)| rest.count());
+        // The first line may be read alone, and the last waits to be told that it is data.
+        assert!(
+            waiting >= 37,
+            "{waiting} of {} and {}",
+            kinds[from],
+            kinds[to]
+        );
+    }
+}

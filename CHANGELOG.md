@@ -5,6 +5,10 @@ Revise unpublished sections when behaviour changes; keep released notes unchange
 
 ## Unreleased
 
+- Rust: reading a number gives what the type asks for. A number past 64 bits or 2^53 reached a type that says nothing about it (`serde_json::Value`, `flatten`, untagged enums) as text, or was refused; it is the nearest double now, as `serde_json` reads it. An `i128` or `u128` takes every whole number it can hold, `1e400` in an `AzaJsonRaw` or `AzaJsonDocument` field stays a number, and a number too large for an `f32` is an error, not infinity.
+- Rust: `from_str`, `from_slice` and `from_reader` refuse half a surrogate pair, as `serde_json` does, and keep the value in the failure. They replaced it without saying so. `parse_typed` still replaces and lists it.
+- Rust: an `f32` is written with its own shortest digits: `0.1`, not `0.10000000149011612`.
+- Rust: a recovered value written through a serializer that wraps ours could read memory of another type and crash. It is written as an ordinary value now.
 - TypeScript: repaired text holds the same value as `parse` when a list or object is ended by the wrong bracket and then goes on (`[1}, 2]`, `{"a":1], "b":2}`), when an empty list ends early (`[], 2]`) and when a stray colon follows a list item (`[1:]`). A table ended early by a brace keeps its later rows (`{"rows":[[1,2]}, [3,4]]}`).
 - Both packages preserve the comma between array items when an object loses its closing brace. Repairing `[{"x":1, {"x":2}]` needs only `unclosed-object`, even when comma repairs are disabled.
 

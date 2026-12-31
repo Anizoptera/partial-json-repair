@@ -14,13 +14,27 @@
 #![no_std]
 // `deny`, not `forbid`: such conversions of proven text allow it in every build.
 #![deny(unsafe_code)]
+#![cfg_attr(
+    not(any(
+        all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon"
+        ),
+        all(feature = "simd", feature = "std", target_arch = "x86_64")
+    )),
+    allow(
+        dead_code,
+        reason = "work on blocks needs a processor with lanes (`lanes::on_lanes`)"
+    )
+)]
 #![deny(
     unsafe_op_in_unsafe_fn,
     clippy::undocumented_unsafe_blocks,
     clippy::multiple_unsafe_ops_per_block
 )]
 
-// `escape_into` writes into a `String`; the core crate links `alloc` already, so this adds nothing.
+// Several kernels write behind a text; the core crate links `alloc` already, so this adds nothing.
 extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
@@ -32,9 +46,10 @@ use core::mem::MaybeUninit;
 pub mod array;
 mod count;
 mod digits;
-mod escape;
 mod from_utf16;
 mod kernels;
+mod lanes;
+mod push_integer;
 mod push_seen;
 mod short;
 #[cfg(all(
@@ -44,8 +59,17 @@ mod short;
         target_arch = "x86_64"
     )
 ))]
+#[cfg_attr(
+    all(target_arch = "x86_64", not(any(test, feature = "std"))),
+    allow(
+        dead_code,
+        reason = "its vector form asks the CPU at run time, which takes the standard library"
+    )
+)]
 mod short_utf8;
 pub mod swar;
+mod text_end;
+mod unescape;
 mod wide;
 
 #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
@@ -53,8 +77,11 @@ pub use avx2::{Wide, Widest};
 pub use count::{lines_and_units, newlines, text_lines_and_units, utf16_units};
 pub use digits::{TEN_TO, digit_prefix, eight_digits, leading_digits};
 pub use from_utf16::{push_utf16, push_utf16_text};
+pub use push_integer::push_integer;
 pub use push_seen::{Seen, copy_seen, push_seen, push_seen_text, reserve_feed};
 pub use short::{move_down, short};
+pub use text_end::{closing_quote, text_end, text_end_past_controls};
+pub use unescape::{Unescaped, unescape};
 
 // The workspace denies `unsafe_code`; these modules are the only place it is allowed, and only
 // when `simd` is on (with `simd` off, the crate root forbids it outright).
@@ -77,6 +104,11 @@ pub mod neon;
     reason = "SSE2 intrinsics; the feature is enabled at compile time"
 )]
 pub mod sse2;
+
+#[cfg(feature = "std")]
+mod utf8_on_threads;
+#[cfg(feature = "std")]
+pub use utf8_on_threads::utf8_text_on_threads;
 
 #[cfg(test)]
 mod tests;
@@ -454,8 +486,6 @@ pub fn utf8_lossy(bytes: &[u8]) -> alloc::borrow::Cow<'_, str> {
     alloc::borrow::Cow::Owned(unsafe { alloc::string::String::from_utf8_unchecked(out) })
 }
 
-pub use escape::{escape_into, escape_safe};
-
 /// Index of the first backslash or the first start of `label` in `bytes`, whichever comes first,
 /// else `bytes.len()`; `label` must not be empty. With no backslash before it, a found index is a
 /// literal occurrence of the label; `bytes.len()` proves the input holds neither, which a search
@@ -686,6 +716,54 @@ pub fn nesting(block: &[u8; 64]) -> Nesting {
     Common.nesting(block)
 }
 
+/// The bytes the names a search looks for start with, up to one for each low half, so that a table looked
+/// up by it tells all of them from a byte at once, however many they are.
+#[derive(Clone, Copy, Debug)]
+pub struct FirstBytes {
+    by_low_half: [u8; 16],
+    /// Two of them share a low half: any byte may be one.
+    any: bool,
+}
+
+impl Default for FirstBytes {
+    fn default() -> Self {
+        // No byte has the low half of its place and is what stands there.
+        Self {
+            by_low_half: core::array::from_fn(|half| half as u8 ^ 1),
+            any: false,
+        }
+    }
+}
+
+impl FirstBytes {
+    /// Looks for names that start with `byte` too.
+    pub fn add(&mut self, byte: u8) {
+        let half = usize::from(byte & 15);
+        let place = &mut self.by_low_half[half];
+        self.any |= *place != byte && usize::from(*place & 15) == half;
+        *place = byte;
+    }
+
+    /// Whether they cannot be told apart, so that [`Marked::firsts`] says nothing.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.any
+    }
+}
+
+/// What a search for names in one 64-byte block goes by, bit i for byte i, inside strings too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marked {
+    /// `"`.
+    pub quote: u64,
+    /// `\\`.
+    pub backslash: u64,
+    /// `{`, `[`, `}` or `]`.
+    pub brackets: u64,
+    /// One of the [`FirstBytes`].
+    pub firsts: u64,
+}
+
 /// The vectors a loop over blocks reads them with, chosen once in front of it. To have one is proof that
 /// the CPU has them too.
 pub trait Blocks: Copy {
@@ -694,6 +772,27 @@ pub trait Blocks: Copy {
     /// The bytes from each opening quote to before its closing one, where the block starts outside a
     /// string: bit i is the parity of `quotes` up to it.
     fn between_quotes(self, quotes: u64) -> u64;
+    /// What a search for names goes by in one block.
+    #[inline(always)]
+    fn marked(self, block: &[u8; 64], names: &FirstBytes) -> Marked {
+        let Nesting {
+            quote,
+            backslash,
+            opens,
+            closes,
+            ..
+        } = self.nesting(block);
+        let is_first = |byte: u8| byte == names.by_low_half[usize::from(byte & 15)];
+        let firsts = (block.iter().enumerate()).fold(0, |firsts, (at, &byte)| {
+            firsts | u64::from(is_first(byte)) << at
+        });
+        Marked {
+            quote,
+            backslash,
+            brackets: opens | closes,
+            firsts,
+        }
+    }
 }
 
 /// Those every CPU of the target has.
@@ -719,6 +818,16 @@ impl Blocks for Common {
         {
             dispatch::nesting(block)
         }
+    }
+
+    #[cfg(all(
+        any(feature = "simd", feature = "simd-index"),
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ))]
+    #[inline(always)]
+    fn marked(self, block: &[u8; 64], names: &FirstBytes) -> Marked {
+        crate::neon::marked(block, names)
     }
 
     #[inline(always)]

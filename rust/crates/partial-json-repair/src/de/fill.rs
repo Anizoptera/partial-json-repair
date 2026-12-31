@@ -4,16 +4,16 @@
 //! (damage, malformed UTF-8, a lone surrogate, a struct from an array, a repeated field), without
 //! saying why: that route then reads the input again and names the failure and its path.
 
-use core::fmt;
-
 use serde::de::{
     DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess,
     VariantAccess, Visitor, value::StrDeserializer,
 };
 
+use super::error::Refused;
+use super::number::{Asked, DIGITS, give_what_is_asked, visit_digits, visit_double, visit_exact};
 use crate::yy::{
     Kind,
-    on_demand::{Allowed, OnDemand, Text, read_with},
+    on_demand::{Allowed, OnDemand, Text, read_with, starts_clean},
 };
 
 /// `None` where the recovering route has to answer.
@@ -21,26 +21,104 @@ pub(super) fn fill<'de, T: serde::Deserialize<'de>>(
     input: &'de [u8],
     allowed: Allowed,
 ) -> Option<T> {
+    // Nothing is written into such a text, so the input needs no copy.
+    let lone = match crate::converted::lone_text(input) {
+        Some(Ok(text)) => T::deserialize(LoneText(Text::Lent(text))).ok(),
+        Some(Err(stop)) => fill_lone(input, allowed, stop),
+        None => None,
+    };
+    if lone.is_some() || !starts_clean(input) {
+        return lone;
+    }
     read_with(input, allowed, |from| {
         T::deserialize(Filling { from, input }).ok()
     })
 }
 
-/// The type refused the value, or this reader did.
-#[derive(Debug)]
-pub(super) struct Refused;
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("refused")
-    }
+/// Fills `T` from an input that starts as one string, plain ASCII up to `stop`.
+#[inline(never)]
+fn fill_lone<'de, T: serde::Deserialize<'de>>(
+    input: &'de [u8],
+    allowed: Allowed,
+    stop: usize,
+) -> Option<T> {
+    read_with(input, allowed, |from| {
+        T::deserialize(LoneText(from.text_at_start(stop)?)).ok()
+    })
 }
 
-impl serde::de::StdError for Refused {}
+macro_rules! refuse_numbers {
+    ($($asked:ident)*) => {$(
+        fn $asked<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Refused> {
+            Err(Refused)
+        }
+    )*};
+}
 
-impl serde::de::Error for Refused {
-    fn custom<M: fmt::Display>(_: M) -> Self {
-        Self
+/// An input that is one string. Answers each type as [`Filling`] does for one.
+struct LoneText<'t, 'de>(Text<'t, 'de>);
+
+impl<'de> Deserializer<'de> for LoneText<'_, 'de> {
+    type Error = Refused;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        match self.0 {
+            Text::Lent(text) => visitor.visit_borrowed_str(text),
+            Text::Unescaped(text) => visitor.visit_str(text),
+        }
+    }
+
+    #[inline]
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        visitor.visit_some(self)
+    }
+
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        // Digits asked for as they stand: only [`Filling`] knows what else serves them.
+        if name == DIGITS {
+            return Err(Refused);
+        }
+        visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Refused> {
+        let (Text::Lent(name) | Text::Unescaped(name)) = self.0;
+        let name: StrDeserializer<'_, Refused> = name.into_deserializer();
+        visitor.visit_enum(name)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        _: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Refused> {
+        Err(Refused)
+    }
+
+    #[inline]
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+        visitor.visit_unit()
+    }
+
+    refuse_numbers! {
+        deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_i128 deserialize_u8
+        deserialize_u16 deserialize_u32 deserialize_u64 deserialize_u128 deserialize_f32 deserialize_f64
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool char str string bytes byte_buf identifier unit unit_struct seq tuple tuple_struct map
     }
 }
 
@@ -67,21 +145,35 @@ impl<'t, 'de> Filling<'_, 't, 'de> {
         clippy::cast_sign_loss,
         reason = "whole and within 2^53: the casts are exact"
     )]
-    fn number<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
+    fn number<V: Visitor<'de>>(self, asked: Asked, visitor: V) -> Result<V::Value, Refused> {
         const EXACT: f64 = 9_007_199_254_740_992.0;
         let (kind, bits, at) = self.from.number().ok_or(Refused)?;
+        if asked == Asked::Text {
+            return spelled(&self.input[at..], asked, visitor);
+        }
         match kind {
             Kind::Uint => return visitor.visit_u64(bits),
             Kind::Int => return visitor.visit_i64(bits.cast_signed()),
             _ => {}
         }
         let double = f64::from_bits(bits);
-        if crate::number::has_fraction(double) || (double == 0.0 && double.is_sign_negative()) {
+        if asked.outgrows(double) {
+            return Err(Refused);
+        }
+        if matches!(asked, Asked::Double | Asked::Single) || crate::number::has_fraction(double) {
             return visitor.visit_f64(double);
         }
-        // Past 2^53 the source may hold digits this double lost, and only its text tells.
-        if double.abs() >= EXACT {
-            return large(&self.input[at..], double, visitor);
+        // Past 64 bits a double is what such a type gets, whatever digits stood there.
+        if asked == Asked::Anything && double.abs() >= super::number::POW2_64 {
+            return visitor.visit_f64(double);
+        }
+        // Past 2^53 the source may hold digits this double lost, and only its text tells. So it is with
+        // a zero (`1e-400`), which matters to whoever takes no double.
+        if double.abs() >= EXACT || (double == 0.0 && asked != Asked::Anything) {
+            return large(&self.input[at..], double, asked, visitor);
+        }
+        if double == 0.0 && double.is_sign_negative() {
+            return visitor.visit_f64(double);
         }
         if double < 0.0 {
             visitor.visit_i64(double as i64)
@@ -127,34 +219,60 @@ impl<'t, 'de> Filling<'_, 't, 'de> {
     }
 }
 
-/// A whole number past what every double holds, as the recovering route hands it over: the double
-/// where that is the number, else the narrowest integer, else the digits.
+/// A number whose double does not say whether it lost something.
 #[cold]
-fn large<'de, V: Visitor<'de>>(from: &[u8], double: f64, visitor: V) -> Result<V::Value, Refused> {
-    if let Some(len) = crate::number::lost_integer(from, double)
+fn large<'de, V: Visitor<'de>>(
+    from: &[u8],
+    double: f64,
+    asked: Asked,
+    visitor: V,
+) -> Result<V::Value, Refused> {
+    if double != 0.0
+        && let Some(len) = crate::number::lost_integer(from, double)
         && let Some(text) = partial_json_repair_kernels::utf8_text(&from[..len])
     {
-        return super::visit_exact(super::Text::Transient(text), visitor).map_err(|_| Refused);
+        return visit_exact(super::Text::Transient(text), asked, visitor).map_err(|_| Refused);
     }
-    let digits = |b: &u8| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E');
-    let to = from.iter().position(|b| !digits(b)).unwrap_or(from.len());
-    let text = partial_json_repair_kernels::utf8_text(&from[..to]).ok_or(Refused)?;
+    let text = token(from)?;
     if crate::number::keeps(text, double) {
-        super::visit_double(double, visitor)
+        visit_double(double, asked, visitor)
     } else {
-        super::visit_exact(super::Text::Transient(text), visitor)
+        visit_exact(super::Text::Transient(text), asked, visitor)
     }
     .map_err(|_| Refused)
 }
 
-impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
-    type Error = Refused;
+/// A number for a type that asked for text.
+#[cold]
+fn spelled<'de, V: Visitor<'de>>(
+    from: &[u8],
+    asked: Asked,
+    visitor: V,
+) -> Result<V::Value, Refused> {
+    visit_digits(super::Text::Transient(token(from)?), asked, visitor).map_err(|_| Refused)
+}
 
+/// The number `from` starts with.
+fn token(from: &[u8]) -> Result<&str, Refused> {
+    let digits = |b: &u8| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E');
+    let to = from.iter().position(|b| !digits(b)).unwrap_or(from.len());
+    partial_json_repair_kernels::utf8_text(&from[..to]).ok_or(Refused)
+}
+
+impl<'de> Filling<'_, '_, 'de> {
+    /// The value, for a type that asked for `asked`.
     #[inline]
-    fn deserialize_any<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Refused> {
+    fn give<V: Visitor<'de>>(mut self, asked: Asked, visitor: V) -> Result<V::Value, Refused> {
+        // A field for a number is served by a number, so it carries no code for anything else.
+        if asked.is_number() {
+            return match self.from.peek() {
+                b'-' | b'0'..=b'9' => self.number(asked, visitor),
+                _ => Err(Refused),
+            };
+        }
         match self.from.peek() {
             b'"' => self.string(visitor),
-            b'-' | b'0'..=b'9' => self.number(visitor),
+            b'-' | b'0'..=b'9' => self.number(asked, visitor),
             b'{' => self.container(b'}', |members| visitor.visit_map(members)),
             b'[' => self.container(b']', |items| visitor.visit_seq(items)),
             b't' => {
@@ -169,24 +287,10 @@ impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
             _ => Err(Refused),
         }
     }
+}
 
-    /// The target names a double, so the nearest one is its answer whatever the source spelled.
-    #[inline]
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
-        if !matches!(self.from.peek(), b'-' | b'0'..=b'9') {
-            return self.deserialize_any(visitor);
-        }
-        match self.from.number().ok_or(Refused)? {
-            (Kind::Uint, bits, _) => visitor.visit_u64(bits),
-            (Kind::Int, bits, _) => visitor.visit_i64(bits.cast_signed()),
-            (_, bits, _) => visitor.visit_f64(f64::from_bits(bits)),
-        }
-    }
-
-    #[inline]
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Refused> {
-        self.deserialize_f64(visitor)
-    }
+impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
+    type Error = Refused;
 
     #[inline]
     fn deserialize_option<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Refused> {
@@ -201,9 +305,12 @@ impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
     #[inline]
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Refused> {
+        if name == DIGITS {
+            return self.give(Asked::Digits, visitor);
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -250,10 +357,8 @@ impl<'de> Deserializer<'de> for Filling<'_, '_, 'de> {
         visitor.visit_unit()
     }
 
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char str string bytes byte_buf identifier
-        unit unit_struct seq tuple tuple_struct map
-    }
+    give_what_is_asked!();
+    give_what_is_asked! { Text: deserialize_string; }
 }
 
 /// What is left of an array or an object.
@@ -443,6 +548,70 @@ mod tests {
         for (g, e) in got.iter().zip(&expected) {
             assert_eq!(g.to_bits(), e.to_bits(), "{g} against {e}");
         }
+    }
+
+    /// A white space in front sends the same text to the reader of everything else.
+    #[test]
+    fn a_lone_text_fills_every_type_as_the_reader_does() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum Named {
+            Plain,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Wrapped(Named);
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Record {
+            field: Option<String>,
+        }
+        fn same<'de, T: serde::Deserialize<'de> + PartialEq + core::fmt::Debug>(
+            plain: &'de str,
+            behind: &'de str,
+        ) -> Option<T> {
+            let got = strict::<T>(plain);
+            assert_eq!(got, strict::<T>(behind), "{plain:?}");
+            got
+        }
+        for text in [
+            "\"Plain\"",
+            "\"Plain\"\r\n ",
+            "\"P\"",
+            "\"\"",
+            "\"\"\"",
+            "\"",
+            "\"a",
+            "\"a\" x",
+            "\"a\"\"",
+            "\"it's\"",
+            "\"a\\n\"",
+            "\"a\tb\"",
+            "\"é\"",
+            "\"17\"",
+            "\"1.5\"",
+            "\"\\u0050lain\"",
+        ] {
+            let behind = format!(" {text}");
+            same::<String>(text, &behind);
+            same::<&str>(text, &behind);
+            same::<Option<String>>(text, &behind);
+            same::<Option<Named>>(text, &behind);
+            same::<Wrapped>(text, &behind);
+            same::<char>(text, &behind);
+            same::<Value>(text, &behind);
+            same::<Record>(text, &behind);
+            same::<Vec<String>>(text, &behind);
+            same::<BTreeMap<String, String>>(text, &behind);
+            same::<u64>(text, &behind);
+            same::<f64>(text, &behind);
+            same::<bool>(text, &behind);
+            same::<()>(text, &behind);
+            same::<serde::de::IgnoredAny>(text, &behind)
+                .map(drop)
+                .unwrap_or_default();
+        }
+        assert_eq!(
+            same("\"Plain\"\n", " \"Plain\""),
+            Some(Wrapped(Named::Plain))
+        );
     }
 
     #[test]

@@ -471,7 +471,7 @@ fn a_view_after_every_byte_is_the_view_of_the_text_so_far() {
             view.map(|view| view.detach()).map(|view| (
                 view.value,
                 view.value_index,
-                view.completion.cut
+                view.completion.cut.clone()
             ))
         ),
         Err(failed) => without_chunks(&format!("{:?}", failed.detach())),

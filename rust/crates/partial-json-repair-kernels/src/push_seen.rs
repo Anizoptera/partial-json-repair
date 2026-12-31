@@ -50,7 +50,15 @@ impl Seen {
     /// Part of a character stands there.
     pub const SPLIT: Self = Self(Self::NOT_ASCII);
 
-    #[cfg(any(test, feature = "simd", feature = "simd-index"))]
+    #[cfg(any(
+        test,
+        all(feature = "simd", feature = "std", target_arch = "x86_64"),
+        all(
+            any(feature = "simd", feature = "simd-index"),
+            target_arch = "aarch64",
+            target_feature = "neon"
+        )
+    ))]
     const fn of(byte: u8) -> Self {
         Self(match byte {
             b'"' | b'\'' => Self::QUOTE,
@@ -466,14 +474,15 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use super::{Seen, copy_seen, push_seen};
+    use crate::tests::thinned;
     use std::vec::Vec;
 
     #[test]
     fn a_token_is_appended_with_what_stands_in_it() {
-        for len in (0..70).chain([127, 128, 144, 145, 200]) {
+        for len in thinned((0..70).chain([127, 128, 144, 145, 200]), 13) {
             let text: Vec<u8> = (0..len).map(|n| b'a' + n as u8 % 26).collect();
-            for at in 0..len {
-                for byte in 0..=255 {
+            for at in thinned(0..len, 17) {
+                for byte in thinned(0..=255, 29) {
                     let mut text = text.clone();
                     text[at] = byte;
                     let whole = [b"x", &text[..]].concat();

@@ -63,11 +63,11 @@ their names. The full list of renamed types is in `docs/API.md`, "Names".
 
 ## From serde_json (Rust)
 
-The serde_json-named functions accept strict JSON only, so swapping the import never starts accepting damaged input. Beyond strict JSON they accept only what RFC 8259 allows or what loses no data: a byte-order mark (UTF-16 and UTF-32 bytes included), duplicate keys, and an unpaired surrogate escape, which becomes U+FFFD. Use the other rows when damaged input should be kept.
+The serde_json-named functions accept strict JSON only, so swapping the import never starts accepting damaged input. Beyond strict JSON they accept only what RFC 8259 allows or what loses no data: a byte-order mark (UTF-16 and UTF-32 bytes included) and duplicate keys. Use the other rows when damaged input should be kept.
 
 | serde_json | This crate | Difference |
 | --- | --- | --- |
-| `from_str`, `from_slice` | `from_str`, `from_slice` | Strict and whole-input like serde_json. A refusal is `AzaJsonTypedFailure::NotStrict` carrying the recovered value and the first repair's kind and path. An unpaired surrogate escape becomes U+FFFD instead of an error. |
+| `from_str`, `from_slice` | `from_str`, `from_slice` | Strict and whole-input like serde_json. A refusal is `AzaJsonTypedFailure::NotStrict` carrying the recovered value and the first repair's kind and path. An unpaired surrogate escape is `Conversion`, which carries it too. A whole number written `1e2` or `1.0` also fills an integer field. |
 | `from_reader` | `from_reader` | As above; a read error is `AzaJsonTypedFailure::Io` and keeps the content received so far. |
 | `Deserializer::from_reader(r).into_iter::<T>()` (NDJSON) | `AzaJsonParser::records::<T, _>(r)` | Each item carries the byte offset where its record ends. A damaged record fails alone and iteration continues; a read error ends it. |
 | tolerant read (no serde_json equivalent) | `parse_typed::<T>` | Repairs damage and extracts from prose. Ask for `diagnostics` to learn whether the value needed repairs; `replaced` lists surrogates that became U+FFFD. |

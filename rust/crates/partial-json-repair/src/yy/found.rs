@@ -3,7 +3,7 @@
 
 use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 
-use super::{Doc, Kind, excerpts::closing_quote, once::OnceLock};
+use super::{Doc, DocHandle, Kind, excerpts::closing_quote, once::OnceLock};
 use crate::{
     AzaJson, AzaJsonDocument, AzaJsonSelectorIds, AzaJsonString,
     index::{Block, Carry},
@@ -57,7 +57,7 @@ pub(crate) enum Place {
 /// One selection's matches in delivery order, which can close children before parents.
 pub(crate) struct Found<'a> {
     input: &'a [u8],
-    docs: Vec<Arc<Doc>>,
+    docs: Vec<DocHandle>,
     hits: Vec<Hit>,
     place: Place,
     reads: Reads,
@@ -77,7 +77,7 @@ impl<'a> Found<'a> {
     ) -> Self {
         Self {
             input,
-            docs: docs.into_iter().map(super::shared).collect(),
+            docs: docs.into_iter().map(DocHandle::new).collect(),
             hits,
             place,
             reads,
@@ -86,7 +86,7 @@ impl<'a> Found<'a> {
     }
 
     /// The matches in a document whose text need not stand anywhere else.
-    pub(crate) fn inside(doc: Arc<Doc>, place: Place, hits: Vec<Hit>, reads: Reads) -> Self {
+    pub(crate) fn inside(doc: DocHandle, place: Place, hits: Vec<Hit>, reads: Reads) -> Self {
         Self {
             input: &[],
             docs: Vec::from([doc]),
@@ -120,7 +120,7 @@ impl<'a> Found<'a> {
 
     /// The match as a document of its own, which shares this one's memory.
     pub(crate) fn document(&self, hit: &Hit) -> AzaJsonDocument<'a> {
-        AzaJsonDocument::yy_shared(Arc::clone(&self.docs[hit.doc]), hit.at, self.reads)
+        AzaJsonDocument::yy_shared(self.docs[hit.doc].clone(), hit.at, self.reads)
     }
 
     /// Match `at`'s keys and indexes from the root down.

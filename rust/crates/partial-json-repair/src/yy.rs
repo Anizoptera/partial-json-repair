@@ -31,6 +31,8 @@ use kept::Becomes;
 
 #[cfg(feature = "select")]
 pub(crate) mod at_path;
+mod batch;
+pub(crate) mod build;
 #[cfg(feature = "serde")]
 pub(crate) mod escape;
 #[cfg(feature = "select")]
@@ -40,10 +42,15 @@ pub(crate) mod found;
 mod kept;
 pub(crate) mod members;
 pub(crate) mod names;
-#[cfg(feature = "serde")]
+#[cfg(any(feature = "serde", feature = "record-shape"))]
 pub(crate) mod on_demand;
 #[cfg(feature = "select")]
 mod once;
+mod places;
+mod shared;
+pub(crate) use batch::{Batch, Line};
+pub(crate) use places::Name;
+pub(crate) use shared::{DocHandle, SharedDoc};
 pub(crate) mod precedent;
 /// Damaged and cut input, read into the same document.
 pub(crate) mod recover;
@@ -135,7 +142,7 @@ pub enum Kind {
     Uint = 8,
     /// A negative integer that fits `i64`, converted at parse ([`parse_converted`] only).
     Int = 9,
-    /// Any other number, as the nearest double ([`parse_converted`] only).
+    /// Any other number, as the nearest double ([`parse_converted`]), or any number of a built value.
     Float = 10,
     /// `undefined`, `NaN` or an infinity (`scalars::NonJson`), which only recovery reads.
     NonJson = 11,
@@ -153,10 +160,11 @@ pub struct Val {
 }
 
 /// A parsed document: the padded, unescaped text and the values in preorder (root first).
-/// Aligned to 16 so the pointer to its shared allocation has free low bits for the store tag
-/// (`stored.rs` `Packed`).
+///
+/// Nothing in it changes behind a shared reference, and nothing that does may be put in it: one such
+/// field, and the compiler reads both addresses anew for every value in each loop that also writes.
+/// What readers find out about a document stands beside it, in [`SharedDoc`].
 #[derive(Clone, Debug, Default)]
-#[repr(align(16))]
 pub struct Doc {
     text: Vec<u8>,
     vals: Vec<Val>,
@@ -166,17 +174,37 @@ impl Doc {
     /// The root's index.
     pub const ROOT: usize = 0;
 
+    /// These values, whose bytes stand in `text`.
+    #[inline(always)]
+    pub(crate) fn of(text: Vec<u8>, vals: Vec<Val>) -> Self {
+        Self { text, vals }
+    }
+
     /// The kind of value `at`.
     #[must_use]
+    #[inline(always)]
     pub fn kind(&self, at: usize) -> Kind {
-        kind_of(self.vals[at].tag)
+        let kind = self.vals[at].tag as u8 & !FLAGS;
+        debug_assert!(
+            kind == kind_of(self.vals[at].tag) as u8,
+            "a value of kind {kind}"
+        );
+        // SAFETY: a reader writes the values of a document, and each from a `Kind`. [`kind_of`] is for a
+        // number that may have been declined: mapping what stands for none cost every step of a walk
+        // four instructions.
+        unsafe { core::mem::transmute::<u8, Kind>(kind) }
+    }
+
+    /// Whether value `at` is a list or an object.
+    #[inline(always)]
+    pub(crate) fn holds_members(&self, at: usize) -> bool {
+        holds_children(self.vals[at].tag)
     }
 
     /// Value `at` with no bounds check, for walks over indices the reader wrote.
     ///
     /// # Safety
     /// `at` is below the document's value count.
-    #[cfg(feature = "serde")]
     #[inline(always)]
     unsafe fn val(&self, at: usize) -> Val {
         // SAFETY: the caller's contract.
@@ -221,7 +249,14 @@ impl Doc {
     /// A string's or number's bytes (a string's unescaped; a lone surrogate escape is WTF-8).
     #[must_use]
     pub fn bytes(&self, at: usize) -> &[u8] {
-        let v = self.vals[at];
+        self.bytes_of(self.vals[at])
+    }
+
+    /// [`Self::bytes`] of a value taken from this document.
+    #[inline(always)]
+    pub(crate) fn bytes_of(&self, v: Val) -> &[u8] {
+        // Any other kind keeps its value where these keep their place in the text.
+        debug_assert!(matches!(kind_of(v.tag), Kind::Str | Kind::Number));
         let start = v.payload as usize;
         &self.text[start..start + (v.tag >> 8) as usize]
     }
@@ -277,17 +312,50 @@ impl Doc {
         (whole && keeps).then_some((kind, read.payload))
     }
 
+    /// Number `at` where it is an integer of at most eight digits, as most are. Its length is known, so
+    /// all digits are put together at once, and none is looked at on its own.
+    #[inline(always)]
+    pub(crate) fn short_integer(&self, at: usize) -> Option<f64> {
+        const PAIRS: u64 = 0x0000_00ff_0000_00ff;
+        let Val { tag, payload } = self.vals[at];
+        let len = tag >> 8;
+        if len.wrapping_sub(1) >= 8 {
+            return None;
+        }
+        let first = self.text.get(payload as usize..)?.first_chunk::<8>()?;
+        // The last digit goes to the top, and zeros stand in front of the first.
+        let digits = (u64::from_le_bytes(*first) ^ 0x3030_3030_3030_3030) << (64 - 8 * len);
+        let other = (digits | digits.wrapping_add(0x0606_0606_0606_0606)) & 0xf0f0_f0f0_f0f0_f0f0;
+        // A zero in front of other digits is no JSON: what it means is decided elsewhere.
+        if other != 0 || (first[0] == b'0' && len > 1) {
+            return None;
+        }
+        let twos = digits * 10 + (digits >> 8);
+        // What leaves the word at the top is not part of the sum.
+        let all = (twos & PAIRS)
+            .wrapping_mul(0x000f_4240_0000_0064)
+            .wrapping_add(((twos >> 16) & PAIRS).wrapping_mul(0x0000_2710_0000_0001));
+        Some(((all >> 32) as u32).into())
+    }
+
     /// Number `at` as the default view reads it (`number::proven`), parsed on the padded text
     /// without per-digit bounds checks, as the converting read parses.
     #[must_use]
     pub(crate) fn number_value(&self, at: usize) -> crate::AzaJsonNumber<'static> {
         use sonic_number::ParserNumber;
+        /// Every integer up to here is a double.
+        const EXACT: u64 = 1 << 53;
         let (read, whole) = self.number_read(at);
-        // Most numbers with a point leave here: a double with a fraction lost nothing
-        // (`number::proven_parsed`), so the token's text is not looked at.
-        if whole && kind_of(read.tag) == Kind::Float {
-            let double = f64::from_bits(read.payload);
-            if crate::number::has_fraction(double) {
+        // Most numbers leave here with their text not looked at: a double with a fraction lost nothing
+        // (`number::proven_parsed`), nor did a short integer. A zero may have been written `-0`.
+        if whole {
+            let double = match kind_of(read.tag) {
+                Kind::Uint if read.payload.wrapping_sub(1) < EXACT => Some(read.payload as f64),
+                Kind::Float => Some(f64::from_bits(read.payload))
+                    .filter(|&double| crate::number::has_fraction(double)),
+                _ => None,
+            };
+            if let Some(double) = double {
                 return crate::AzaJsonNumber::Double(double);
             }
         }
@@ -330,12 +398,18 @@ impl Doc {
         self.repeats_key_in(0, self.vals.len())
     }
 
-    /// Whether value `at` is a string that reads `text`, a key included: most others are told by
-    /// their tag alone.
+    /// Which of the values `within` are strings that read `name`, keys included: nearly all others are told
+    /// by their tag alone.
     #[inline(always)]
-    pub(crate) fn spells(&self, at: usize, text: &[u8]) -> bool {
-        let tag = self.vals[at].tag;
-        tag >> 8 == text.len() as u64 && kind_of(tag) == Kind::Str && self.bytes(at) == text
+    pub(crate) fn that_read<'d>(
+        &'d self,
+        name: Name<'d>,
+        within: core::ops::Range<usize>,
+    ) -> impl Iterator<Item = usize> + 'd {
+        let tag = (name.len() as u64) << 8 | Kind::Str as u64;
+        let vals = within.clone().zip(&self.vals[within]);
+        vals.filter(move |(_, val)| val.tag & !u64::from(FLAGS) == tag && self.reads(**val, name))
+            .map(|(at, _)| at)
     }
 
     /// Whether some member key among values `from..to` passes `bad` (keys as their stored bytes).
@@ -553,7 +627,7 @@ impl Doc {
             spelled: u64,
             other: u64,
         }
-        let Self { text, vals } = self;
+        let Self { text, vals, .. } = self;
         let end_of = |vals: &[Val], at: usize| match vals[at] {
             Val { tag, payload } if holds_children(tag) => match payload as usize {
                 NONE => vals.len(),
@@ -745,10 +819,7 @@ impl Doc {
 
     /// This document's text under other values read from it.
     pub(crate) fn with_values(&self, vals: Vec<Val>) -> Self {
-        Self {
-            text: self.text.clone(),
-            vals,
-        }
+        Self::of(self.text.clone(), vals)
     }
 
     /// The per-string overwrite, for a document where an escape made a lone surrogate (rare): a
@@ -775,6 +846,35 @@ impl Doc {
     #[must_use]
     pub fn text_len(&self) -> usize {
         self.text.len() - PAD
+    }
+
+    /// About how long `values` are as compact text: the stretch of the text their strings and
+    /// numbers come from. A guess, so a writer still tests its room: a few values are looked at from
+    /// each end, and a value put together from parts may hold them in any order.
+    #[cfg(feature = "serde")]
+    pub(crate) fn extent(&self, values: core::ops::Range<usize>) -> usize {
+        // What has no place in the text is a bracket or a short word: more of them in a row at an
+        // end than this are rare, and then the count of values stands in for the text.
+        const LOOKED_AT: usize = 8;
+        if values.start == Self::ROOT {
+            return self.text_len();
+        }
+        let place = |at: usize| {
+            let Val { tag, payload } = self.vals[at];
+            matches!(kind_of(tag), Kind::Str | Kind::Number)
+                .then(|| (payload as usize, payload as usize + (tag >> 8) as usize))
+        };
+        let first = values.clone().take(LOOKED_AT).find_map(place);
+        let last = values.clone().rev().take(LOOKED_AT).find_map(place);
+        let placed = match (first, last) {
+            (Some((from, _)), Some((_, to))) => to.saturating_sub(from),
+            _ => 0,
+        };
+        // Four bytes a value hold its bracket or word, or its quotes, its comma and its colon.
+        let bare = 4 * values.len();
+        (placed + bare.min(8 * LOOKED_AT))
+            .max(bare)
+            .min(self.text_len())
     }
 
     /// The address of the text the strings and numbers point into (typed borrowing maps through it).
@@ -840,6 +940,41 @@ impl Doc {
             s.reserve(n.max(s.len()));
             spare(s)
         }
+        /// The `left` bytes at `src`, a long text where not each byte has the room of the longest
+        /// escape. Room for that is not taken: a text holds few, and a caller who keeps what is
+        /// written would keep all of it.
+        ///
+        /// # Safety
+        /// As [`scanned`].
+        #[cold]
+        #[inline(never)]
+        unsafe fn tight(
+            s: &mut String,
+            mut p: *mut u8,
+            mut end: *mut u8,
+            mut src: *const u8,
+            mut left: usize,
+        ) -> (*mut u8, *mut u8) {
+            // SAFETY: as in `scanned`; before each part there is room for it, whatever it holds, for
+            // the rest as it stands, a quote and one block more.
+            unsafe {
+                if (end.offset_from(p) as usize) < left + 1 + SPARE {
+                    (p, end) = grown(s, p, escape::roomy(left));
+                }
+                let plain = escape::copy_plain(p, src, left);
+                (src, p, left) = (src.add(plain), p.add(plain), left - plain);
+                while left > 0 {
+                    let part = escape::part(left);
+                    let room = left + 5 * part + 1 + SPARE;
+                    if (end.offset_from(p) as usize) < room {
+                        (p, end) = grown(s, p, room);
+                    }
+                    p = escape::fill(p, src, part);
+                    (src, left) = (src.add(part), left - part);
+                }
+            }
+            (p, end)
+        }
         /// Writes `v`, whose bytes stand at `src`, past its opening quote: `p` and the end of the room.
         ///
         /// # Safety
@@ -899,32 +1034,12 @@ impl Doc {
                 if (left > 0 || v.tag as u8 & QUOTELESS == 0)
                     && (end.offset_from(p) as usize) < left * 6 + 1 + SPARE
                 {
+                    if left > escape::SHORT || end.offset_from(p) as usize >= escape::roomy(left) {
+                        return tight(s, p, end, src, left);
+                    }
                     (p, end) = grown(s, p, left * 6 + 1 + SPARE);
                 }
-                // Full blocks test no length; the last partial block is masked once.
-                while left > 0 {
-                    let block = u8x16::loadu(src);
-                    block.storeu(p);
-                    let mut hits = (control(&block)
-                        | block.eq(&u8x16::splat(b'"'))
-                        | block.eq(&u8x16::splat(b'\\')))
-                    .bitmask();
-                    if left >= 16 {
-                        if hits.all_zero() {
-                            (src, p, left) = (src.add(16), p.add(16), left - 16);
-                            continue;
-                        }
-                    } else {
-                        hits = hits.clear_high_bits(16 - left);
-                        if hits.all_zero() {
-                            p = p.add(left);
-                            break;
-                        }
-                    }
-                    let at = hits.first_offset();
-                    (src, p, left) = (src.add(at), p.add(at), left - at);
-                    escape::escape_unchecked(&mut src, &mut left, &mut p);
-                }
+                p = escape::fill(p, src, left);
             }
             (p, end)
         }
@@ -1016,7 +1131,9 @@ impl Doc {
             }
         }
         // Only UTF-8 is written: input tokens, ASCII punctuation and escaper output.
-        out.reserve(self.text_len() + SPARE);
+        // SAFETY: only its room changes.
+        let bytes = unsafe { out.as_mut_vec() };
+        escape::make_room(bytes, self.extent(root..self.next(root)) + SPARE);
         let (p, end) = spare(out);
         let mut w = W { s: out, p, end };
         let text = self.text.as_ptr();
@@ -1066,9 +1183,14 @@ impl Doc {
             }};
         }
         // The open container: its children left, and whether it is an object. Around the root stands
-        // one that is neither, with the root as its last child. `open` holds those further out.
+        // one that is neither, with the root as its last child. `open` holds those further out. The thread
+        // lends it: a small value written alone otherwise allocates twice.
         let (mut left, mut object) = (1_usize, false);
-        let mut open: Vec<(usize, bool)> = Vec::new();
+        // SAFETY: the caller names a value of this document.
+        let mut open = match kind_of(unsafe { self.val(root) }.tag) {
+            Kind::Array | Kind::Object => lent_open(),
+            _ => Vec::new(),
+        };
         let mut at = root;
         loop {
             if object {
@@ -1132,7 +1254,7 @@ impl Doc {
                 let Some(outer) = open.pop() else {
                     // SAFETY: every byte before `p` was written.
                     unsafe { settle(w.s, w.p) };
-                    return;
+                    return give_back_open(open);
                 };
                 w.newline(pretty, open.len());
                 w.need(1 + SPARE);
@@ -1363,36 +1485,6 @@ pub(crate) struct Unfinished {
     depth_left: usize,
 }
 
-/// A container of a document, as `ser.rs` hands it to its own writer under a private newtype
-/// name (`YY_TOKEN`).
-#[cfg(feature = "serde")]
-pub(crate) struct Tree<'v>(pub(crate) &'v Doc, pub(crate) usize);
-
-/// The [`Tree`] serialized under `ser.rs`'s `YY_TOKEN`. Serde hands a newtype's value to the
-/// serializer only as a generic `&T`; that name is private to `ser.rs`, which serializes only a
-/// `&Tree` under it, so the value is read back from the one type ever written there.
-#[cfg(feature = "serde")]
-pub(crate) fn tree_of<'t, T: ?Sized>(value: &'t T) -> &'t Tree<'t> {
-    // SAFETY: see above; `Tree` is sized, and the cast through `u8` keeps the thin data pointer.
-    unsafe { &*core::ptr::from_ref(value).cast::<u8>().cast::<Tree<'t>>() }
-}
-
-/// A number's source token, as `ser.rs` hands it to its own writer under `NUMBER_TOKEN`.
-#[cfg(feature = "serde")]
-pub(crate) struct NumberToken<'v>(pub(crate) &'v str);
-
-/// The token serialized under `ser.rs`'s `NUMBER_TOKEN`, read back as [`tree_of`] reads a tree.
-#[cfg(feature = "serde")]
-pub(crate) fn number_token_of<T: ?Sized>(value: &T) -> &str {
-    // SAFETY: as in `tree_of`: only a `&NumberToken` is ever serialized under that name.
-    unsafe {
-        (*core::ptr::from_ref(value)
-            .cast::<u8>()
-            .cast::<NumberToken<'_>>())
-        .0
-    }
-}
-
 /// Parses one whole JSON document; `None` at the first byte it cannot place, or when a string's
 /// bytes are not UTF-8 (the recovering route then reads the input).
 #[must_use]
@@ -1461,6 +1553,8 @@ pub(crate) enum Behind {
     Value,
     /// Nothing so far: more may arrive.
     Arrives,
+    /// A comma, with nothing but layout before it.
+    Comma,
     /// Something this read cannot tell.
     Unknown,
 }
@@ -1527,7 +1621,7 @@ impl DamagedLines<'_> {
 pub(crate) fn read_lines(
     input: &[u8],
     lines: Lines,
-    roots: &mut alloc::collections::VecDeque<(usize, usize, usize)>,
+    roots: &mut Vec<Line>,
     left: Option<&mut Option<Unfinished>>,
     mut damaged: Option<DamagedLines<'_>>,
 ) -> (Option<Doc>, usize) {
@@ -1552,6 +1646,7 @@ pub(crate) fn read_lines(
     let mut last = 0;
     let mut newline = first;
     let queued = roots.len();
+    let until = base.wrapping_add(budget.min(input.len()));
     // SAFETY: every pointer below stays inside the input or at its end (see `parse`).
     unsafe {
         let mut p = base;
@@ -1566,15 +1661,47 @@ pub(crate) fn read_lines(
                 }
                 break;
             }
-            let mark = r.vals.len();
             let container = matches!(*p, b'{' | b'[');
-            let read = if container {
+            let before = roots.len();
+            let mut on = OnLines {
+                lines: &mut *roots,
+                base,
+                start: p,
+                value: r.vals.len(),
+                bare: bare.filter(|_| newline),
+                until,
+                waits: false,
+            };
+            let read = if container && before == queued {
+                // Most texts hold one value, and the loop that goes on to the next line costs it more.
                 r.containers::<false>(p, &Stop::NEVER)
-            } else if newline && bare.is_some() {
-                r.lone_scalar(p)
+            } else if container {
+                r.containers_on_lines(&mut on)
+            } else if let Some(most) = on.bare {
+                r.scalars_on_lines(&mut on, most)
             } else {
                 break;
             };
+            let mark = on.value;
+            let waiting = on.waits;
+            p = on.start;
+            if let &[.., (value, _, end)] = &roots[before..] {
+                // Each tells that the one before it is data. The last may wait to be told.
+                let told = roots.len().checked_sub(2).map_or(0, |told| roots[told].2);
+                (at, waits) = if waiting {
+                    (told, Some(value))
+                } else {
+                    (end, None)
+                };
+                (last, newline) = (end, true);
+                // A line the loop is not for ends it, and the other one reads on. A line of its own kind was
+                // tried, which may have moved the text of a string.
+                let opens = matches!(*p, b'{' | b'[');
+                let layout = matches!(*p, 0 | b' ' | b'\t' | b'\r' | b'\n');
+                if read.is_none() && (layout || opens != container) {
+                    continue;
+                }
+            }
             let read = read.or_else(|| {
                 let damaged = damaged.as_mut().filter(|_| container)?;
                 r.vals.truncate(mark);
@@ -1593,7 +1720,7 @@ pub(crate) fn read_lines(
                     && r.stop.at > input.len() / 2
                 {
                     let (stop, depth_left) = (r.stop, r.depth_left);
-                    let doc = Doc { text, vals };
+                    let doc = Doc::of(text, vals);
                     *left = Some(Unfinished {
                         doc,
                         stop,
@@ -1607,6 +1734,12 @@ pub(crate) fn read_lines(
             let tag = r.vals[mark].tag;
             let kind = kind_of(tag);
             let sure = container && tag >> 8 > u64::from(kind == Kind::Array);
+            if sure && *close == b'\n' {
+                let end = close.offset_from(base) as usize;
+                roots.push((mark, p.offset_from(base) as usize, end));
+                (at, waits, last, newline, p) = (end, None, end, true, close.add(1));
+                continue;
+            }
             let long = !container
                 && kind != Kind::Str
                 && bare.is_some_and(|most| close.offset_from(p) as usize > most);
@@ -1633,7 +1766,7 @@ pub(crate) fn read_lines(
                 break;
             }
             let start = p.offset_from(base) as usize;
-            roots.push_back((mark, start, close.offset_from(base) as usize));
+            roots.push((mark, start, close.offset_from(base) as usize));
             if sure && ends || q == end && behind.tells() {
                 (at, waits) = (q.offset_from(base) as usize, None);
             } else {
@@ -1642,13 +1775,30 @@ pub(crate) fn read_lines(
             last = close.offset_from(base) as usize;
             (p, newline) = (q.add(usize::from(parted)), parted);
         }
+        // A comma that starts a line says that the value before it may have been closed too early:
+        // `{"a":1}`, then `,"b":2}`. Recovery tells, so that value is left to it.
+        if !apart && waits.is_none() && roots.len() > queued {
+            while matches!(*p, b' ' | b'\t' | b'\r' | b'\n') {
+                p = p.add(1);
+            }
+            if (*p == b',' || p == end && behind == Behind::Comma)
+                && let Some((mark, ..)) = roots.pop()
+            {
+                r.vals.truncate(mark);
+                at = roots[queued..].last().map_or(0, |line| line.2);
+            }
+        }
     }
     if let Some(mark) = waits {
-        roots.pop_back();
+        roots.pop();
         vals.truncate(mark);
     }
     let read = roots.len() > queued;
-    let doc = if read { Some(Doc { text, vals }) } else { None };
+    let doc = if read {
+        Some(Doc::of(text, vals))
+    } else {
+        None
+    };
     (doc, at)
 }
 
@@ -1661,71 +1811,38 @@ std::thread_local! {
     static SPARE: core::cell::Cell<Option<(Vec<u8>, Vec<Val>)>> = const { core::cell::Cell::new(None) };
 }
 
+#[cfg(all(feature = "std", feature = "serde"))]
+std::thread_local! {
+    static OPEN: core::cell::Cell<Vec<(usize, bool)>> = const { core::cell::Cell::new(Vec::new()) };
+}
+
+/// The list the writer keeps its open containers in, empty, from the last value written on this thread.
+#[cfg(feature = "serde")]
+#[inline]
+fn lent_open() -> Vec<(usize, bool)> {
+    #[cfg(feature = "std")]
+    return OPEN.try_with(core::cell::Cell::take).unwrap_or_default();
+    #[cfg(not(feature = "std"))]
+    Vec::new()
+}
+
+/// Keeps `open` for [`lent_open`], unless a very deep value made it large.
+#[cfg(feature = "serde")]
+#[inline]
+fn give_back_open(open: Vec<(usize, bool)>) {
+    #[cfg(feature = "std")]
+    if (1..=256).contains(&open.capacity()) {
+        let _ = OPEN.try_with(|lent| lent.set(open));
+    }
+    #[cfg(not(feature = "std"))]
+    drop(open);
+}
+
 /// Buffers larger than this are freed, not kept: a default that bounds memory a thread pins after
 /// one large document, at no cost to the small ones the reuse is for. The text of a stream doubles, and
 /// its last step ends a little above a power of two.
 #[cfg(feature = "std")]
 const SPARE_MAX: usize = (1 << 20) + (1 << 10);
-
-#[cfg(feature = "std")]
-std::thread_local! {
-    // The shared handle of the last dropped document, emptied, for the next `shared` call: its
-    // allocation was a fifth of a 103-byte string-root parse (`calltrace ours:file/jiter-x100
-    // ^yy_whole$`: 206 of 854 instructions in malloc).
-    static SPARE_BOX: core::cell::Cell<Option<alloc::sync::Arc<Doc>>> = const { core::cell::Cell::new(None) };
-}
-
-/// The document of `handle`, to write in; `None`: somebody else holds it too.
-///
-/// No `Weak` of one is ever made, so `Arc::get_mut` would only add the swap that keeps one from
-/// appearing, which costs a token of a stream or a short record more than its text.
-#[inline(always)]
-pub(crate) fn alone(handle: &mut alloc::sync::Arc<Doc>) -> Option<&mut Doc> {
-    if alloc::sync::Arc::strong_count(handle) != 1 {
-        return None;
-    }
-    // Whatever another holder did with it happened before its count went.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-    // SAFETY: this is the only handle and it is borrowed, so nothing else reaches the document.
-    Some(unsafe { &mut *alloc::sync::Arc::as_ptr(handle).cast_mut() })
-}
-
-/// `doc` behind a shared handle, reusing the box [`recycle`] kept when there is one.
-pub(crate) fn shared(doc: Doc) -> alloc::sync::Arc<Doc> {
-    #[cfg(feature = "std")]
-    if let Some(mut handle) = SPARE_BOX.try_with(core::cell::Cell::take).ok().flatten()
-        && let Some(slot) = alone(&mut handle)
-    {
-        *slot = doc;
-        return handle;
-    }
-    alloc::sync::Arc::new(doc)
-}
-
-/// Releases one handle; the last one empties its document (its buffers go to `SPARE`) and keeps
-/// the box for [`shared`].
-#[cfg(feature = "std")]
-#[inline]
-pub(crate) fn recycle(handle: alloc::sync::Arc<Doc>) {
-    // One of many values of a batch: only its count goes.
-    if alloc::sync::Arc::strong_count(&handle) == 1 {
-        recycle_last(handle);
-    }
-}
-
-#[cfg(feature = "std")]
-fn recycle_last(mut handle: alloc::sync::Arc<Doc>) {
-    if let Some(doc) = alone(&mut handle) {
-        drop(core::mem::take(doc));
-        let _ = SPARE_BOX.try_with(|cell| cell.set(Some(handle)));
-    }
-}
-
-/// Only a thread can keep a box, and without `std` there is none to name.
-#[cfg(not(feature = "std"))]
-pub(crate) fn recycle(handle: alloc::sync::Arc<Doc>) {
-    drop(handle);
-}
 
 /// Resume a lone string at its first escape. Its length says nothing about the
 /// number of values to reserve, even for a multi-megabyte string.
@@ -1747,7 +1864,7 @@ pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
         return None;
     }
     vals.push(value);
-    Some(Doc { text, vals })
+    Some(Doc::of(text, vals))
 }
 
 #[cfg(feature = "std")]
@@ -1804,7 +1921,30 @@ fn growing_buffers(values: usize) -> (Vec<u8>, Vec<Val>) {
 
 /// Empty buffers for an input of `n` bytes, reused from [`SPARE`] when one is kept.
 fn buffers(n: usize) -> (Vec<u8>, Vec<Val>) {
-    reserve_document(n, n / BYTES_PER_VAL + 4)
+    let values = n / BYTES_PER_VAL + 4;
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    let values = if n > SPARE_MAX {
+        values.max(values_as_last(n))
+    } else {
+        values
+    };
+    reserve_document(n, values)
+}
+
+/// How many values a long input of `n` bytes holds if they stand as close as in the last long one.
+///
+/// Values that outgrow their room move to another, and then the system hands out fresh pages for each
+/// document that is read: a sixth of the time a large file of small numbers took. Room nobody writes to
+/// costs nothing, except in WASM, whose memory never shrinks.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[cold]
+fn values_as_last(n: usize) -> usize {
+    let (bytes, values) = LAST_LONG
+        .try_with(core::cell::Cell::get)
+        .unwrap_or_default();
+    // In 1024 bytes, and a sixteenth more. A value and what parts it from the next take two bytes at least.
+    let close = (values.saturating_mul(1024 + 64) / bytes.max(1)).min(512);
+    (n / 1024 + 1).saturating_mul(close)
 }
 
 fn reserve_document(n: usize, values: usize) -> (Vec<u8>, Vec<Val>) {
@@ -1888,7 +2028,7 @@ fn read<const CONVERT: bool, const TAG: bool>(
             return None;
         }
         let lone = r.lone;
-        let mut doc = Doc { text, vals };
+        let mut doc = Doc::of(text, vals);
         if lone {
             doc.overwrite_malformed_strings();
         } else {
@@ -1901,7 +2041,7 @@ fn read<const CONVERT: bool, const TAG: bool>(
     // is read again.
     if !ok && !CONVERT && !TAG && (r.stop.open != NONE || r.stop.at > n / 2) {
         let (stop, depth_left) = (r.stop, r.depth_left);
-        let doc = Doc { text, vals };
+        let doc = Doc::of(text, vals);
         *left = Some(Unfinished {
             doc,
             stop,
@@ -1909,7 +2049,7 @@ fn read<const CONVERT: bool, const TAG: bool>(
         });
         return None;
     }
-    ok.then_some(Doc { text, vals })
+    ok.then_some(Doc::of(text, vals))
 }
 
 /// How long the last number was, by which the reader guesses where the value behind the next one stands.
@@ -1940,6 +2080,27 @@ impl LastLength {
     }
 }
 
+/// How many bytes of a text with escapes are read before the rest is read by blocks
+/// (`partial_json_repair_kernels::unescape`), as the texts before it tell.
+///
+/// Blocks take half the time where escapes stand at places no processor can guess, as in the messages of an
+/// agent. Where to change over is itself a guess, though, which one short text does not pay back and text with
+/// few escapes never does.
+#[derive(Clone, Copy)]
+struct BlocksFrom(usize);
+
+impl BlocksFrom {
+    const MANY_ESCAPES: Self = Self(1);
+    const NOT_KNOWN: Self = Self(512);
+    const FEW_ESCAPES: Self = Self(4096);
+}
+
+impl Default for BlocksFrom {
+    fn default() -> Self {
+        Self::NOT_KNOWN
+    }
+}
+
 struct Reader<'v, const CONVERT: bool, const TAG: bool> {
     base: *mut u8,
     end: *mut u8,
@@ -1958,6 +2119,7 @@ struct Reader<'v, const CONVERT: bool, const TAG: bool> {
     /// recovery (`ours:comma/65536` B/A 1.28 against 937a2280).
     trailing: bool,
     last_length: LastLength,
+    blocks_from: BlocksFrom,
     /// Written only where a container's read is refused.
     stop: Stop,
     /// The comments a resumed loop passed; no other loop passes any.
@@ -1983,6 +2145,7 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
             high: false,
             lone: false,
             last_length: LastLength::default(),
+            blocks_from: BlocksFrom::default(),
             trailing,
             stop: Stop::NEVER,
             comments: None,
@@ -1997,39 +2160,51 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
     }
 
     /// Skips JSON whitespace.
+    ///
+    /// Indentation goes eight spaces at a time, each step behind a branch the processor predicts, so
+    /// that what follows is read ahead ([`foreseen`]). Counting the spaces out of one compare over
+    /// sixteen bytes held every line back until its count was known: `apache_builds`, `instruments`
+    /// and `mesh.pretty` took 1.4 to 1.6 times the cycles.
     #[inline(always)]
     fn ws(&self, mut p: *mut u8) -> *mut u8 {
-        // SAFETY: see `parse`; the padding's zeros end the loop.
+        // SAFETY: see `parse`; the padding's zeros end the loop, and a word reaches seven bytes
+        // past a space, inside the padding.
         unsafe {
-            // One or two bytes (` : `, `, `) stay scalar; longer runs are indentation.
-            if !is_ws(*p) {
+            if *p > b' ' {
                 return p;
             }
-            p = p.add(1);
-            if !is_ws(*p) {
-                return p;
+            if *p == b'\n' {
+                p = p.add(1);
             }
-            {
-                use sonic_simd::{BitMask as _, Mask as _, Simd as _, u8x16};
-                // Sixteen per compare, stopping at the first byte that is not JSON whitespace
-                // (a control byte included, as the scalar loop does; the padding's zeros stop it
-                // past the end). `indented`, `mesh.pretty` and `apache_builds` read 1.08-1.26x the
-                // replaced route on one byte per step at 636ef20e.
-                let splat = u8x16::splat;
-                loop {
-                    let v = u8x16::loadu(p);
-                    let other = v.gt(&splat(b' '))
-                        | v.le(&splat(0x08))
-                        | (v.gt(&splat(b'\n')) & v.le(&splat(0x0C)))
-                        | (v.gt(&splat(b'\r')) & v.le(&splat(0x1F)));
-                    let other = other.bitmask();
-                    if !other.all_zero() {
-                        return p.add(other.first_offset());
+            loop {
+                let word = load8(p) ^ 0x2020_2020_2020_2020;
+                if word == 0 {
+                    p = p.add(8);
+                } else {
+                    p = past_zeros(p, word);
+                    if *p <= b' ' {
+                        // No space, so a line break or a tab, or a byte that is no whitespace.
+                        if !is_ws(*p) {
+                            return p;
+                        }
+                        p = p.add(1);
+                        while *p == b'\t' {
+                            p = p.add(1);
+                        }
                     }
-                    p = p.add(16);
+                }
+                if *p > b' ' {
+                    return p;
                 }
             }
         }
+    }
+
+    /// [`Self::ws`] as a call.
+    #[cold]
+    #[inline(never)]
+    fn ws_apart(&self, p: *mut u8) -> *mut u8 {
+        self.ws(p)
     }
 
     /// The first byte of the next token from `p` on, and its place. Writers put nothing or one space
@@ -2112,7 +2287,7 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
         }
         // SAFETY: see `parse`; the padding's zeros are not digits.
         unsafe {
-            let (len, end) = past_number(start, &mut self.last_length)?;
+            let (len, end) = past_number(start)?;
             slots.put(Val {
                 tag: ((len as u64) << 8) | Kind::Number as u64,
                 payload: self.offset(start),
@@ -2272,6 +2447,31 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
         Some((value, unsafe { stop.add(1) }))
     }
 
+    /// Takes the escapes from `src` on out by blocks: how far the text is read and written then. The same
+    /// places come back where a block holds an escape that only [`Self::escaped`] takes.
+    ///
+    /// # Safety
+    ///
+    /// As for every read here; `dst < src`, and no backslash stands open before `src`.
+    #[inline(never)]
+    unsafe fn by_blocks(&mut self, src: *mut u8, dst: *mut u8) -> (*mut u8, *mut u8) {
+        let (from, to) = (self.offset(src) as usize, self.offset(dst) as usize);
+        let all = self.offset(self.end) as usize + PAD;
+        // SAFETY: the text up to the end of its padding is one initialised block, which this reader alone holds.
+        let text = unsafe { core::slice::from_raw_parts_mut(self.base, all) };
+        let done = partial_json_repair_kernels::unescape(text, from, to);
+        // Fewer bytes say little.
+        if done.read - from >= 256 {
+            self.blocks_from = if done.mostly_plain {
+                BlocksFrom::FEW_ESCAPES
+            } else {
+                BlocksFrom::MANY_ESCAPES
+            };
+        }
+        // SAFETY: both places are inside the text.
+        unsafe { (self.base.add(done.read), self.base.add(done.written)) }
+    }
+
     /// The rest of a string from its first escape at `src`, unescaped down behind the read
     /// position (yyjson's `copy_ascii` path): plain runs move with one copy each. A refused one
     /// has changed the text up to where it stopped.
@@ -2292,88 +2492,97 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
                 return None;
             }};
         }
+        // Behind an escape stands a run of plain text, often empty, and behind that the closing quote or the
+        // next escape: the padding holds neither, so what a mask finds needs one test and not one for every
+        // byte that may stand there. The processor starts about one straight piece of code a cycle, and with
+        // such tests an escape took seven.
+        //
         // SAFETY: see `parse`; `dst <= src` always, since an escape is at least as long as the
         // bytes it decodes to.
         unsafe {
+            use sonic_simd::{BitMask as _, Mask as _, Simd as _, u8x16};
+            let stops = |v: &u8x16| v.eq(&u8x16::splat(b'"')) | v.eq(&u8x16::splat(b'\\'));
+            // What runs hold beyond ASCII is checked with the whole input.
+            self.high = true;
             let mut lone = 0;
-            loop {
-                match *src {
-                    b'"' => break,
-                    b'\\' => {
-                        let code = *src.add(1);
-                        if let Some(byte) = crate::escapes::simple_escape(code) {
-                            *dst = byte.get();
-                            dst = dst.add(1);
-                            src = src.add(2);
-                        } else if code == b'u' {
-                            let Some((cp, used)) = self.unicode(src) else {
-                                refuse!()
-                            };
-                            if (0xD800..0xE000).contains(&cp) {
-                                lone = u64::from(LONE);
-                                self.lone = true;
-                            }
-                            dst = dst.add(wtf8(cp, dst));
-                            src = src.add(used);
-                        } else {
-                            refuse!();
+            'text: loop {
+                // Most runs between two escapes end within one block. `dst < src` once an escape shrank the
+                // text, so a clean block is stored whole. At a stop, never overwrite the delimiter or the
+                // following text.
+                let first = u8x16::loadu(src);
+                let hits = stops(&first).bitmask();
+                if hits.all_zero() {
+                    if src >= self.end {
+                        refuse!();
+                    }
+                    first.storeu(dst);
+                    src = src.add(16);
+                    dst = dst.add(16);
+                    // Little text left never pays for the change: that of a short document, or of a
+                    // stream's piece.
+                    if src.offset_from(start) as usize >= self.blocks_from.0
+                        && self.end as usize >= src as usize + 512
+                    {
+                        let before = src;
+                        (src, dst) = self.by_blocks(src, dst);
+                        if src != before {
+                            continue 'text;
                         }
                     }
-                    0 if src >= self.end => refuse!(),
-                    // A plain run, copied inline as yyjson does (`byte_move_16`, then
-                    // `byte_move_forward` at the stop): `run_end` plus `core::ptr::copy` called
-                    // `memmove` per run, most of `port-yy:sroot-esc/256` (13.7/B against yyjson
-                    // 9.5). `dst < src` once an escape shrank the text, so a clean block is stored
-                    // whole. At a stop, never overwrite the delimiter or the following text.
-                    _ => {
-                        use sonic_simd::{BitMask as _, Mask as _, Simd as _, u8x16};
-                        let stops =
-                            |v: &u8x16| v.eq(&u8x16::splat(b'"')) | v.eq(&u8x16::splat(b'\\'));
-                        self.high = true;
-                        // Most runs between two escapes end within one block.
+                    // Only the no-hit branch can reach the zero padding.
+                    let n = loop {
+                        // Load both halves before moving either. They overlap the
+                        // destination and the 64 zero bytes cover a final short pair.
                         let first = u8x16::loadu(src);
-                        let hits = stops(&first).bitmask();
-                        if !hits.all_zero() {
-                            let n = hits.first_offset();
-                            copy_before_stop(src, dst, n, first);
-                            src = src.add(n);
-                            dst = dst.add(n);
-                            continue;
+                        let second = u8x16::loadu(src.add(16));
+                        if !(stops(&first) | stops(&second)).bitmask().all_zero() {
+                            let low = stops(&first).bitmask();
+                            if !low.all_zero() {
+                                break low.first_offset();
+                            }
+                            first.storeu(dst);
+                            src = src.add(16);
+                            dst = dst.add(16);
+                            break stops(&second).bitmask().first_offset();
                         }
                         first.storeu(dst);
-                        src = src.add(16);
-                        dst = dst.add(16);
-                        // Only the no-hit branch can reach the zero padding. Neither
-                        // a quote nor a backslash can come from it.
-                        loop {
-                            // Load both halves before moving either. They overlap the
-                            // destination and the 64 zero bytes cover a final short pair.
-                            let first = u8x16::loadu(src);
-                            let second = u8x16::loadu(src.add(16));
-                            if (stops(&first) | stops(&second)).bitmask().all_zero() {
-                                first.storeu(dst);
-                                second.storeu(dst.add(16));
-                                src = src.add(32);
-                                dst = dst.add(32);
-                                if src >= self.end {
-                                    refuse!();
-                                }
-                                continue;
-                            }
-                            let low = stops(&first).bitmask();
-                            let (n, block) = if low.all_zero() {
-                                first.storeu(dst);
-                                src = src.add(16);
-                                dst = dst.add(16);
-                                (stops(&second).bitmask().first_offset(), second)
-                            } else {
-                                (low.first_offset(), first)
-                            };
-                            copy_before_stop(src, dst, n, block);
-                            src = src.add(n);
-                            dst = dst.add(n);
-                            break;
+                        second.storeu(dst.add(16));
+                        src = src.add(32);
+                        dst = dst.add(32);
+                        if src >= self.end {
+                            refuse!();
                         }
+                    };
+                    (src, dst) = move_run(src, dst, n);
+                } else {
+                    (src, dst) = move_run(src, dst, hits.first_offset());
+                }
+                loop {
+                    if *src == b'"' {
+                        break 'text;
+                    }
+                    let code = *src.add(1);
+                    if let Some(byte) = crate::escapes::simple_escape(code) {
+                        *dst = byte.get();
+                        // Each arm its own way on: joined, they had the next place wait for a sum.
+                        (src, dst) = (foreseen(src.add(2)), dst.add(1));
+                    } else {
+                        if code != b'u' {
+                            refuse!();
+                        }
+                        let Some((cp, used)) = self.unicode(src) else {
+                            refuse!()
+                        };
+                        if (0xD800..0xE000).contains(&cp) {
+                            lone = u64::from(LONE);
+                            self.lone = true;
+                        }
+                        dst = dst.add(wtf8(cp, dst));
+                        src = src.add(used);
+                    }
+                    // One escape often follows another: a blank line, or text of another script.
+                    if *src != b'\\' {
+                        break;
                     }
                 }
             }
@@ -2635,21 +2844,71 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
         end
     }
 
+    /// Reads the strings, numbers and literals from `on.start` on that each fill a line into `on.lines`, as
+    /// [`read_lines`] has them. The last value is read too, but not told to fill its line: its end comes
+    /// back, `None` where none could be read.
+    ///
+    /// A loop of its own, because what a line of a few bytes costs is not its value but all that is asked
+    /// of a value that may be of any kind and share its line.
+    #[inline(never)]
+    fn scalars_on_lines(&mut self, on: &mut OnLines<'_>, most: usize) -> Option<*mut u8> {
+        let mut slots = Slots::after(self.vals);
+        // Apart from `on`, or the place of each value would wait for the last one's to be stored.
+        let (mut p, mut value) = (on.start, on.value);
+        let base = on.base;
+        // SAFETY: as in `read_lines`, whose text this is; room for two is made before each value.
+        let read = unsafe {
+            loop {
+                if slots.next > slots.last {
+                    (slots, _) = slots.grown(self.vals, core::ptr::null_mut());
+                }
+                let quoted = *p == b'"';
+                let Some(end) = self.scalar(p, &mut slots) else {
+                    break None;
+                };
+                let breaks = end.add(usize::from(*end == b'\r'));
+                if *breaks != b'\n' || !quoted && end.offset_from(p) as usize > most {
+                    break Some(end);
+                }
+                let (start, to) = (p.offset_from(base), end.offset_from(base));
+                on.lines.push((value, start as usize, to as usize));
+                value += 1;
+                p = breaks.add(1);
+            }
+        };
+        slots.store(self.vals);
+        on.waits = value > on.value;
+        (on.start, on.value) = (p, value);
+        read
+    }
+
+    /// Reads the lists and objects from `on.start` on that each fill a line, as [`Self::scalars_on_lines`]
+    /// does scalars. Never a part of its caller, whose values would push the loop's own out of registers.
+    #[inline(never)]
+    fn containers_on_lines(&mut self, on: &mut OnLines<'_>) -> Option<*mut u8> {
+        let start = on.start;
+        self.containers_in::<false, false, true>(start, &Stop::NEVER, &mut &[][..], Some(on))
+    }
+
     /// One root container at `cur`, appended to the values; the position just past its closer.
     /// `RESUME` goes on inside the containers recovery left open instead (`from`), a second
     /// instance so a clean read carries no test for it.
     fn containers<const RESUME: bool>(&mut self, cur: *mut u8, from: &Stop) -> Option<*mut u8> {
-        self.containers_in::<RESUME, false>(cur, from, &mut &[][..])
+        self.containers_in::<RESUME, false, false>(cur, from, &mut &[][..], None)
     }
 
     // A growing document already owns the stack above `from`. Read it only at
     // closers. Specialize that case so recovery on an ordinary document carries
     // no second stack through its whole loop (measurable on dirty streams).
-    fn containers_in<const RESUME: bool, const GROWING: bool>(
+    //
+    // `LINES`: a root that fills its line is put on the list, and the one that begins the next line is read
+    // without leaving the loop. To call it for each root costs a short record more than its text does.
+    fn containers_in<const RESUME: bool, const GROWING: bool, const LINES: bool>(
         &mut self,
         mut cur: *mut u8,
         from: &Stop,
         parents: &mut &[usize],
+        mut lines: Option<&mut OnLines<'_>>,
     ) -> Option<*mut u8> {
         let mut slots = Slots::after(self.vals);
         // The open container; null for none.
@@ -2699,82 +2958,114 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
             }
             // Closes `ctn` at its closer; returns from the whole read at the root's close.
             macro_rules! close {
-                () => {{
-                    cur = cur.add(1);
-                    self.depth_left += 1;
-                    let v = &mut *ctn;
-                    let mut parent = v.payload as usize;
-                    v.tag = (ctn_len << 8) | (v.tag & 0xff);
-                    v.payload = slots.next.offset_from(ctn) as u64;
-                    if parent == NONE {
-                        if GROWING && let Some((&outer, rest)) = parents.split_last() {
-                            // Unlike a link written by open! above, this index comes
-                            // from the caller and must name an initialized slot.
-                            assert!(outer < self.vals.len());
-                            *parents = rest;
-                            parent = outer;
-                        } else {
-                            slots.store(self.vals);
-                            return Some(cur);
+                () => {
+                    'closed: {
+                        cur = cur.add(1);
+                        self.depth_left += 1;
+                        let v = &mut *ctn;
+                        let mut parent = v.payload as usize;
+                        v.tag = (ctn_len << 8) | (v.tag & 0xff);
+                        v.payload = slots.next.offset_from(ctn) as u64;
+                        if parent == NONE {
+                            if GROWING && let Some((&outer, rest)) = parents.split_last() {
+                                // Unlike a link written by open! above, this index comes
+                                // from the caller and must name an initialized slot.
+                                assert!(outer < self.vals.len());
+                                *parents = rest;
+                                parent = outer;
+                            } else {
+                                if LINES
+                                    && let Some(on) = lines.as_deref_mut()
+                                    && on.next_begins(
+                                        cur,
+                                        ctn_len > u64::from(v.tag as u8 == Kind::Array as u8),
+                                    )
+                                {
+                                    cur = on.start;
+                                    ctn = core::ptr::null_mut();
+                                    ctn_len = 0;
+                                    room!();
+                                    on.value = Slots::index(self.vals, slots.next);
+                                    open!();
+                                    break 'closed;
+                                }
+                                slots.store(self.vals);
+                                return Some(cur);
+                            }
                         }
+                        ctn = self.vals.as_mut_ptr().add(parent);
+                        let t = (*ctn).tag;
+                        ctn_len = t >> 8;
+                        at = if t as u8 == Kind::Object as u8 {
+                            At::ObjSep
+                        } else {
+                            At::ArrSep
+                        };
                     }
-                    ctn = self.vals.as_mut_ptr().add(parent);
-                    let t = (*ctn).tag;
-                    ctn_len = t >> 8;
-                    at = if t as u8 == Kind::Object as u8 {
-                        At::ObjSep
-                    } else {
-                        At::ArrSep
-                    };
-                }};
+                };
             }
             // Reads the scalar at `cur` and counts it in `ctn`.
             // `$again`: what to do where a comment stood instead, with `cur` past it.
             macro_rules! scalar {
                 ($again:expr) => {{
-                    let mut next = self.scalar(cur, &mut slots);
-                    if RESUME && next.is_none() {
-                        next = self.loose_value(cur, from.loose, &mut slots);
-                    }
-                    let Some(next) = next else {
-                        if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
+                    if let Some(next) = self.scalar(cur, &mut slots) {
+                        cur = next;
+                        ctn_len += 1;
+                    } else {
+                        core::hint::cold_path();
+                        if RESUME && let Some(next) = self.loose_value(cur, from.loose, &mut slots)
+                        {
                             cur = next;
-                            $again
+                            ctn_len += 1;
+                        } else {
+                            core::hint::cold_path();
+                            if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
+                                cur = next;
+                                $again
+                            }
+                            stop!(Want::Value);
                         }
-                        stop!(Want::Value);
-                    };
-                    cur = next;
-                    ctn_len += 1;
+                    }
                 }};
             }
             // Punctuation decides the next state directly. Only layout or a comment
             // can keep the reader in the same separator state.
+            //
+            // A comma right behind the value is asked for once ahead of the loop, so that the code of a
+            // member runs on into the next one. As the first question of the loop it was jumped to from
+            // every value: 2% to 5% more instructions, up to 10% more cycles.
             macro_rules! separator {
                 ($closer:literal, $again:pat, $leave:lifetime) => {
-                    loop {
-                        // Alone, so that it is tested before the layout bytes.
-                        if *cur == b',' {
-                            cur = cur.add(1);
-                            break;
-                        }
-                        match *cur {
-                            $closer => {
-                                close!();
-                                if !matches!(at, $again) {
-                                    break $leave;
-                                }
+                    if *cur == b',' {
+                        cur = cur.add(1);
+                    } else {
+                        loop {
+                            // Alone, so that it is tested before the layout bytes.
+                            if *cur == b',' {
+                                cur = cur.add(1);
+                                break;
                             }
-                            c if is_ws(c) => {
-                                core::hint::cold_path();
-                                cur = self.ws(cur);
-                            }
-                            _ => {
-                                core::hint::cold_path();
-                                if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
-                                    cur = next;
-                                    continue;
+                            match *cur {
+                                $closer => {
+                                    close!();
+                                    if !matches!(at, $again) {
+                                        break $leave;
+                                    }
                                 }
-                                stop!(Want::Comma);
+                                c if is_ws(c) => {
+                                    core::hint::cold_path();
+                                    cur = self.ws(cur);
+                                }
+                                _ => {
+                                    core::hint::cold_path();
+                                    if RESUME
+                                        && let Some(next) = self.pass_comments(cur, from.loose)
+                                    {
+                                        cur = next;
+                                        continue;
+                                    }
+                                    stop!(Want::Comma);
+                                }
                             }
                         }
                     }
@@ -2862,6 +3153,7 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
                                 cur = next;
                             }
                             if *cur != b':' {
+                                core::hint::cold_path();
                                 cur = self.ws(cur);
                                 if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
                                     cur = next;
@@ -2940,6 +3232,50 @@ impl<'v, const CONVERT: bool, const TAG: bool> Reader<'v, CONVERT, TAG> {
     }
 }
 
+/// The values of [`read_lines`] that fill their lines, while a loop reads one after another.
+struct OnLines<'l> {
+    lines: &'l mut Vec<Line>,
+    base: *mut u8,
+    /// Where the value being read starts, and its place among the values.
+    start: *mut u8,
+    value: usize,
+    /// How long a number or literal may be. `None`: nothing is taken that only its neighbours tell is data.
+    bare: Option<usize>,
+    /// No value is begun behind this.
+    until: *mut u8,
+    /// The last of `lines` is data only if the value behind it can be read.
+    waits: bool,
+}
+
+impl OnLines<'_> {
+    /// Puts the list or object that ended before `cur` on the list, if the next line begins with another:
+    /// that one is then being read. `sure`: it is data wherever it stands.
+    ///
+    /// # Safety
+    /// `cur` is a place in the text `base` starts, or its end.
+    #[inline(always)]
+    unsafe fn next_begins(&mut self, cur: *mut u8, sure: bool) -> bool {
+        // SAFETY: the caller's contract; padding follows the text.
+        unsafe {
+            if *cur != b'\n'
+                || !matches!(*cur.add(1), b'{' | b'[')
+                || cur >= self.until
+                || !sure && self.bare.is_none()
+            {
+                return false;
+            }
+            self.waits = !sure;
+            let (start, end) = (
+                self.start.offset_from(self.base),
+                cur.offset_from(self.base),
+            );
+            self.lines.push((self.value, start as usize, end as usize));
+            self.start = cur.add(1);
+        }
+        true
+    }
+}
+
 /// Eight bytes at `p`, first byte lowest.
 ///
 /// # Safety
@@ -3009,7 +3345,7 @@ unsafe fn fast_number_to(start: *mut u8, behind: impl FnOnce(usize) -> *mut u8) 
             if four_digits(int.add(9)) {
                 if (*int.add(19)).is_ascii_digit() {
                     let number = long_integer(start, int);
-                    // As in `short_digit_run`: a loop found the end of so many digits, which tells
+                    // A loop found the end of so many digits, which tells
                     // it in time, and their count differs from one number to the next.
                     if number.tag >> 8 > 24 {
                         return (number, start.add((number.tag >> 8) as usize));
@@ -3440,23 +3776,22 @@ unsafe fn past_minus(p: *mut u8) -> *mut u8 {
 /// # Safety
 /// As [`digit_run`].
 #[inline(always)]
-unsafe fn past_number(start: *mut u8, last: &mut LastLength) -> Option<(usize, *mut u8)> {
+unsafe fn past_number(start: *mut u8) -> Option<(usize, *mut u8)> {
     // SAFETY: the caller's contract.
     unsafe {
         let int = past_minus(start);
-        let (mut p, mut counted) = short_digit_run(int);
+        let mut p = short_digit_run(int);
         if p == int || (*int == b'0' && p > int.add(1)) {
             return None;
         }
         if *p == b'.' {
             let digits = p.add(1);
-            (p, counted) = (digit_run(digits), true);
+            p = digit_run_wide(digits);
             if p == digits {
                 return None;
             }
         }
         if *p | 0x20 == b'e' {
-            counted = true;
             p = p.add(1 + usize::from(matches!(*p.add(1), b'+' | b'-')));
             let digits = p;
             p = digit_run(p);
@@ -3464,31 +3799,27 @@ unsafe fn past_number(start: *mut u8, last: &mut LastLength) -> Option<(usize, *
                 return None;
             }
         }
-        let len = p.offset_from(start) as usize;
-        Some((len, if counted { last.behind(start, len) } else { p }))
+        Some((p.offset_from(start) as usize, p))
     }
 }
 
-/// [`digit_run`] where few digits are likely: the first ones by a branch each, so that the place behind
-/// them waits for nothing. `true`: there were more, and their count tells the place. The end of a very
-/// long run is found by a loop, which tells it in time.
+/// [`digit_run`] where few digits are likely: the first ones by a branch each.
 ///
 /// # Safety
 /// As [`digit_run`].
 #[inline(always)]
-unsafe fn short_digit_run(p: *mut u8) -> (*mut u8, bool) {
+unsafe fn short_digit_run(p: *mut u8) -> *mut u8 {
     // SAFETY: the caller's contract.
     unsafe {
         macro_rules! digits {
             ($($i:literal)*) => {$(
                 if !(*p.add($i)).is_ascii_digit() {
-                    return (p.add($i), false);
+                    return p.add($i);
                 }
             )*};
         }
         digits!(0 1 2 3 4);
-        let end = digit_run_wide(p.add(5));
-        (end, end.offset_from(p) <= 24)
+        digit_run_wide(p.add(5))
     }
 }
 
@@ -3508,7 +3839,7 @@ unsafe fn digit_run(p: *mut u8) -> *mut u8 {
             // Past eight digits in a row (long integers, significands): sixteen per compare.
             return digit_run_wide(p.add(8));
         }
-        p.add((stops.trailing_zeros() / 8) as usize)
+        past_zeros(p, stops)
     }
 }
 
@@ -3526,7 +3857,7 @@ unsafe fn digit_run_wide(mut p: *mut u8) -> *mut u8 {
             let v = u8x16::loadu(p);
             let other = (v.gt(&u8x16::splat(b'9')) | v.le(&u8x16::splat(b'0' - 1))).bitmask();
             if !other.all_zero() {
-                return p.add(other.first_offset());
+                return behind(p, other.first_offset());
             }
             p = p.add(16);
         }
@@ -3543,35 +3874,114 @@ unsafe fn load4(p: *const u8) -> u32 {
     unsafe { u32::from_le_bytes(p.cast::<[u8; 4]>().read_unaligned()) }
 }
 
+/// Moves the `n` bytes at `src` down to `dst`: the places past both. Eight, four, two and one at a
+/// time, each behind its own bit of `n`, so the branch that moves a piece also tells the processor
+/// where the text goes on, and it reads ahead ([`foreseen`]). Adding `n` made each run wait for the
+/// count of the run before: a text with an escape every 16 bytes took 2.5 times the cycles.
+///
 /// # Safety
-/// Both padded pointers admit a block. The first unread delimiter is at `src + n`,
-/// with `n < 16` and `dst <= src` in the same allocation.
+/// `n < 16`, `dst <= src` in one allocation, and what lies before `src` is spent.
 #[inline(always)]
-unsafe fn copy_before_stop(src: *mut u8, dst: *mut u8, n: usize, block: sonic_simd::u8x16) {
-    use sonic_simd::Simd as _;
-    // SAFETY: bytes between the output and the delimiter are spent input.
-    // Where the gap is smaller, load both overlapping ends before either store.
+unsafe fn move_run(mut src: *mut u8, mut dst: *mut u8, n: usize) -> (*mut u8, *mut u8) {
+    // SAFETY: the pieces add up to `n`; one is loaded whole before its store, which ends at or
+    // before the next one's bytes.
     unsafe {
-        if dst.add(16) <= src.add(n) {
-            block.storeu(dst);
-        } else if n > 0 {
-            macro_rules! ends {
-                ($word:ty) => {{
-                    let tail = n - core::mem::size_of::<$word>();
-                    let first = src.cast::<$word>().read_unaligned();
-                    let last = src.add(tail).cast::<$word>().read_unaligned();
-                    dst.cast::<$word>().write_unaligned(first);
-                    dst.add(tail).cast::<$word>().write_unaligned(last);
-                }};
-            }
-            match n {
-                8.. => ends!(u64),
-                4.. => ends!(u32),
-                2.. => ends!(u16),
-                _ => *dst = *src,
-            }
+        macro_rules! piece {
+            ($word:ty) => {{
+                const SIZE: usize = size_of::<$word>();
+                if n & SIZE != 0 {
+                    let bytes = src.cast::<$word>().read_unaligned();
+                    dst.cast::<$word>().write_unaligned(bytes);
+                    src = src.add(SIZE);
+                    dst = dst.add(SIZE);
+                }
+            }};
         }
+        piece!(u64);
+        piece!(u32);
+        piece!(u16);
+        piece!(u8);
+        (src, dst)
     }
+}
+
+/// Past the zero bytes that `word`, not itself zero, begins with, for a `word` read at `p`. Halved
+/// by branches and not counted, so that the processor foresees the place ([`foreseen`]).
+///
+/// # Safety
+/// The eight bytes at `p` are inside the padded buffer.
+#[inline(always)]
+unsafe fn past_zeros(p: *mut u8, word: u64) -> *mut u8 {
+    macro_rules! from {
+        ($at:literal) => {
+            // SAFETY: the caller's contract.
+            foreseen(unsafe { p.add($at) })
+        };
+        ($at:literal, $mask:literal: $far:tt, $near:tt) => {
+            if word & ($mask << ($at * 8)) == 0 {
+                from! $far
+            } else {
+                from! $near
+            }
+        };
+    }
+    from!(0, 0xFFFF_FFFF:
+        (4, 0xFFFF: (6, 0xFF: (7), (6)), (4, 0xFF: (5), (4))),
+        (0, 0xFFFF: (2, 0xFF: (3), (2)), (0, 0xFF: (1), (0))))
+}
+
+/// `n` bytes behind `p`, reached by a branch for each bit of `n`, so that the processor foresees the
+/// place ([`foreseen`]).
+///
+/// # Safety
+/// `n` is below 16, and `p + n` is inside the padded buffer.
+#[inline(always)]
+unsafe fn behind(mut p: *mut u8, n: usize) -> *mut u8 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        // Written out: as a loop the compiler keeps it one.
+        macro_rules! step {
+            ($bit:literal) => {
+                if n & $bit != 0 {
+                    p = foreseen(p.add($bit));
+                }
+            };
+        }
+        step!(8);
+        step!(4);
+        step!(2);
+        step!(1);
+        p
+    }
+}
+
+/// `p` as it is, kept apart by the compiler from the places other branches lead to. Merged into one
+/// computed address, it would have to be known before the next byte is read. As the outcome of a
+/// branch the processor guesses it and reads ahead.
+#[inline(always)]
+#[cfg_attr(
+    not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "only these builds have no assembly in it"
+    )
+)]
+fn foreseen(p: *mut u8) -> *mut u8 {
+    #[cfg(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri)))]
+    {
+        let mut p = p;
+        // SAFETY: no instruction at all; the register keeps its value.
+        #[expect(
+            clippy::pointers_in_nomem_asm_block,
+            reason = "nothing is read through it"
+        )]
+        unsafe {
+            core::arch::asm!("/* {0} */", inout(reg) p, options(pure, nomem, nostack, preserves_flags));
+        }
+        p
+    }
+    #[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))))]
+    p
 }
 
 #[test]
@@ -3752,7 +4162,7 @@ mod tests {
 
     #[test]
     fn reads_line_roots_into_one_document() {
-        let mut roots = alloc::collections::VecDeque::new();
+        let mut roots = alloc::vec::Vec::new();
         let mut read = |input: &str, behind| {
             roots.clear();
             let input = input.as_bytes();

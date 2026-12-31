@@ -217,7 +217,7 @@ impl<const PLACED: bool> Speller<'_, PLACED> {
             return;
         }
         self.flush();
-        let Doc { text, vals } = self.doc;
+        let Doc { text, vals, .. } = self.doc;
         // The text takes a byte for each the source has left; only quotes the source lacks take
         // more, and they ask for it.
         let need = |at: usize| json.len() - at + ROOM;

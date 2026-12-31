@@ -7,18 +7,18 @@
 use alloc::vec::Vec;
 
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde::forward_to_deserialize_any;
 
+use super::number::{Asked, DIGITS, give_what_is_asked, visit_digits, visit_exact};
 use super::text::{BorrowText, Text};
-use super::{Key, Node, Unfit, visit_double, visit_exact};
+use super::{Key, Node, Unfit};
 use crate::report::AzaJsonPathStep;
 use crate::stored::Reads;
-use crate::yy::{Doc, Kind};
+use crate::yy::{Doc, Kind, SharedDoc};
 
 /// One value of a yy document under conversion.
 #[derive(Clone, Copy)]
 pub(super) struct Yy<'v, B> {
-    pub(super) doc: &'v Doc,
+    pub(super) doc: &'v SharedDoc,
     pub(super) at: usize,
     pub(super) reads: Reads,
     /// See [`super::decode`].
@@ -54,13 +54,19 @@ impl<'v, B> Yy<'v, B> {
             text: self.text,
         }
     }
-}
 
-impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Yy<'v, B> {
-    type Error = Unfit<'de>;
-
-    fn deserialize_any<Vi: Visitor<'de>>(self, visitor: Vi) -> Result<Vi::Value, Self::Error> {
+    /// The value, for a type that asked for `asked`. Inlined, so each call knows what it asked and no
+    /// level of a nested value adds a frame.
+    #[inline(always)]
+    fn give<'de, Vi: Visitor<'de>>(self, asked: Asked, visitor: Vi) -> Result<Vi::Value, Unfit<'de>>
+    where
+        B: BorrowText<'v, 'de>,
+    {
         let Self { doc, at, .. } = self;
+        // A field for a number is served by a number, so it carries no code for anything else.
+        if asked.is_number() && doc.kind(at) != Kind::Number {
+            return self.give_other(asked, visitor);
+        }
         match doc.kind(at) {
             Kind::Null => visitor.visit_unit(),
             Kind::NonJson if self.absent() => visitor.visit_unit(),
@@ -68,29 +74,65 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Yy<'v, B> {
             Kind::True => visitor.visit_bool(true),
             Kind::Str => match doc.text(at) {
                 Some(text) => lent(self.text, text).deserialize_any(visitor),
-                None => self.view().deserialize_any(visitor),
+                None => self.give_other(asked, visitor),
             },
-            Kind::Number if self.reads.exact => {
-                visit_exact(lent(self.text, doc.number(at)), visitor)
+            Kind::Number if self.reads.exact || asked == Asked::Text => {
+                self.give_digits(asked, visitor)
             }
             Kind::Number => match doc.plain_number(at) {
                 Some((Kind::Uint, bits)) => visitor.visit_u64(bits),
                 Some((Kind::Int, bits)) => visitor.visit_i64(bits.cast_signed()),
                 Some((_, bits)) => visitor.visit_f64(f64::from_bits(bits)),
-                None => visit_digits(doc.number(at), visitor),
+                None => self.give_digits(asked, visitor),
             },
             Kind::Array => visit_items(self, visitor),
             Kind::Object => visit_pairs(self, visitor),
-            _ => self.view().deserialize_any(visitor),
+            _ => self.give_other(asked, visitor),
         }
     }
+
+    /// A value this module does not shortcut, or one that is no number where a type asked for one.
+    #[cold]
+    #[inline(never)]
+    fn give_other<'de, Vi: Visitor<'de>>(
+        self,
+        asked: Asked,
+        visitor: Vi,
+    ) -> Result<Vi::Value, Unfit<'de>>
+    where
+        B: BorrowText<'v, 'de>,
+    {
+        self.view().give(asked, visitor)
+    }
+
+    /// A number whose digits decide. Out of line, so the ordinary number pays nothing for it.
+    #[inline(never)]
+    fn give_digits<'de, Vi: Visitor<'de>>(
+        self,
+        asked: Asked,
+        visitor: Vi,
+    ) -> Result<Vi::Value, Unfit<'de>>
+    where
+        B: BorrowText<'v, 'de>,
+    {
+        let digits = lent(self.text, self.doc.number(self.at));
+        if self.reads.exact {
+            visit_exact(digits, asked, visitor)
+        } else {
+            visit_digits(digits, asked, visitor)
+        }
+    }
+}
+
+impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Yy<'v, B> {
+    type Error = Unfit<'de>;
 
     /// The target copies what it is shown, so nobody asks whether it could be lent.
     fn deserialize_string<Vi: Visitor<'de>>(self, visitor: Vi) -> Result<Vi::Value, Self::Error> {
         let text = (self.doc.kind(self.at) == Kind::Str).then(|| self.doc.text(self.at));
         match text.flatten() {
             Some(text) => visitor.visit_str(text),
-            None => self.deserialize_any(visitor),
+            None => self.give(Asked::Text, visitor),
         }
     }
 
@@ -112,9 +154,12 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Yy<'v, B> {
 
     fn deserialize_newtype_struct<Vi: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: Vi,
     ) -> Result<Vi::Value, Self::Error> {
+        if name == DIGITS {
+            return self.give(Asked::Digits, visitor);
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -141,21 +186,7 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Yy<'v, B> {
         self.view().deserialize_struct(name, fields, visitor)
     }
 
-    forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map
-        identifier
-    }
-}
-
-/// A number whose conversion may have lost something (`-0`, a whole double, an integer past 64 bits):
-/// `number::proven` is the one owner of that verdict.
-#[inline(never)]
-fn visit_digits<'de, Vi: Visitor<'de>>(digits: &str, visitor: Vi) -> Result<Vi::Value, Unfit<'de>> {
-    match crate::number::proven(digits) {
-        crate::value::AzaJsonNumber::Double(double) => visit_double(double, visitor),
-        exact => Node::strict(crate::value::AzaJson::Number(exact)).deserialize_any(visitor),
-    }
+    give_what_is_asked!();
 }
 
 pub(super) fn visit_items<'v, 'de, B: BorrowText<'v, 'de>, Vi: Visitor<'de>>(
@@ -202,7 +233,7 @@ fn key_text(doc: &Doc, key: usize) -> &str {
 /// One member per key, at its first position with its last value, as `(key, value)` indices;
 /// `None` when keys are distinct.
 #[inline(never)]
-fn resolved(doc: &Doc, object: usize) -> Option<Vec<(usize, usize)>> {
+pub(super) fn resolved(doc: &Doc, object: usize) -> Option<Vec<(usize, usize)>> {
     doc.repeats_key_in(object, object + 1)
         .then(|| doc.members_once(object))
 }

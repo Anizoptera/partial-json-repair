@@ -34,6 +34,7 @@ mod jobs;
 mod kpc;
 mod repair_proto;
 mod select_proto;
+mod threads;
 mod trees;
 mod typed_struct;
 mod yy_typed;
@@ -1268,8 +1269,10 @@ fn ladder_cases() -> Vec<(String, String)> {
     for keys in [8usize, 64, 512, 4_096] {
         cases.push((format!("wide/{keys}"), wide_object(keys)));
     }
-    // One agent-transcript line at the median, p90 and p99 line sizes of a measured JSONL transcript.
-    for target in [1_024usize, 4_096, 32_768] {
+    // One agent-transcript line at the median, p90 and p99 line sizes of a measured JSONL transcript,
+    // and one so long that the processor cannot learn where its escapes stand, as it does in the others
+    // when they are read again and again: what a guess at each escape costs shows only there.
+    for target in [1_024usize, 4_096, 32_768, 4_194_304] {
         cases.push((
             format!("transcript/{target}"),
             transcript_line(target, 0x7a11),
@@ -1669,8 +1672,7 @@ fn profile(subject: &str, case: &str) {
         let mut calls = 0u64;
         // The rival's pipeline as our crate serves it: a plain path reads through the copy's lazy
         // `get` (skip off the path, parse only the hit) and hands the hit out as the copy's node,
-        // written by the copy's writer on the `-text` twin, as `sonic-rs-get` does. The selected
-        // `parse` route delivered our Document and our writer instead (a bridge).
+        // written by the copy's writer on the `-text` twin, as `sonic-rs-get` does.
         while profile_more(calls, deadline) {
             let mut found = false;
             let recovered = parser.for_each_match(black_box(doc.as_bytes()), |hit| {
@@ -3701,6 +3703,38 @@ fn profile(subject: &str, case: &str) {
             run: jobs::editing::look_up_simd,
         },
         Subject {
+            name: "ours-edit-items",
+            run: jobs::editing::items,
+        },
+        Subject {
+            name: "sonic-rs-edit-items",
+            run: jobs::editing::items_sonic,
+        },
+        Subject {
+            name: "serde_json-edit-items",
+            run: jobs::editing::items_serde,
+        },
+        Subject {
+            name: "simd-json-edit-items",
+            run: jobs::editing::items_simd,
+        },
+        Subject {
+            name: "ours-edit-members",
+            run: jobs::editing::members,
+        },
+        Subject {
+            name: "sonic-rs-edit-members",
+            run: jobs::editing::members_sonic,
+        },
+        Subject {
+            name: "serde_json-edit-members",
+            run: jobs::editing::members_serde,
+        },
+        Subject {
+            name: "simd-json-edit-members",
+            run: jobs::editing::members_simd,
+        },
+        Subject {
             name: "ours-write-sorted",
             run: jobs::editing::write_sorted,
         },
@@ -3813,6 +3847,10 @@ fn profile(subject: &str, case: &str) {
             .or_else(|| jobs::recovery::matches(subject, case, &doc, &tree))
     {
         judged.push_str(&format!(r#","sourceMatch":{matches}"#));
+    } else if let Some((left, wanted)) = jobs::editing::answer(subject, &doc) {
+        let tree = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+        let matches = tree(&left).is_some_and(|left| Some(left) == tree(&wanted));
+        judged.push_str(&format!(r#","sourceMatch":{matches}"#));
     }
     if let Some(complete) = jobs::skip_evidence(subject, &doc, answer) {
         judged.push_str(&format!(r#","wholeSkip":{complete}"#));
@@ -3827,6 +3865,18 @@ fn profile(subject: &str, case: &str) {
             None => "refused",
         };
         judged.push_str(&format!(r#","deliveredBy":"{reader}""#));
+    }
+    if std::env::var_os("PJR_LEAST").is_some() {
+        let least = rusage::least(|| {
+            black_box(run(black_box(doc.as_slice())));
+        });
+        if let Some((insn, cycles)) = least {
+            println!(
+                r#"{{"subject":"{full}","adapter":"{adapter}","case":"{case}","bytes":{},"ok":{ok},"answer":{answer}{judged},"calls":1,"insn":{insn:.1},"cycles":{cycles:.1},"allocs":{allocs}}}"#,
+                jobs::bytes_read(doc.len()),
+            );
+            return;
+        }
     }
     let start = retired();
     let deadline = Instant::now() + profile_span();
@@ -3930,6 +3980,13 @@ fn main() {
             println!("{}", serde_json::json!([name, jobs::ours_leaves(&doc)]));
         }
         return;
+    }
+    if let Some(case) = mode.strip_prefix("threads:") {
+        let Some(text) = case_bytes(case) else {
+            eprintln!("threads: unknown case {case}");
+            std::process::exit(2);
+        };
+        return threads::run(&text);
     }
     let dumps_ladder = mode
         .strip_prefix("dump:")

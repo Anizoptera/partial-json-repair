@@ -6,7 +6,7 @@
 //! them again; everything before them is read once. What the end leaves open is closed the same
 //! way, so the value can be shown at any moment and reading goes on as if it had not been.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 
 use super::{
     Brackets, Closers, Doc, End, Kind, Log, Logged, NONE, PAD, Recovery, RowWalk, Signs, Val, Want,
@@ -63,7 +63,7 @@ pub(super) struct Live {
     /// How often one of them turned out to be read wrong.
     misread: u8,
     /// The document a view reads, and by how much its normalized numbers moved.
-    lent: Option<(Arc<Doc>, usize)>,
+    lent: Option<(crate::yy::DocHandle, usize)>,
     /// Only a view borrowing our own document must undo its growth.
     before_growth: Option<BeforeGrowth>,
     /// It was tried up to here, and met what is no JSON or the end of the root.
@@ -87,8 +87,14 @@ struct Untouched {
 struct Unwrapped {
     vals: Vec<Val>,
     places: Option<Vec<(usize, usize)>>,
-    /// Only what it says of values.
-    log: Log,
+    /// What the log says of values.
+    repairs: Vec<Logged>,
+    refusals: Vec<super::Refusal>,
+    limited: Vec<(
+        crate::AzaJsonRepairKind,
+        usize,
+        crate::AzaJsonSourcePath<'static>,
+    )>,
     undo: Vec<(usize, Val)>,
     kept: usize,
     gone: Vec<Logged>,
@@ -98,6 +104,53 @@ struct Unwrapped {
 /// How often a root is read from its start because a wrong closer was read wrong. After that what
 /// follows such a closer is read again each time instead, as a text can change its mind at every token.
 const MISREADS: u8 = 4;
+
+/// By how few closers an answer may hold and still count as read for good, in a root where one turned
+/// out wrong before. In `[[0]],[1]],[2]],` each item closes the list too early, and only the last few
+/// of any piece are in doubt: reading those again costs less than the root.
+const NEAR_THE_EDGE: i64 = 2;
+
+#[cfg(test)]
+#[test]
+fn closers_that_change_their_mind_read_alike_in_pieces_of_any_size() {
+    let items = |item: &str| {
+        let all = (0..90).map(|i| item.replace('N', &alloc::format!("{i}")));
+        all.collect::<Vec<_>>().join(",")
+    };
+    let shapes = [
+        items("[N]]"),
+        items("{\"a\":[N}"),
+        items("{\"a\":N}]"),
+        // The balance goes up, down and up again: answers given early come close to the edge late.
+        [items("[N]]"), items("{\"a\":[[N]"), items("[N]]]")].join(","),
+    ];
+    for text in shapes.map(|items| alloc::format!("[{items}]")) {
+        // A stream does not join marked roots as a whole read does, so it is held against itself.
+        let read = |size: usize, views: bool| {
+            let mut stream =
+                crate::AzaJsonStreamParser::new(crate::AzaJsonParser::default()).viewed();
+            let mut roots = Vec::new();
+            for piece in text.as_bytes().chunks(size) {
+                roots.extend(stream.feed(piece).map(|root| alloc::format!("{root:?}")));
+                if views {
+                    let _ = stream.view();
+                }
+            }
+            roots.extend(stream.end().map(|root| alloc::format!("{root:?}")));
+            roots
+        };
+        let whole = read(text.len(), false);
+        for size in [1, 2, 3, 5, 7, 16, 61, 256, 1024] {
+            for views in [false, true] {
+                assert!(
+                    read(size, views) == whole,
+                    "{size} {views}: {}",
+                    &text[..40]
+                );
+            }
+        }
+    }
+}
 
 #[cfg(all(test, feature = "report"))]
 #[test]
@@ -198,7 +251,7 @@ struct Mark {
 
 /// The value still arriving, as far as it is read.
 pub(crate) struct Shown {
-    pub(crate) doc: Arc<Doc>,
+    pub(crate) doc: crate::yy::DocHandle,
     /// The part of the input its text is a copy of.
     pub(crate) source: core::ops::Range<usize>,
     /// Where the text stops it; `None`: it is whole, and what follows decides whether it stands.
@@ -357,7 +410,7 @@ impl Recovery<'_, '_> {
         self.live
             .as_ref()
             .is_none_or(|live| live.mark.stopped && live.certain(live.mark.at) == self.at)
-            || self.log.limit.is_some()
+            || self.log.limit().is_some()
     }
 
     /// Up to where the next read starts, within the string the text ends in.
@@ -427,7 +480,14 @@ impl Recovery<'_, '_> {
     /// Whether the `left` closers are fewer than `than`, which decides how a wrong one is read.
     pub(super) fn fewer(&mut self, left: i64, than: i64) -> bool {
         let fewer = left < than;
-        self.log.closers.note(self.at, than, fewer);
+        self.log.seldom_mut().closers.note(self.at, than, fewer);
+        if let Some(live) = &self.live
+            && live.open
+            && live.misread > 0
+            && (left - than).abs() <= NEAR_THE_EDGE
+        {
+            self.touched.set(true);
+        }
         if !self.touched.get()
             && let Some(balance) = self.live.as_mut().and_then(|live| live.balance.as_mut())
         {
@@ -454,7 +514,7 @@ impl Recovery<'_, '_> {
             malformed: self.log.malformed,
             malformed_at: self.malformed_at,
             stopped: self.log.stopped,
-            limited: self.log.limited.len(),
+            limited: self.log.limited().len(),
             used: self.room.as_ref().map_or(0, |room| room.used),
             within: self.within,
             began: self.began,
@@ -613,12 +673,9 @@ impl Recovery<'_, '_> {
         live.unwrapped = Some(alloc::boxed::Box::new(Unwrapped {
             vals: self.vals.clone(),
             places: self.places.clone(),
-            log: Log {
-                repairs: self.log.repairs.clone(),
-                refusals: self.log.refusals.clone(),
-                limited: self.log.limited.clone(),
-                ..Log::default()
-            },
+            repairs: self.log.repairs.clone(),
+            refusals: self.log.refusals.clone(),
+            limited: self.log.limited().to_vec(),
             undo: core::mem::take(&mut live.undo),
             // Nothing that changes from here on has to be kept.
             kept: core::mem::take(&mut live.kept),
@@ -634,9 +691,11 @@ impl Recovery<'_, '_> {
             return;
         };
         (self.vals, self.places) = (before.vals, before.places);
-        self.log.repairs = before.log.repairs;
-        self.log.refusals = before.log.refusals;
-        self.log.limited = before.log.limited;
+        self.log.repairs = before.repairs;
+        self.log.refusals = before.refusals;
+        if let Some(seldom) = &mut self.log.seldom {
+            seldom.limited = before.limited;
+        }
         (live.undo, live.kept) = (before.undo, before.kept);
         (live.gone, live.mark.owners) = (before.gone, before.owners);
         self.forget_kept_from(0);
@@ -659,7 +718,7 @@ impl Recovery<'_, '_> {
         if let Some((lent, moved)) = live.lent.take() {
             // It may have grown by text this read is not to see yet.
             self.held = self.held.min(self.json.len());
-            let mut doc = Arc::unwrap_or_clone(lent);
+            let mut doc = lent.into_doc();
             self.text = core::mem::take(&mut doc.text);
             self.vals = core::mem::take(&mut doc.vals);
             self.text.truncate(self.held + PAD);
@@ -824,7 +883,9 @@ impl Recovery<'_, '_> {
         self.log.malformed = mark.malformed;
         self.malformed_at = mark.malformed_at;
         self.log.stopped = mark.stopped;
-        self.log.limited.truncate(mark.limited);
+        if let Some(seldom) = &mut self.log.seldom {
+            seldom.limited.truncate(mark.limited);
+        }
         (self.within, self.began, self.passing) = (mark.within, mark.began, mark.passing);
         self.text_to = mark.text_to;
         if let Some(room) = &mut self.room {
@@ -902,7 +963,9 @@ impl Recovery<'_, '_> {
         self.log.refused = self.log.refusals.len();
         self.log.decided = self.log.decisive().is_some();
         self.log.stopped = false;
-        self.log.limited.retain(|(_, at, _)| before(*at));
+        if let Some(seldom) = &mut self.log.seldom {
+            seldom.limited.retain(|(_, at, _)| before(*at));
+        }
         (self.within, self.began) = (None, None);
         (self.passing, self.text_to) = (super::room::Passing::Nothing, 0);
         if let Some(room) = &mut self.room {
@@ -937,7 +1000,16 @@ impl Recovery<'_, '_> {
             passed(&mut live.mark.passing);
             live.gone.iter_mut().for_each(|r| each(&mut r.at, false));
             if let Some(before) = &mut live.unwrapped {
-                before.log.places(&mut each);
+                before
+                    .repairs
+                    .iter_mut()
+                    .for_each(|r| each(&mut r.at, false));
+                before
+                    .refusals
+                    .iter_mut()
+                    .for_each(|r| each(&mut r.at, true));
+                let limited = before.limited.iter_mut();
+                limited.for_each(|(_, at, _)| each(at, false));
                 before.gone.iter_mut().for_each(|r| each(&mut r.at, false));
             }
         }
@@ -1001,7 +1073,7 @@ impl Recovery<'_, '_> {
     pub(in crate::yy) fn lengthen(
         &mut self,
         json: &[u8],
-        doc: &mut Arc<Doc>,
+        doc: &mut crate::yy::DocHandle,
         pending: &mut usize,
     ) -> bool {
         #[cfg(feature = "select")]
@@ -1042,8 +1114,8 @@ impl Recovery<'_, '_> {
         if live.lent.take().is_none() {
             return false;
         }
-        let taken = Arc::get_mut(doc).is_some_and(|shown| {
-            let Doc { text, vals } = shown;
+        let taken = doc.alone().is_some_and(|shown| {
+            let Doc { text, vals, .. } = shown;
             text.truncate(held);
             text.extend_from_slice(new);
             // What it spells is written behind it first: where it goes the source may stand still.
@@ -1086,7 +1158,7 @@ impl Recovery<'_, '_> {
             && self.digits.is_empty()
             && !self.let_go
             && self.through == super::ReadThrough::Root
-            && self.log.limit.is_none();
+            && self.log.limit().is_none();
         let Some(live) = self.live.as_ref().filter(|live| plain && live.open) else {
             return false;
         };
@@ -1101,7 +1173,7 @@ impl Recovery<'_, '_> {
             && (mark.within, mark.began, mark.dropping) == (None, None, None)
             && mark.passing == Nothing
             && !(mark.stopped || mark.cut_word)
-            && mark.limited == self.log.limited.len()
+            && mark.limited == self.log.limited().len()
     }
 
     /// Whether every refusal was met in front of the mark, so no text to come takes one back.
@@ -1115,12 +1187,18 @@ impl Recovery<'_, '_> {
     pub(in crate::yy) fn undamaged(&self) -> bool {
         let log = &self.log;
         let settled = !self.broken && !self.let_go && self.spelled;
-        settled && log.refused == 0 && log.limited.is_empty() && log.blocked.is_empty()
+        settled
+            && log.refused == 0
+            && log.limited().is_empty()
+            && log
+                .seldom
+                .as_ref()
+                .is_none_or(|seldom| seldom.blocked.is_empty())
     }
 
     /// Hands the shown value `doc` over to grow by the JSON behind the mark, where the read stands
     /// until [`Self::take_back`]. `None`: it has to be read on ([`Self::resume`]).
-    pub(in crate::yy) fn hand_over(&mut self, doc: &mut Arc<Doc>) -> Option<Growing> {
+    pub(in crate::yy) fn hand_over(&mut self, doc: &mut crate::yy::DocHandle) -> Option<Growing> {
         if !self.grows() {
             return None;
         }
@@ -1136,7 +1214,7 @@ impl Recovery<'_, '_> {
         }
         // Only a caller who kept an earlier view still holds it then.
         live.lent = None;
-        let shown = Arc::make_mut(doc);
+        let shown = doc.for_change();
         core::mem::swap(&mut self.text, &mut shown.text);
         core::mem::swap(&mut self.vals, &mut shown.vals);
         live.tail = StringTail::Reread;
@@ -1194,7 +1272,7 @@ impl Recovery<'_, '_> {
             self.live = Some(live);
             return None;
         };
-        let mut own = Arc::unwrap_or_clone(lent);
+        let mut own = lent.into_doc();
         self.text = core::mem::take(&mut own.text);
         self.vals = core::mem::take(&mut own.vals);
         debug_assert!(
@@ -1212,11 +1290,11 @@ impl Recovery<'_, '_> {
         if shown.is_none() {
             live.barred = json.len();
         }
-        let doc = Doc {
-            text: core::mem::take(&mut self.text),
-            vals: core::mem::take(&mut self.vals),
-        };
-        live.lent = Some((Arc::new(doc), NUMBERS - (self.held + PAD)));
+        let doc = Doc::of(
+            core::mem::take(&mut self.text),
+            core::mem::take(&mut self.vals),
+        );
+        live.lent = Some((crate::yy::DocHandle::new(doc), NUMBERS - (self.held + PAD)));
         let balance = live.settled_balance;
         self.live = Some(live);
         shown.map(|(mut growing, doc)| {
@@ -1234,10 +1312,7 @@ impl Recovery<'_, '_> {
             at = self.vals[at].payload as usize;
         }
         around.reverse();
-        let mut whole = Doc {
-            text: self.text.clone(),
-            vals: self.vals.clone(),
-        };
+        let mut whole = Doc::of(self.text.clone(), self.vals.clone());
         let waits = matches!(self.want, Want::Colon | Want::Value)
             && kind_of(self.vals[self.open].tag) == Kind::Object;
         let waiting = waits.then(|| whole.vals.pop()).flatten();
@@ -1245,10 +1320,7 @@ impl Recovery<'_, '_> {
         for &at in &around {
             whole.vals[at].payload = (len - at) as u64;
         }
-        let mut doc = Doc {
-            text: Vec::new(),
-            vals: whole.vals.clone(),
-        };
+        let mut doc = Doc::of(Vec::new(), whole.vals.clone());
         doc.text = core::mem::take(&mut whole.text);
         let mut doc = doc.with_settings(self.options);
         // Each open container has to be the last value of the one around it here too.
@@ -1292,7 +1364,7 @@ impl Recovery<'_, '_> {
     }
 
     /// Takes back what grew: the next [`Self::resume`] goes on from the mark.
-    pub(in crate::yy) fn take_back(&mut self, doc: &Arc<Doc>, grown: Growing) {
+    pub(in crate::yy) fn take_back(&mut self, doc: &crate::yy::DocHandle, grown: Growing) {
         if let Some(live) = &mut self.live {
             if grown.refused {
                 live.barred = grown.held;
@@ -1313,16 +1385,21 @@ impl Recovery<'_, '_> {
     pub(in crate::yy) fn show(&mut self, end: End) -> Shown {
         // The place of the value reaches to the cursor, so the text it is looked up in must too.
         self.hold(self.at);
-        let log = Log {
+        let mut log = Log {
             refusals: self.log.refusals.clone(),
-            limited: self.log.limited.clone(),
-            limit: self.log.limit,
             stopped: self.log.stopped,
             index: self.log.index,
-            #[cfg(feature = "select")]
-            values: self.located_values(),
             ..Log::default()
         };
+        if !self.log.limited().is_empty() || self.log.limit().is_some() {
+            let shown = log.seldom_mut();
+            shown.limited = self.log.limited().to_vec();
+            shown.limit = self.log.limit();
+        }
+        #[cfg(feature = "select")]
+        if let Some(values) = self.located_values() {
+            log.seldom_mut().values = Some(values);
+        }
         let open = match (end, self.dropping) {
             (End::Closed(_), _) => 0,
             (_, None) => self.depth,
@@ -1346,10 +1423,10 @@ impl Recovery<'_, '_> {
         if !self.digits.is_empty() {
             self.move_kept(NUMBERS, |payload| payload - moved);
         }
-        let mut doc = Doc {
-            text: core::mem::take(&mut self.text),
-            vals: core::mem::take(&mut self.vals),
-        };
+        let mut doc = Doc::of(
+            core::mem::take(&mut self.text),
+            core::mem::take(&mut self.vals),
+        );
         let suffix = &self.options.cut_suffix;
         let mut pending = 0;
         if cut
@@ -1373,7 +1450,7 @@ impl Recovery<'_, '_> {
             let from = known.map_or(0, |known| known.to);
             doc.acted_on(self.options, from, within.unwrap_or_default())
         };
-        let doc = Arc::new(doc);
+        let doc = crate::yy::DocHandle::new(doc);
         if let Some(live) = &mut self.live {
             if acts && !acted_on {
                 let mark = &live.mark;

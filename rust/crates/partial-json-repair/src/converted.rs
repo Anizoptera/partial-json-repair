@@ -11,6 +11,22 @@ pub enum Converted<'a> {
     Document(crate::yy::Doc),
 }
 
+/// The text of an `input` that is one string, spelled as it reads and all ASCII, before white space at most;
+/// or how far one that starts as a string is so.
+#[cfg(feature = "serde")]
+#[inline(always)]
+pub(crate) fn lone_text(input: &[u8]) -> Option<Result<&str, usize>> {
+    // The first byte alone sends nearly every other input away.
+    let [b'"', rest @ ..] = input else {
+        return None;
+    };
+    let run = partial_json_repair_kernels::ascii_run(rest);
+    match &rest[run.len()..] {
+        [b'"', behind @ ..] => behind.trim_ascii_start().is_empty().then_some(Ok(run)),
+        _ => Some(Err(1 + run.len())),
+    }
+}
+
 /// Lend plain text. The first backslash hands the rest to the document decoder.
 pub(crate) fn string_root<'a>(token: &'a [u8], known: Option<&'a str>) -> Option<Converted<'a>> {
     let [b'"', .., b'"'] = token else {

@@ -404,7 +404,7 @@ impl ViewedStream {
         self.stream.account()
     }
 
-    #[cfg(any(feature = "boundary", all(feature = "std", feature = "serde")))]
+    #[cfg(feature = "boundary")]
     pub(super) fn stream(&self) -> &ValueStream {
         &self.stream
     }
@@ -805,12 +805,10 @@ impl ViewedDrain<'_> {
             Source::Empty => return None,
             Source::Whole => stream.whole.take()?,
             Source::Held(cursor) => {
-                if let Some(held) = &mut stream.stream.held
-                    && let Some(item) = held.next_of_run(&stream.stream.parser)
-                {
-                    stream.stream.delivered += 1;
+                if let Some(item) = stream.stream.next_of_run() {
                     // No view can be taken between two of them: the drain remembers the last one.
-                    if stream.shows && held.none_waits() {
+                    let held = stream.stream.held.as_ref();
+                    if stream.shows && held.is_none_or(|held| held.none_waits()) {
                         remember(&item, &mut stream.state, &mut stream.next_index);
                     } else {
                         stream.next_index += 1;

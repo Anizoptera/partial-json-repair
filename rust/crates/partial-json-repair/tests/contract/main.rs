@@ -12,6 +12,7 @@ mod foreign_literals;
 mod later_values;
 mod let_go;
 mod log_records;
+mod long_escapes;
 #[cfg(feature = "normalize")]
 mod normalize;
 #[cfg(feature = "normalize")]

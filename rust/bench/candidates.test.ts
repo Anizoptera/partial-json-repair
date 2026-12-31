@@ -16,6 +16,7 @@ import {
   repeatBatches,
   resultOf,
   sameObservation,
+  cheaperPeers,
 } from "./candidates";
 import { exactPair, measurementKeys, profile } from "./profile";
 
@@ -570,4 +571,42 @@ test("failed observations cannot outrank a checked delivery", () => {
     expect(compared.cheapest?.name).toBe("jsonrepair-rs-parse:x");
     expect(compared.entries.find((entry) => entry.name === "bad:x")?.reason).toBeDefined();
   }
+});
+
+test("a rival that costs less is named, and why it is no proof yet", () => {
+  const peer = (name: string, insn: number, more: object = {}) => ({
+    name,
+    value: { insn, ok: true, ...more },
+    result: { verdict: "unverified", label: "", detail: "" },
+    reason: "same delivery not established",
+  });
+  const row = (spec: string, insn: number, entries: object[]) => ({
+    spec,
+    current: { insn, ok: true },
+    entries,
+  });
+  const rows = [
+    row("ours-a:x", 300, [peer("b-a:x", 200), peer("c-a:x", 250)]),
+    // One that failed, or answered otherwise than the source, leads nobody.
+    row("ours-b:x", 100, [
+      peer("b-b:x", 1, { ok: false }),
+      peer("c-b:x", 2, { sourceMatch: false }),
+    ]),
+    row("ours-c:x", 700, [peer("b-c:x", 100)]),
+    row("ours-d:x", 100, [peer("b-d:x", 100)]),
+  ];
+  const named = cheaperPeers(rows as unknown as Parameters<typeof cheaperPeers>[0]);
+  expect(named.map(({ spec, times, name }) => [spec, times, name])).toEqual([
+    ["ours-c:x", 7, "b-c:x"],
+    ["ours-a:x", 1.5, "b-a:x"],
+  ]);
+  expect(named[0]?.reason).toBe("same delivery not established");
+});
+
+test("the least of many batches is one call's cost, and half of it is none", () => {
+  const recorded = { subject: "ours", case: "x", calls: 1, bytes: 9, answer: 1, ok: true };
+  const counted = JSON.stringify({ ...recorded, insn: 4491.8, cycles: 700.5 });
+  expect(profile(counted, "ours:x").least).toEqual({ insn: 4491.8, cycles: 700.5 });
+  expect(profile(JSON.stringify(recorded), "ours:x").least).toBeUndefined();
+  expect(() => profile(JSON.stringify({ ...recorded, insn: 5 }), "ours:x")).toThrow(/incomplete/u);
 });

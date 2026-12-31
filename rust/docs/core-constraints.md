@@ -39,6 +39,8 @@ Read whole before adding a public item, a stored field, flag, map or copy, a `st
 
 **Every JSON writer (`to_string*`, `to_vec*`, `repair` and equivalents) must emit strict JSON.** Never emit non-finite numbers, invalid number spellings, bare or single-quoted strings, raw controls or trailing commas. Reuse a source token verbatim only where it is already a strict spelling.
 
+**A serde name proves nothing about the value under it.** Any type may carry any name, and a serializer or deserializer that wraps ours passes the name on around a value of its own. Before reading a reference as a type of ours, ask the type itself (`src/ser/own.rs`, the only place that casts). A reader answers what the type asked for, and `src/de/number.rs` alone decides how a number reaches it: every reader passes on what was asked and never decides, because a number handed over as text to a type that did not ask for text is a wrong value nobody is told of.
+
 **Readers and in-memory values default to the fastest, leanest useful recovery on each implementation.** Keep recovery on that path when it costs nothing extra. Any added cost for precision, stricter checks or alternatives requires opt-in. Honor explicit settings, including refusal and limits, without requiring reports. Never add a check just to match a standard or another reading. A fallback inside a route preserves the answer.
 
 Measure the complete clean and damaged calls before and after a change to recognition, precision or strictness. Include configured calls and those leaving the option unused. If the default pays for a stricter answer, separate the work. If it loses required data, redesign the reader.

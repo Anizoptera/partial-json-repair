@@ -220,6 +220,16 @@ impl ValueStream {
         self.end_state != EndState::Open
     }
 
+    /// The next undamaged value of those read together. It needs nothing of what a damaged or selected one
+    /// takes along, so whoever hands out whole values asks here first: moved through the same steps as
+    /// those, a small value costs several times what reading it does.
+    #[inline]
+    fn next_of_run(&mut self) -> Option<AzaJsonStreamItem<'static>> {
+        let item = self.held.as_mut()?.next_of_run(&self.parser)?;
+        self.delivered += 1;
+        Some(item)
+    }
+
     /// A stream reading text chunks under `parser`.
     #[must_use]
     pub fn new(parser: AzaJsonParser) -> Self {
@@ -541,27 +551,6 @@ impl Default for AzaJsonStreamParser<AzaJsonValues> {
 }
 
 impl AzaJsonStreamParser<AzaJsonValues> {
-    /// Hidden read blocks must not become a second source-position history in typed readers.
-    #[cfg(all(feature = "serde", feature = "std"))]
-    pub(crate) fn reader(parser: AzaJsonParser) -> Self {
-        let mut stream = ValueStream::new(parser);
-        if let Some(held) = &mut stream.held {
-            held.hold_records();
-        }
-        Self(ViewedStream::new(stream))
-    }
-
-    #[cfg(all(feature = "serde", feature = "std"))]
-    pub(crate) fn initial_failure(&mut self) -> Option<AzaJsonStreamItem<'static>> {
-        // Typed Read adapters can fetch a block before their first feed. Deliver invalid options
-        // through the same terminal cursor before that I/O, without probing a valid stream.
-        if self.0.stream().invalid.is_some() {
-            self.0.end().next()
-        } else {
-            None
-        }
-    }
-
     /// A stream reading whole values under `parser`.
     #[must_use]
     pub fn new(parser: AzaJsonParser) -> Self {

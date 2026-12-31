@@ -445,12 +445,9 @@ fn a_string_finishes_before_its_parent_without_changing_earlier_previews() {
     }
 }
 
-/// A view taken after every feed, with no other read between, grows its last spine in place when
-/// only the open string grew (`Engine::grow_view`); it must still equal a view rebuilt from
-/// scratch. The reference stream reads `open_view` first, which takes the Document back and so
-/// never grows a spine. Token-sized chunks put many feeds inside one string. `Resolve` keeps both
-/// streams on recovery (the tape serves only the default key policy); under the defaults the
-/// tape serves both, and its views are proven against whole-input `parse` (`tape/tests.rs`).
+/// A view taken after every feed, with no other read between, may grow in place when only the open string
+/// did (`yy/recover/grow.rs`); it must still equal the view of a stream that is asked for `open_view` in
+/// between. Token-sized chunks put many feeds inside one string.
 #[test]
 fn a_view_grown_in_place_equals_a_rebuilt_view_at_every_split() {
     let long = [
@@ -485,8 +482,7 @@ fn a_view_grown_in_place_equals_a_rebuilt_view_at_every_split() {
                     let _: Vec<_> = grown.feed(chunk).collect();
                     let _: Vec<_> = rebuilt.feed(chunk).collect();
                     let reference = rebuilt.open_view().map(|view| view.to_owned());
-                    // Recovery's open view grown in place against one rebuilt per feed; the
-                    // tape's view is proven against whole-input `parse` (`tape/tests.rs`).
+                    // A view grown in place against one rebuilt per feed.
                     let view = grown.open_view().map(|view| view.to_owned());
                     if reference.is_some() {
                         assert_eq!(

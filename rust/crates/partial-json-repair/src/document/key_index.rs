@@ -11,17 +11,32 @@
 //! bucket would make them quadratic, while a tree keeps today's ordered worst case. No hash is
 //! involved, so nothing an input predicts can degrade it (rust/AGENTS.md: bounds hold in the worst
 //! case).
-//!
-//! Lookup order is [`key_order`]: probe first, then bytes. Not lexicographic, which nothing needs:
-//! the closed object's sorted `member_index` and its binary search use the same function, so the
-//! open index can hand its order to close without re-sorting.
 
-use super::store::INDEXED;
 use crate::AzaJsonString;
 use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+
+/// To scan this many keys costs less than an index of them.
+pub(crate) const INDEXED: usize = 16;
+
+/// Whether two names are equal. Most differ in length or are short: those take two comparisons of words
+/// that may overlap, and no call.
+#[inline(always)]
+pub(crate) fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        8.. => {
+            a.first_chunk::<8>() == b.first_chunk()
+                && a.last_chunk::<8>() == b.last_chunk()
+                && (a.len() <= 16 || a == b)
+        }
+        4..8 => a.first_chunk::<4>() == b.first_chunk() && a.last_chunk::<4>() == b.last_chunk(),
+        _ => a.iter().eq(b),
+    }
+}
 
 /// First eight bytes, last eight bytes (big-endian, zero-padded) and length: distinct for almost
 /// every pair of real keys, and comparable without touching the rest of the string.
@@ -73,37 +88,17 @@ pub(crate) fn probe(bytes: &[u8]) -> Probe {
     (first, last, bytes.len())
 }
 
-/// A key's first four bytes, big-endian and zero-padded: the top half of its probe's first word,
-/// so ordering by it never contradicts [`key_order`]. Loaded directly, without the whole probe,
-/// because a sort calls it on every comparison.
-pub(crate) fn prefix(bytes: &[u8]) -> u32 {
-    match bytes.first_chunk::<4>() {
-        Some(four) => u32::from_be_bytes(*four),
-        None => {
-            let mut padded = [0u8; 4];
-            padded[..bytes.len()].copy_from_slice(bytes);
-            u32::from_be_bytes(padded)
-        }
-    }
-}
-
-/// The one order of indexed keys, open and closed: probe, then bytes.
-pub(crate) fn key_order(a: &[u8], b: &[u8]) -> Ordering {
-    probe(a).cmp(&probe(b)).then_with(|| a.cmp(b))
-}
-
 #[derive(Clone, Debug)]
 enum Bucket {
     /// The usual case: one key per probe, stored inline so a member allocates nothing.
     One(AzaJsonString<'static>, usize),
-    /// Up to `INDEXED` keys sharing a probe, kept sorted by bytes so `positions` emits
-    /// [`key_order`] without sorting.
+    /// Up to `INDEXED` keys sharing a probe, kept sorted by bytes so a search halves them.
     Few(Vec<(AzaJsonString<'static>, usize)>),
     /// More: a byte-ordered tree, so crafted collisions stay logarithmic.
     Many(BTreeMap<AzaJsonString<'static>, usize>),
 }
 
-/// The fallback tier: ordered by [`key_order`], logarithmic whatever keys an input crafts. It owns
+/// The fallback tier: ordered by the probe, then the bytes, logarithmic whatever keys an input crafts. It owns
 /// copies of its keys: only keys crafted to collide (or past a 16-bit member count) reach it, so
 /// the copy is paid under attack, never by ordinary objects.
 #[derive(Clone, Debug, Default)]
@@ -162,26 +157,6 @@ impl Ordered {
                     None
                 }
             },
-        }
-    }
-
-    /// Points an already claimed `key` at `at`: the claim it holds belonged to a member that was
-    /// dropped after its duplicate check.
-    pub(crate) fn reassign(&mut self, key: &AzaJsonString<'_>, at: usize) {
-        match self.map.get_mut(&probe(key.bytes())) {
-            Some(Bucket::One(held, position)) if held.bytes() == key.bytes() => *position = at,
-            Some(Bucket::Few(keys)) => {
-                if let Some(entry) = keys
-                    .iter_mut()
-                    .find(|(held, _)| held.bytes() == key.bytes())
-                {
-                    entry.1 = at;
-                }
-            }
-            Some(Bucket::Many(keys)) => {
-                keys.insert(key.clone().into_owned(), at);
-            }
-            _ => {}
         }
     }
 }
@@ -354,14 +329,6 @@ impl KeyIndex {
                 self.tier = Tier::Ordered(ordered);
                 prior
             }
-        }
-    }
-
-    /// Points an already claimed `key` at `at`. Only the ordered tier keeps claims by key; the
-    /// hashed tier reads live bytes, so a dropped member's claim already matches nothing.
-    pub(crate) fn reassign(&mut self, key: &AzaJsonString<'_>, at: usize) {
-        if let Tier::Ordered(ordered) = &mut self.tier {
-            ordered.reassign(key, at);
         }
     }
 }

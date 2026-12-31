@@ -304,12 +304,13 @@ mod lanes {
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::thinned;
     use std::vec::Vec;
 
     /// A line break and a character of several bytes at every place of plain text, and both.
     #[test]
     fn plain_blocks_count_for_the_last_line_alone() {
-        for at in 0..300 {
+        for at in thinned(0..300, 67) {
             for (odd, lines) in [("\n", 1), ("é", 0), ("😀", 0), ("é\n😀", 1)] {
                 let text = std::format!("{}{odd}{}", "a".repeat(at), "b".repeat(299 - at));
                 let last = text.rsplit('\n').next().unwrap_or_default();
@@ -340,7 +341,7 @@ mod tests {
             b"\xf0\x9f\x98",
         ];
         for len in [0, 5, 127, 128, 129, 300, 520] {
-            for at in 0..=len {
+            for at in thinned(0..=len, 101) {
                 for odd in odd {
                     let mut text = std::vec![b'x'; len];
                     text.splice(at..at, odd.iter().copied());
@@ -359,10 +360,9 @@ mod tests {
     /// Every length past the most rows a lane adds up, of the bytes that add most and of all kinds.
     #[test]
     fn counts_are_those_of_one_byte_after_the_other() {
-        let step = if cfg!(miri) { 211 } else { 1 };
         let mixed: Vec<u8> = (0..4200_u32).map(|i| ((i * 167) >> 3) as u8).collect();
         for text in [mixed, std::vec![0xf4; 4200], std::vec![b'\n'; 4200]] {
-            for len in (0..=text.len()).step_by(step) {
+            for len in thinned(0..=text.len(), 4111) {
                 let text = &text[text.len() - len..];
                 let newlines = text.iter().filter(|&&b| b == b'\n').count();
                 let units: usize = text

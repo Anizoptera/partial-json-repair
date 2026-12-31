@@ -7,7 +7,10 @@
  *
  * Steps, each skipped only when its subject does not exist yet, never when its tool is missing (a
  * missing prover fails through `requireTools`, because a skipped proof reads as a passed one):
- * - Miri on `partial-json-repair-kernels`, the only crate with unsafe code;
+ * - Miri on `partial-json-repair-kernels` as built for x86, since it lacks many of the NEON
+ *   instructions; it alone sees a wrong use of references and of memory nobody wrote;
+ * - AddressSanitizer on the tests of both crates as built for this machine, which runs every
+ *   instruction it has and sees each access outside its memory;
  * - Kani harnesses (`#[cfg(kani)]`) in the kernels and core crates;
  * - Verus on each proof file in VERUS_PROOFS;
  * - a short cargo-fuzz run of every target in rust/fuzz, as a smoke test (real budgets run in the
@@ -20,6 +23,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
+import { benchFiles } from "../../rust/bench/bench-files";
 import { freshTarget } from "./target";
 import { requireTools } from "./tools";
 
@@ -37,11 +41,11 @@ const env = {
 };
 
 const failures: string[] = [];
-function step(name: string, argv: readonly string[], cwd = "rust"): void {
+function step(name: string, argv: readonly string[], more: NodeJS.ProcessEnv = {}): void {
   console.log(`\n--- ${name}`);
   const [command, ...args] = argv;
   if (command === undefined) return;
-  const run = spawnSync(command, args, { cwd, env, stdio: "inherit" });
+  const run = spawnSync(command, args, { cwd: "rust", env: { ...env, ...more }, stdio: "inherit" });
   if (run.status !== 0) failures.push(name);
 }
 
@@ -58,17 +62,42 @@ function compiler(argv: readonly string[]): string {
 if (existsSync(KERNELS)) {
   // Miri builds with the moving nightly and Kani with its own pinned toolchain, each in its own
   // subtree of rust/target that the stable toolchain's stamp cannot see change.
-  freshTarget("rust/target/miri", compiler(["rustc", "+nightly", "-V"]));
+  const nightly = compiler(["rustc", "+nightly", "-V"]);
+  freshTarget("rust/target/miri", nightly);
   freshTarget("rust/target/kani", compiler(["cargo-kani", "--version"]));
-  step("miri: kernels", [
-    "cargo",
-    "+nightly",
-    "miri",
-    "test",
-    "-p",
-    "partial-json-repair-kernels",
-    "--all-features",
-  ]);
+  // `simdutf8` 0.1.5 works out where to read ahead behind the end of a text, in its AVX2 form alone. The
+  // processor takes no harm from it, yet Miri ends there: so that crate is read without AVX2.
+  for (const [name, features, lanes, tests] of [
+    ["miri: kernels with AVX2", "std,simd,simd-index", "+ssse3,+popcnt,+avx2", []],
+    ["miri: UTF-8 checks", "std,simd,simd-index,simd-utf8", "+ssse3,+popcnt", ["utf8"]],
+  ] as const)
+    step(
+      name,
+      [
+        ..."cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair-kernels --lib".split(
+          " ",
+        ),
+        "--features",
+        features,
+        ...tests,
+      ],
+      {
+        // proptest asks for the working directory and its number of cases.
+        MIRIFLAGS: "-Zmiri-disable-isolation",
+        PROPTEST_CASES: "8",
+        RUSTFLAGS: `-Ctarget-feature=${lanes}`,
+      },
+    );
+  freshTarget("rust/target/asan", nightly);
+  // `deep_values` and `schema` read deep values on small stacks on purpose, and the sanitizer makes
+  // each frame several times as large.
+  step(
+    "address sanitizer: kernels and core",
+    `cargo +nightly test --locked --target ${compiler(["rustc", "+nightly", "--print", "host-tuple"])} --target-dir target/asan -p partial-json-repair-kernels -p partial-json-repair --all-features --lib --tests -- --skip deep_values --skip schema`.split(
+      " ",
+    ),
+    { BENCH_FILES: await benchFiles(), RUSTFLAGS: "-Zsanitizer=address" },
+  );
   step("kani: kernels", ["cargo", "kani", "-p", "partial-json-repair-kernels"]);
 } else console.log("--- kernels crate not present yet: miri and kani on it skipped");
 
@@ -77,11 +106,15 @@ for (const proof of VERUS_PROOFS) step(`verus: ${proof}`, ["verus", proof]);
 if (existsSync(FUZZ)) {
   const targets = readdirSync(join(FUZZ, "fuzz_targets")).map((file) => file.replace(/\.rs$/u, ""));
   for (const target of targets) {
-    step(
-      `fuzz: ${target}`,
-      ["cargo", "+nightly", "fuzz", "run", target, "--", `-max_total_time=${FUZZ_SECONDS}`],
-      "rust",
-    );
+    step(`fuzz: ${target}`, [
+      "cargo",
+      "+nightly",
+      "fuzz",
+      "run",
+      target,
+      "--",
+      `-max_total_time=${FUZZ_SECONDS}`,
+    ]);
   }
 } else console.log("--- no fuzz targets yet");
 

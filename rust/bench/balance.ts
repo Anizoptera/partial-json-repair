@@ -56,6 +56,11 @@ const PAIRED = ["cycles", "time"];
 
 const args = process.argv.slice(2);
 const base = args.find((arg) => arg !== "--feeds") ?? "HEAD";
+// Git would report a flag as an unknown revision, long after the call.
+if (base.startsWith("-")) {
+  console.error("usage: bun rust/bench/balance.ts [base-ref] [--feeds]");
+  process.exit(2);
+}
 const rows = args.includes("--feeds") ? FEEDS : ROWS;
 const repo = (await $`git rev-parse --show-toplevel`.text()).trim();
 // Asked before the case files, whose build takes minutes.

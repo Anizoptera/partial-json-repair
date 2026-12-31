@@ -51,25 +51,30 @@ pub(crate) struct Allowed {
 /// Within one page, so entering the function touches no page of the stack for itself.
 const SHORT: usize = 4096 - 2 * PAD;
 
-/// What `take` makes of the one value `input` holds.
+/// Whether clean JSON may start as `input` does. A reply that starts with prose is recovery's, and is not
+/// copied to find out.
+#[inline(always)]
+pub(crate) fn starts_clean(input: &[u8]) -> bool {
+    let lead = input.iter().find(|&&b| !is_ws(b));
+    matches!(
+        lead,
+        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
+    )
+}
+
+/// What `take` makes of the one value `input` holds, which [`starts_clean`].
 pub(crate) fn read_with<'i, T>(
     input: &'i [u8],
     allowed: Allowed,
     take: impl FnOnce(&mut OnDemand<'_, 'i>) -> Option<T>,
 ) -> Option<T> {
-    // A reply that starts with prose is recovery's, and is not copied to find out.
-    let lead = input.iter().find(|&&b| !is_ws(b));
-    if !matches!(
-        lead,
-        Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
-    ) {
-        return None;
-    }
-    let (mut short, mut long);
+    // A long one goes where the documents of this thread go: a log is read into the same memory line by line.
+    let (mut short, mut long, mut vals);
     let text = if input.len() <= SHORT {
         // Only the padding is zeroed: clearing all of it would cost each read the longest input.
         short = MaybeUninit::<[u8; SHORT + PAD]>::uninit();
         let start = short.as_mut_ptr().cast::<u8>();
+        (long, vals) = (Vec::new(), Vec::new());
         // SAFETY: the input and `PAD` bytes fit, and both are written before the slice covers them.
         unsafe {
             start.copy_from_nonoverlapping(input.as_ptr(), input.len());
@@ -77,7 +82,7 @@ pub(crate) fn read_with<'i, T>(
             core::slice::from_raw_parts_mut(start, input.len() + PAD)
         }
     } else {
-        long = Vec::with_capacity(input.len() + PAD);
+        (long, vals) = super::reserve_document(input.len(), 0);
         long.extend_from_slice(input);
         long.resize(input.len() + PAD, 0);
         &mut long[..]
@@ -88,11 +93,12 @@ pub(crate) fn read_with<'i, T>(
             base,
             // SAFETY: `text` is longer than `input`.
             end: unsafe { base.add(input.len()) },
-            vals: &mut Vec::new(),
+            vals: &mut vals,
             depth_left: allowed.max_depth,
             high: false,
             lone: false,
             last_length: super::LastLength::default(),
+            blocks_from: super::BlocksFrom::default(),
             trailing: allowed.trailing_commas,
             stop: Stop::NEVER,
             comments: None,
@@ -104,11 +110,16 @@ pub(crate) fn read_with<'i, T>(
         strict: !allowed.raw_controls,
         lost: false,
     };
-    let taken = take(&mut from)?;
-    from.peek();
-    // A string that was taken had all of the input checked: this is for what was passed.
-    let text = allowed.malformed_unread || from.checked();
-    (from.cur == from.reader.end && !from.lost && text).then_some(taken)
+    let taken = take(&mut from).filter(|_| {
+        from.peek();
+        // A string that was taken had all of the input checked: this is for what was passed.
+        let text = allowed.malformed_unread || from.checked();
+        from.cur == from.reader.end && !from.lost && text
+    });
+    if long.capacity() != 0 {
+        drop(super::Doc::of(long, vals));
+    }
+    taken
 }
 
 // SAFETY of every read through `cur` below: it stands inside the copied text or at its end, `PAD`
@@ -117,10 +128,27 @@ impl<'i> OnDemand<'_, 'i> {
     /// The byte the next token starts with; zero at the end.
     #[inline(always)]
     pub(crate) fn peek(&mut self) -> u8 {
+        self.next_byte::<true>()
+    }
+
+    /// Writers put no whitespace before a token, or one byte, which a look at each tells. What
+    /// passes more is a call when `APART`: a caller's type is filled by a function for each part of it,
+    /// and the loop in every one of them cost compact text up to 20% more instructions. A skipped
+    /// value is passed in one loop, where the call is what costs.
+    #[inline(always)]
+    fn next_byte<const APART: bool>(&mut self) -> u8 {
         // SAFETY: see above.
         unsafe {
             if is_ws(*self.cur) {
-                self.cur = self.reader.ws(self.cur);
+                self.cur = self.cur.add(1);
+                if is_ws(*self.cur) {
+                    self.cur = if APART {
+                        self.reader.ws_apart(self.cur)
+                    } else {
+                        core::hint::cold_path();
+                        self.reader.ws(self.cur)
+                    };
+                }
             }
             *self.cur
         }
@@ -179,6 +207,28 @@ impl<'i> OnDemand<'_, 'i> {
             let start = self.cur.add(1);
             (start, first_plain_noesc(start))
         };
+        self.text_scanned(start, close)
+    }
+
+    /// The string the input starts with, plain ASCII up to `stop`.
+    #[inline(always)]
+    pub(crate) fn text_at_start(&mut self, stop: usize) -> Option<Text<'_, 'i>> {
+        debug_assert!(self.input[0] == b'"' && self.input[1..stop].is_ascii());
+        // SAFETY: both stand inside the text.
+        let (start, stop) = unsafe { (self.reader.base.add(1), self.reader.base.add(stop)) };
+        // SAFETY: it stands in the text, or on the zeros behind it.
+        if unsafe { *stop } != b'\\' {
+            return self.text_scanned(start, stop);
+        }
+        // As `long` does for what it met.
+        self.reader.high = true;
+        self.checked().then_some(())?;
+        self.unescaped(start, stop)
+    }
+
+    /// The string whose text starts at `start` and is plain ASCII up to `close`.
+    #[inline(always)]
+    fn text_scanned(&mut self, start: *mut u8, close: *mut u8) -> Option<Text<'_, 'i>> {
         // SAFETY: the scan stops at the end at the latest.
         let close = if unsafe { *close } == b'"' {
             close
@@ -290,6 +340,20 @@ impl<'i> OnDemand<'_, 'i> {
         ends
     }
 
+    /// Goes back to the token at `mark`, which was passed and not read.
+    #[inline(always)]
+    pub(crate) fn back_to(&mut self, mark: *mut u8) {
+        self.cur = mark;
+    }
+
+    /// Passes the string whose opening quote [`Self::peek`] answered: its text as the input spells it.
+    #[inline(always)]
+    pub(crate) fn passed_text(&mut self) -> Option<&'i [u8]> {
+        let start = self.reader.offset(self.cur) as usize + 1;
+        self.pass_text()?;
+        Some(&self.input[start..self.reader.offset(self.cur) as usize - 1])
+    }
+
     /// Passes the next value, which has to be clean too. Nothing of it is written down: an open
     /// container is one bit, and no string is unescaped and no number converted.
     pub(crate) fn skip(&mut self) -> Option<()> {
@@ -297,12 +361,12 @@ impl<'i> OnDemand<'_, 'i> {
         let (mut objects, mut open) = (0_u64, 0_usize);
         let mut outer = Vec::new();
         loop {
-            match self.peek() {
+            match self.next_byte::<false>() {
                 b'"' => self.pass_text()?,
                 b'-' | b'0'..=b'9' => self.pass_number()?,
                 byte @ (b'{' | b'[') => {
                     self.enter()?;
-                    if self.peek() == byte + 2 {
+                    if self.next_byte::<false>() == byte + 2 {
                         self.leave();
                     } else {
                         if open % 64 == 0 && open != 0 {
@@ -321,6 +385,23 @@ impl<'i> OnDemand<'_, 'i> {
                 b'f' if self.word_false() => {}
                 _ => return None,
             }
+            // A comma right behind the value leads straight to the next one. Asked in the loop below, it was
+            // jumped to from every value: 5% to 20% more instructions.
+            let comma = self.cur;
+            // SAFETY: the cursor stands in the text or at its padding.
+            if open != 0 && unsafe { *comma } == b',' {
+                self.step();
+                if objects & 1 != 0 {
+                    if self.next_byte::<false>() == b'"' {
+                        self.pass_text()?;
+                        self.colon()?;
+                        continue;
+                    }
+                } else if self.next_byte::<false>() != b']' {
+                    continue;
+                }
+                self.back_to(comma);
+            }
             // Behind a value: out of every container that ends here, on to the next value.
             loop {
                 if open == 0 {
@@ -328,10 +409,10 @@ impl<'i> OnDemand<'_, 'i> {
                 }
                 let object = objects & 1 != 0;
                 let close = if object { b'}' } else { b']' };
-                let mut byte = self.peek();
+                let mut byte = self.next_byte::<false>();
                 if byte == b',' {
                     self.step();
-                    byte = self.peek();
+                    byte = self.next_byte::<false>();
                     if byte != close {
                         if object {
                             self.pass_key()?;
@@ -384,34 +465,40 @@ impl<'i> OnDemand<'_, 'i> {
     }
 
     /// The closing quote of a string read as far as `from`, each escape on the way being one.
-    fn long_text_end(&mut self, mut from: *mut u8) -> Option<*mut u8> {
-        loop {
-            let (stop, plain) = self.reader.run_end_noesc(from)?;
-            // SAFETY: `stop` is before the end, and an escape cut there meets the padding's zeros.
-            unsafe {
-                if !plain {
-                    if self.strict {
-                        return None;
-                    }
-                    from = stop.add(1);
-                    continue;
-                }
-                if *stop == b'"' {
-                    return Some(stop);
-                }
-                from = match *stop.add(1) {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => stop.add(2),
-                    b'u' if (2..6).all(|k| (*stop.add(k)).is_ascii_hexdigit()) => stop.add(6),
-                    _ => return None,
-                };
-            }
+    #[inline(always)]
+    fn long_text_end(&mut self, from: *mut u8) -> Option<*mut u8> {
+        let (stop, plain) = self.reader.run_end_noesc(from)?;
+        // SAFETY: `stop` stands in the text.
+        if plain && unsafe { *stop } == b'"' {
+            return Some(stop);
         }
+        self.escaped_text_end(stop)
+    }
+
+    /// [`Self::long_text_end`] from the first escape or raw control byte on.
+    #[inline(never)]
+    fn escaped_text_end(&self, stop: *mut u8) -> Option<*mut u8> {
+        let at = self.reader.offset(stop) as usize;
+        // SAFETY: the text up to its end is one initialised block, which nothing writes to meanwhile.
+        let text = unsafe {
+            core::slice::from_raw_parts(
+                self.reader.base,
+                self.reader.offset(self.reader.end) as usize,
+            )
+        };
+        let end = if self.strict {
+            partial_json_repair_kernels::text_end(text, at)
+        } else {
+            partial_json_repair_kernels::text_end_past_controls(text, at)
+        };
+        // SAFETY: `end` is inside the text where a quote stands there.
+        (text.get(end) == Some(&b'"')).then(|| unsafe { self.reader.base.add(end) })
     }
 
     #[inline(always)]
-    fn pass_number(&mut self) -> Option<()> {
+    pub(crate) fn pass_number(&mut self) -> Option<()> {
         // SAFETY: see above; a digit run stops at the padding's zeros.
-        (_, self.cur) = unsafe { past_number(self.cur, &mut self.reader.last_length)? };
+        (_, self.cur) = unsafe { past_number(self.cur)? };
         Some(())
     }
 

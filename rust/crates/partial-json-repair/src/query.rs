@@ -91,7 +91,7 @@ impl crate::AzaJsonSelectedParser {
         let reads = crate::stored::Reads::of(&self.parser);
         // The callback gets the value alone. [`Self::query`] also keeps the path, the document and a
         // list for its caller, which cost several times what finding one value does.
-        if let Some(doc) = self.value_named(input) {
+        if let Some(doc) = self.value_named(input).map(crate::yy::SharedDoc::from) {
             each(crate::document::view::yy_each(
                 &doc,
                 crate::yy::Doc::ROOT,
@@ -133,7 +133,7 @@ impl crate::AzaJsonSelectedParser {
             && path
                 .iter()
                 .any(|s| matches!(s, crate::AzaJsonPathSegment::AnyDepth))
-            && let Some(doc) = self.yy_doc(input)
+            && let Some(doc) = self.yy_doc(input).map(crate::yy::SharedDoc::from)
             && crate::yy_fan::frontier(&doc, crate::yy::Doc::ROOT, path, &mut |at| {
                 each(crate::document::view::yy_each(&doc, at, reads));
             })
@@ -153,7 +153,9 @@ impl crate::AzaJsonSelectedParser {
             }
             return None;
         }
-        if let Some((doc, path, guard)) = self.yy_root(input)
+        let read = self.yy_root(input);
+        if let Some((doc, path, guard)) =
+            read.map(|(doc, path, guard)| (crate::yy::SharedDoc::from(doc), path, guard))
             && crate::yy_fan::each_hit(
                 &doc,
                 path,
@@ -176,7 +178,7 @@ impl crate::AzaJsonSelectedParser {
             && self.selection.any_depth().is_none()
             && !self.selection.stop_when_matched
             && let Some(bits) = self.selection.bits()
-            && let Some(doc) = self.yy_doc(input)
+            && let Some(doc) = self.yy_doc(input).map(crate::yy::SharedDoc::from)
         {
             let hits = crate::yy_fan::each_query(
                 &doc,
@@ -374,7 +376,9 @@ impl crate::AzaJsonSelectedParser {
         )?;
         #[cfg(test)]
         crate::parse::PATHED.with(|count| count.set(count.get() + 1));
-        let docs = core::iter::once(shared).chain(apart).collect();
+        let docs = core::iter::once(shared)
+            .chain(apart.into_iter().map(Into::into))
+            .collect();
         let reads = crate::stored::Reads::of(&self.parser);
         Some(Found::new(input, docs, hits, Place::Values(alone), reads))
     }
@@ -429,7 +433,7 @@ impl crate::AzaJsonSelectedParser {
         }
         Some(Found::new(
             input,
-            Vec::from([read.doc]),
+            Vec::from([read.doc.into()]),
             hits,
             Place::Values(alone),
             reads,

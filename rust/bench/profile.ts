@@ -85,6 +85,14 @@ export function profile(stdout: string, row: string, feed?: number) {
       `${row}: expected ${feed}-byte feeds. Pass the size to rust-lean and check its feed field.`,
     );
   const calls = count("calls");
+  const cost = (key: string) => {
+    const n = data[key];
+    if (n === undefined) return undefined;
+    if (typeof n !== "number" || !Number.isFinite(n) || n <= 0)
+      throw new Error(`${row}: invalid ${key} in profile output`);
+    return n;
+  };
+  const [insn, cycles] = [cost("insn"), cost("cycles")];
   const loopInsn = count("loopInsn");
   const loopCycles = count("loopCycles");
   const leaves = data.leaves === null ? null : count("leaves");
@@ -112,6 +120,7 @@ export function profile(stdout: string, row: string, feed?: number) {
     calls === undefined ||
     calls === 0 ||
     (loopInsn === undefined) !== (loopCycles === undefined) ||
+    (insn === undefined) !== (cycles === undefined) ||
     (leaves === undefined) !== (data.exact === undefined) ||
     (leaves !== undefined && answer === undefined) ||
     (data.ok !== undefined && typeof data.ok !== "boolean") ||
@@ -131,6 +140,8 @@ export function profile(stdout: string, row: string, feed?: number) {
     adapter,
     loopInsn,
     loopCycles,
+    // One call, as the least of many short batches (`PJR_LEAST`).
+    least: insn === undefined || cycles === undefined ? undefined : { insn, cycles },
     recovery: leaves === undefined ? undefined : { leaves, exact: data.exact ?? null },
     answer,
     bytes: count("bytes"),

@@ -50,6 +50,24 @@ impl<'a> Unfit<'a> {
     }
 }
 
+/// The type refused the value, or the reader of clean input did: the recovering route says why.
+#[derive(Debug)]
+pub(super) struct Refused;
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("refused")
+    }
+}
+
+impl de::StdError for Refused {}
+
+impl de::Error for Refused {
+    fn custom<M: fmt::Display>(_: M) -> Self {
+        Self
+    }
+}
+
 impl fmt::Display for Unfit<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)

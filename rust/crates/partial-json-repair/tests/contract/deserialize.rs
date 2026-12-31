@@ -256,7 +256,7 @@ fn negative_zero_keeps_its_sign() {
 }
 
 /// From parsed input: `parse_typed` replaces and lists the path; every strict route refuses by
-/// name — `fail_fast`, the serde_json-named alias, and the serde-native door.
+/// name — `fail_fast`, the serde_json-named calls, and the serde-native door.
 #[test]
 fn a_lone_surrogate_is_replaced_except_under_fail_fast() {
     #[derive(Debug, Deserialize, PartialEq)]
@@ -288,11 +288,10 @@ fn a_lone_surrogate_is_replaced_except_under_fail_fast() {
     assert!(refused(
         strict.parse_typed::<Held>(text).expect_err("fail_fast")
     ));
-    // The strict doors replace as caller A and TypeScript strings do; only fail_fast refuses.
-    assert!(
-        partial_json_repair::from_str::<Held>(text).is_ok(),
-        "strict door"
-    );
+    // As `serde_json` refuses it: nothing here could tell the caller of a replacement.
+    assert!(refused(
+        partial_json_repair::from_str::<Held>(text).expect_err("strict door")
+    ));
     let value = recover(text);
     assert!(
         Held::deserialize(value.root()).is_err(),
@@ -322,8 +321,8 @@ fn typed_surrogate_table_preserves_content_and_reports_replacement() {
             if replaced { vec![vec![]] } else { vec![] },
             "{text}"
         );
-        let strict = partial_json_repair::from_str::<String>(text).expect("strict door replaces");
-        assert_eq!(strict, expected, "{text}");
+        let strict = partial_json_repair::from_str::<String>(text).ok();
+        assert_eq!(strict.as_deref(), (!replaced).then_some(expected), "{text}");
     }
 }
 
@@ -549,7 +548,12 @@ fn typed_read_error_preserves_received_content() {
     assert_eq!(value.get("note"), Some(AzaJson::String("prefix".into())));
     assert!(!recovered.completion.is_complete());
     assert_eq!(
-        recovered.completion.cut.expect("unfinished string").kind,
+        recovered
+            .completion
+            .cut
+            .as_ref()
+            .expect("unfinished string")
+            .kind,
         partial_json_repair::AzaJsonCutKind::String
     );
 }

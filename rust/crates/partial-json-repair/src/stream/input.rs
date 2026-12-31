@@ -484,9 +484,10 @@ mod tests {
         // Include reads that emit no value, so delivery cannot secretly own boundary retirement.
         for chunk in ["{\"text\":\"", "a", "b", "c", "\"}\n", "[1]\n", "[2]\n"] {
             for item in stream.feed(chunk) {
-                let span = item.expect("root").span.expect("requested positions");
-                assert_eq!(span.start.chunk(), None);
-                assert_eq!(span.end.chunk(), None);
+                // One of many read together tells its end alone (`Run::last_end`).
+                if let Some(span) = item.expect("root").span {
+                    assert_eq!((span.start.chunk(), span.end.chunk()), (None, None));
+                }
             }
             assert_eq!(records(&stream), Some(0));
         }

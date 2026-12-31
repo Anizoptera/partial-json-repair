@@ -61,6 +61,19 @@ pub(crate) fn parity(quotes: u64) -> u64 {
     inside
 }
 
+/// The bytes of a block that a backslash escapes. `first`: 1 when its first byte is one, and then whether
+/// the next block's is.
+#[inline(always)]
+pub(crate) fn escaped(backslash: u64, first: &mut u64) -> u64 {
+    // A backslash escaped by the previous block's run is not the start of a new run.
+    let backslash = backslash & !*first;
+    let follows = (backslash << 1) | *first;
+    let odd_starts = backslash & !EVEN & !follows;
+    let (even_seq, overflow) = odd_starts.overflowing_add(backslash);
+    *first = u64::from(overflow);
+    (EVEN ^ (even_seq << 1)) & follows
+}
+
 impl Carry {
     /// The state in front of a value.
     pub(crate) const CLEAN: Self = Self {
@@ -130,13 +143,7 @@ impl Carry {
     /// The bytes a backslash escapes, the real quotes and the bytes inside strings of one block.
     #[inline(always)]
     pub(crate) fn strings(&mut self, quote: u64, backslash: u64) -> (u64, u64, u64) {
-        // A backslash escaped by the previous block's run is not the start of a new run.
-        let backslash = backslash & !self.escaped;
-        let follows = (backslash << 1) | self.escaped;
-        let odd_starts = backslash & !EVEN & !follows;
-        let (even_seq, overflow) = odd_starts.overflowing_add(backslash);
-        self.escaped = u64::from(overflow);
-        let escaped = (EVEN ^ (even_seq << 1)) & follows;
+        let escaped = escaped(backslash, &mut self.escaped);
         let quotes = quote & !escaped;
         // Prefix XOR of the real quotes: bit i is the parity of quotes at or before i, flipped
         // by the state carried in. Six shift-XORs; a carry-less multiply does it in one where the

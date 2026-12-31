@@ -10,10 +10,17 @@ publish = false
 
 [features]
 # Calls that need an optional feature, timed by `scripts/rust/cpus.ts` alone.
-jobs = ["partial-json-repair/select", "partial-json-repair/serde"]
+jobs = [
+  "partial-json-repair/select",
+  "partial-json-repair/serde",
+  "partial-json-repair/edit",
+  "partial-json-repair/record-shape",
+  "dep:serde",
+]
 
 [dependencies]
 partial-json-repair = { path = "../../crates/partial-json-repair" }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
 
 # Match the main counter without enabling any parser feature.
 [target.'cfg(target_os = "macos")'.dependencies]

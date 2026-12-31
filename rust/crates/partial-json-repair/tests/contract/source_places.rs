@@ -4,7 +4,9 @@ use partial_json_repair::{AzaJsonParser, AzaJsonStreamParser, canonical_of};
 
 fn cut(parser: &AzaJsonParser, input: &str) -> (String, Option<String>) {
     let read = parser.parse(input).expect(input);
-    let cut = read.completion.and_then(|completion| completion.cut);
+    let cut = read
+        .completion
+        .and_then(|mut completion| completion.cut.take());
     (canonical_of(&read.value), cut.as_deref().map(canonical_of))
 }
 

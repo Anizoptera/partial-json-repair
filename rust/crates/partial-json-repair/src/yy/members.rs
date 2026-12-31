@@ -249,7 +249,6 @@ impl Doc {
 
     /// The members of the object at `object` as key and value, each key once, where it stood first,
     /// with its last value.
-    #[cfg(feature = "serde")]
     pub(crate) fn members_once(&self, object: usize) -> Vec<(usize, usize)> {
         let mut members = Vec::with_capacity(self.len(object));
         let mut key = object + 1;

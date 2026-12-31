@@ -138,8 +138,6 @@ zmij = { version = "1.0.23", optional = true }
 partial-json-repair-kernels = { path = "../partial-json-repair-kernels", version = "0.1.0", features = [
   "simd-index",
   "simd-utf8",
-  # JSON string escaping for writers (`ser.rs` `write_escaped`), copy-then-find as sonic-rs.
-  "escape-neon",
 ] }
 
 # SSE2 is part of every x86_64 CPU; with `std` a kernel over long text asks for AVX2 itself.
@@ -183,4 +181,10 @@ required-features = ["conformance"]
 [[test]]
 name = "json_test_suite"
 path = "tests/json_test_suite.rs"
+required-features = ["std", "serde"]
+
+# How numbers, broken text and names of ours pass through serde, judged by `serde_json`.
+[[test]]
+name = "serde_numbers"
+path = "tests/serde_numbers.rs"
 required-features = ["std", "serde"]

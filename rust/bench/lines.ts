@@ -61,8 +61,8 @@ function lookup<T>(table: readonly T[], index: number): T {
   // before the first sample.
   // A row `balance.ts` counts is profiled in the small bench it counts in, which links only our
   // crate and builds in seconds.
-  const [cases] = new Bun.Glob("cases-*").scanSync({
-    cwd: join(tmpdir(), "pjr-balance"),
+  const [cases] = new Bun.Glob("pjr-balance/cases-*").scanSync({
+    cwd: tmpdir(),
     onlyFiles: false,
     absolute: true,
   });

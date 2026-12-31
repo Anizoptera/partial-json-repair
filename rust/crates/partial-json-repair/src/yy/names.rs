@@ -84,11 +84,6 @@ pub(crate) fn json_lacks(json: &[u8], name: &[u8]) -> bool {
         && (lacks_all(json, [name, LOW_ESCAPE]) || lacks_all(json, [name]) && !spells_ascii(json))
 }
 
-/// Whether an escape in `json` may spell a key `name` that does not stand there in its own bytes.
-pub(crate) fn json_may_spell(json: &[u8], name: &[u8]) -> bool {
-    !plain(name) || spells_ascii(json)
-}
-
 /// Whether only `\u` with an ASCII character can spell a part of `name` in JSON.
 pub(crate) fn plain(name: &[u8]) -> bool {
     searchable(name) && name.is_ascii() && !name.contains(&b'/')

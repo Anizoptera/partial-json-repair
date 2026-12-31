@@ -8,12 +8,14 @@
 //! The state between two values is the cursor and what may stand alone next. Within a value it is
 //! the reader itself, so a paused read goes on where it stopped and reads nothing twice.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+#[cfg(feature = "select")]
+use alloc::sync::Arc;
+use alloc::{boxed::Box, vec::Vec};
 
 #[cfg(feature = "select")]
 use super::recover::{Handed, Picking};
 use super::{
-    Doc, Kind, Unfinished,
+    Doc, DocHandle, Kind, Unfinished,
     recover::{ClosersAhead, End, Expected, Growing, Log, Look, Recovered, Recovery, Shown, Text},
 };
 use crate::{
@@ -61,9 +63,18 @@ impl RootPlace {
             extent: root.extent.clone(),
             index: root.log.index,
             #[cfg(feature = "select")]
-            values: root.log.values.clone(),
+            values: root.log.values().cloned(),
             #[cfg(feature = "select")]
             undamaged: false,
+        }
+    }
+
+    /// A view after each token tells this anew, so the list it told before is written over.
+    #[cfg(feature = "select")]
+    fn values_stand(&mut self, values: Option<&Vec<(usize, usize)>>) {
+        match values {
+            Some(values) => self.values.get_or_insert_default().clone_from(values),
+            None => self.values = None,
         }
     }
 }
@@ -263,6 +274,15 @@ impl<'t, 'p> Roots<'t, 'p> {
             (self.at, self.read) = (at, read);
             (self.next, self.line_break) = (Some(at), false);
         }
+    }
+
+    /// Starts at `line`, which begins a value that others stand before, as the reader of the last of them
+    /// would come there.
+    #[cfg(feature = "std")]
+    pub(crate) fn send_to(&mut self, line: usize) {
+        // What stands at the start of the text belongs to its first value.
+        self.between.clear();
+        self.go_on(line - 1, 1);
     }
 
     /// Reads on over `text`, which holds the text read so far where it stood. In place, unlike
@@ -555,7 +575,7 @@ impl<'t, 'p> Roots<'t, 'p> {
     pub(crate) fn lengthen(
         &mut self,
         text: &[u8],
-        doc: &mut Arc<Doc>,
+        doc: &mut DocHandle,
         pending: &mut usize,
     ) -> bool {
         let Some(reading) = &mut self.reading else {
@@ -581,7 +601,7 @@ impl<'t, 'p> Roots<'t, 'p> {
     /// See [`Recovery::hand_over`]. A value that is undamaged and follows the one before it directly is
     /// one [`Self::next_begins`] would have found: `Growing` may end it.
     /// `acted`: the settings leave out or move a part of it (`Recovery::hand_over_acted`).
-    pub(crate) fn hand_over(&mut self, doc: &mut Arc<Doc>, acted: bool) -> Option<Growing> {
+    pub(crate) fn hand_over(&mut self, doc: &mut DocHandle, acted: bool) -> Option<Growing> {
         let around = self.left.is_some() || self.fence.is_some() || self.done || self.prose;
         let placed = !around && self.between.is_empty();
         let reading = self.reading.as_mut()?;
@@ -590,7 +610,7 @@ impl<'t, 'p> Roots<'t, 'p> {
         }
         let mut growing = if acted {
             let (growing, shown) = reading.reader.hand_over_acted()?;
-            *doc = Arc::new(shown);
+            *doc = crate::yy::DocHandle::new(shown);
             growing
         } else {
             reading.reader.hand_over(doc)?
@@ -608,7 +628,7 @@ impl<'t, 'p> Roots<'t, 'p> {
     }
 
     /// See [`Recovery::take_back`].
-    pub(crate) fn take_back(&mut self, doc: &Arc<Doc>, growing: Growing) {
+    pub(crate) fn take_back(&mut self, doc: &DocHandle, growing: Growing) {
         if let Some(reading) = &mut self.reading {
             reading.reader.take_back(doc, growing);
         }
@@ -620,7 +640,7 @@ impl<'t, 'p> Roots<'t, 'p> {
     fn place_shown(&self, shown: &mut Shown, place: &mut RootPlace) {
         let options = self.options;
         if options.skips_nothing() && !shown.doc.meets_key_policy(options) {
-            place.values.clone_from(&shown.log.values);
+            place.values_stand(shown.log.values());
             return;
         }
         let mut doc = Doc::clone(&shown.doc);
@@ -629,7 +649,7 @@ impl<'t, 'p> Roots<'t, 'p> {
             shown.log.values_moved(settled.moved());
             doc.vals = settled.vals;
         }
-        place.values.clone_from(&shown.log.values);
+        place.values_stand(shown.log.values());
         options.place_unskipped(&doc, self.json, place);
     }
 
@@ -674,11 +694,42 @@ impl<'t, 'p> Roots<'t, 'p> {
 
     /// Lets the read go on for `bytes` more.
     pub(crate) fn allow(&mut self, bytes: usize) {
+        self.reach = self.allowed().saturating_add(bytes);
+    }
+
+    /// Up to where a read may go already.
+    fn allowed(&self) -> usize {
         let at = self
             .reading
             .as_ref()
             .map_or(self.at, |reading| reading.start + reading.reader.passed());
-        self.reach = self.reach.max(at).saturating_add(bytes);
+        self.reach.max(at)
+    }
+
+    /// How much to [`Self::allow`] so that the read goes as far as `to`.
+    #[cfg(feature = "std")]
+    pub(crate) fn short_of(&self, to: usize) -> usize {
+        to.saturating_sub(self.allowed())
+    }
+
+    /// Whether a reader sent to `line` ([`Self::send_to`]) reads what this one would from there on: this
+    /// one arrived there behind a value, and nothing it met before bears on what comes. What the caller counts over all values is not asked for.
+    #[cfg(feature = "std")]
+    pub(crate) fn rests_at(&self, line: usize) -> bool {
+        let settled = self.read > 0
+            && !(self.done || self.prose)
+            && self.between.is_empty()
+            && self.fence.is_none();
+        settled
+            && match &self.reading {
+                None => {
+                    let between = self.json.get(self.at..line);
+                    self.follows_a_value()
+                        && between.is_some_and(|b| b.iter().all(u8::is_ascii_whitespace))
+                }
+                // It began to read there, as the other one will.
+                Some(reading) => reading.start == line && reading.alone,
+            }
     }
 
     /// Whether another reader may take the next line: this one stands neither in a value nor behind

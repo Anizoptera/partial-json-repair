@@ -25,7 +25,9 @@ use crate::{
         roots::{Later, Roots, Step},
     },
 };
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
+#[cfg(feature = "select")]
+use alloc::sync::Arc;
+use alloc::{boxed::Box, vec::Vec};
 use core::{ops::Range, task::Poll};
 
 type Outcome<'a, T, F = AzaJsonParseFailure<'a>> = AzaJsonOutcome<'a, T, F>;
@@ -260,6 +262,15 @@ impl Decoded {
 
 impl<'a> CallText<'a> {
     pub(super) fn of(input: AzaJsonInput<'a>, options: &AzaJsonParser) -> Self {
+        Self::checked_by(input, options, partial_json_repair_kernels::utf8_text)
+    }
+
+    /// `utf8`: what tells whether bytes are text.
+    pub(super) fn checked_by(
+        input: AzaJsonInput<'a>,
+        options: &AzaJsonParser,
+        utf8: impl FnOnce(&'a [u8]) -> Option<&'a str>,
+    ) -> Self {
         let bytes = match WholeText::of(input) {
             Ok(whole) => return Self::Given(whole),
             Err(bytes) => bytes,
@@ -276,9 +287,7 @@ impl<'a> CallText<'a> {
             };
             return Self::Decoded(Box::new(decoded), input);
         }
-        if let Some(Ok(whole)) = partial_json_repair_kernels::utf8_text(bytes)
-            .map(|text| WholeText::of(AzaJsonInput::Text(text)))
-        {
+        if let Some(Ok(whole)) = utf8(bytes).map(|text| WholeText::of(AzaJsonInput::Text(text))) {
             return Self::Given(whole);
         }
         Self::Decoded(Box::new(Decoded::malformed(bytes, counts)), input)
@@ -639,9 +648,8 @@ fn own_cancelled(cancelled: AzaJsonCancelled<'_>) -> AzaJsonCancelled<'static> {
 /// value out), and a caller who stops early had up to one batch read ahead.
 #[derive(Default)]
 struct CleanLines {
-    batch: Option<Arc<crate::yy::Doc>>,
-    /// The values not handed over yet: their place in the batch, their start and end.
-    waiting: VecDeque<(usize, usize, usize)>,
+    /// The values not handed over yet.
+    waiting: crate::yy::Batch,
     /// How many values to read one by one before trying a batch again: each batch that gets no line
     /// doubles it.
     wait: u32,
@@ -734,7 +742,7 @@ impl CleanLines {
     fn keep_suiting(
         &mut self,
         options: &AzaJsonParser,
-        batch: &crate::yy::Doc,
+        (batch, lines): (&crate::yy::Doc, &mut Vec<crate::yy::Line>),
         (text, used): (&[u8], usize),
         (mut lacking, cleaned): (bool, bool),
     ) -> usize {
@@ -750,7 +758,7 @@ impl CleanLines {
             || cleaned && options.diagnostics.reporting()
         {
             self.shrunk = 8;
-            self.waiting.clear();
+            lines.clear();
             return 0;
         }
         let presses = |line: usize| self.pressed.is_some_and(|most| line >= most);
@@ -761,22 +769,19 @@ impl CleanLines {
         if !asks {
             return used;
         }
-        for at in 0..self.waiting.len() {
-            let (from, start, end) = self.waiting[at];
-            let to = self
-                .waiting
-                .get(at + 1)
-                .map_or(batch.values(), |line| line.0);
+        for at in 0..lines.len() {
+            let (from, start, end) = lines[at];
+            let to = lines.get(at + 1).map_or(batch.values(), |line| line.0);
             let passes = batch.passes_root_filter_at(from, options);
             let told = !passes && lacking && batch.kind(from) == crate::yy::Kind::Object;
             if told || presses(end - start) || !Self::suits(options, batch, (from, to)) {
                 self.shrunk = 8;
-                self.waiting.truncate(at);
-                return self.waiting.back().map_or(0, |line| line.2);
+                lines.truncate(at);
+                return lines.last().map_or(0, |line| line.2);
             }
             lacking &= !passes;
             if !passes {
-                self.waiting[at].0 = Self::DROPPED;
+                lines[at].0 = Self::DROPPED;
             }
         }
         self.shrunk = self.shrunk.saturating_sub(3);
@@ -790,11 +795,15 @@ impl CleanLines {
     /// Takes what the caller skips out of every line, as [`AzaJsonParser::skipped`] does for one value.
     /// Behind the root filter, which asks for keys the caller may skip.
     #[cfg(feature = "select")]
-    fn drop_skipped(&mut self, options: &AzaJsonParser, batch: &mut crate::yy::Doc) {
+    fn drop_skipped(
+        options: &AzaJsonParser,
+        batch: &mut crate::yy::Doc,
+        lines: &mut [crate::yy::Line],
+    ) {
         let Some(leaves) = options.leaves() else {
             return;
         };
-        let roots = self.waiting.iter_mut().map(|line| &mut line.0);
+        let roots = lines.iter_mut().map(|line| &mut line.0);
         let mut roots = roots.filter(|root| **root != Self::DROPPED);
         leaves.drop_in(batch, &mut roots, None);
     }
@@ -806,7 +815,7 @@ impl CleanLines {
         roots: &mut Roots<'_, '_>,
         options: &AzaJsonParser,
         answered: bool,
-    ) -> Option<(Arc<crate::yy::Doc>, usize, Range<usize>)> {
+    ) -> Option<(crate::yy::DocHandle, usize, Range<usize>)> {
         // More than once only where a root filter turned down all of a batch.
         loop {
             if let Some(line) = self.waiting() {
@@ -840,6 +849,7 @@ impl CleanLines {
                 Some(b'{' | b'[' | b'"' | b'0'..=b'9') if text[to - 1] == b'\n' => Behind::Value,
                 None if !roots.open => Behind::Nothing,
                 None => Behind::Arrives,
+                _ if text[to..].trim_ascii_start().starts_with(b",") => Behind::Comma,
                 _ => Behind::Unknown,
             };
             let lacking = !answered && roots.lacking.is_none();
@@ -895,6 +905,9 @@ impl CleanLines {
         (from, lacking): (usize, bool),
         whole: Option<&[u8]>,
     ) -> (bool, usize) {
+        // Taken out, so that what is asked of the lines can change the rest of what is known.
+        let mut waiting = core::mem::take(&mut self.waiting);
+        let read = waiting.begin();
         #[cfg_attr(
             not(feature = "safe-text"),
             expect(unused_mut, reason = "nothing is cleaned")
@@ -907,7 +920,7 @@ impl CleanLines {
             if let Some(damaged) = &mut damaged {
                 damaged.known.lines_begin();
             }
-            crate::yy::read_lines(text, lines, &mut self.waiting, left, damaged)
+            crate::yy::read_lines(text, lines, read, left, damaged)
         };
         // Before any setting reads a key.
         #[cfg(feature = "safe-text")]
@@ -916,24 +929,22 @@ impl CleanLines {
         #[cfg(not(feature = "safe-text"))]
         let cleaned = false;
         let used = batch.as_ref().map_or(used, |batch| {
-            self.keep_suiting(options, batch, (text, used), (lacking, cleaned))
+            self.keep_suiting(
+                options,
+                (batch, &mut *read),
+                (text, used),
+                (lacking, cleaned),
+            )
         });
-        #[cfg_attr(
-            not(feature = "select"),
-            expect(unused_mut, reason = "nothing is skipped")
-        )]
-        let Some(mut batch) = batch.filter(|_| !self.waiting.is_empty()) else {
-            return (false, used);
-        };
-        if from > 0 {
-            for (_, start, end) in &mut self.waiting {
-                (*start, *end) = (*start + from, *end + from);
-            }
+        let batch = batch.filter(|_| !read.is_empty());
+        let any = batch.is_some();
+        if let Some(mut batch) = batch {
+            #[cfg(feature = "select")]
+            Self::drop_skipped(options, &mut batch, read);
+            waiting.finish(batch, from);
         }
-        #[cfg(feature = "select")]
-        self.drop_skipped(options, &mut batch);
-        self.batch = Some(crate::yy::shared(batch));
-        (true, used)
+        self.waiting = waiting;
+        (any, used)
     }
 
     /// [`EveryValue::take_batch`], where `read` values of the input are read, these among them.
@@ -946,32 +957,23 @@ impl CleanLines {
         if self.waiting.is_empty() || options.diagnostics.reporting() {
             return None;
         }
-        self.batch = None;
-        let waiting = core::mem::take(&mut self.waiting);
-        let first = read - waiting.len();
-        let numbered = waiting.into_iter().enumerate();
+        let first = read - self.waiting.len();
+        let numbered = self.waiting.take_places().enumerate();
         let rest = numbered
-            .filter(|(_, line)| line.0 != Self::DROPPED)
-            .map(move |(nth, line)| (line.0, first + nth));
+            .filter(|&(_, root)| root != Self::DROPPED)
+            .map(move |(nth, root)| (root, first + nth));
         Some((first - 1, rest))
     }
 
     /// The next value of the batch read last.
     #[inline]
-    fn waiting(&mut self) -> Option<(Arc<crate::yy::Doc>, usize, Range<usize>)> {
-        let (root, start, end) = loop {
-            let line = self.waiting.pop_front()?;
-            if line.0 != Self::DROPPED {
-                break line;
+    fn waiting(&mut self) -> Option<(crate::yy::DocHandle, usize, Range<usize>)> {
+        loop {
+            let line = self.waiting.next()?;
+            if line.1 != Self::DROPPED {
+                return Some(line);
             }
-        };
-        // The last value takes the batch along, so its buffers are free for the next one.
-        let batch = if self.waiting.is_empty() {
-            self.batch.take()
-        } else {
-            self.batch.clone()
-        };
-        Some((batch?, root, start..end))
+        }
     }
 }
 
@@ -979,31 +981,57 @@ impl CleanLines {
 /// own for each line, moved through the queue of what waits, cost twice what reading the line does.
 #[derive(Default)]
 pub(crate) struct Run {
-    batch: Option<Arc<crate::yy::Doc>>,
-    waiting: VecDeque<(usize, usize, usize)>,
-    /// The one handed out last.
-    last: Option<usize>,
+    waiting: crate::yy::Batch,
     told: Option<Box<Told>>,
 }
 
 /// What a caller asked to be told of each value of a run besides the value.
 struct Told {
-    /// Where they stand, found while the text is held.
-    spans: VecDeque<crate::AzaJsonSpan>,
+    places: Places,
+}
+
+/// Where the values of a run stand, found while the text is held.
+enum Places {
+    Unasked,
+    Spans(alloc::vec::IntoIter<crate::AzaJsonSpan>),
+    /// For the reader of typed records, which tells of each only where it ends: a span is an allocation
+    /// for each value, twice what the rest of a short record costs.
+    Ends {
+        left: alloc::vec::IntoIter<usize>,
+        last: usize,
+    },
 }
 
 impl Told {
     #[cold]
-    fn of(lines: &CleanLines, options: &AzaJsonParser, whole: WholeText<'_>) -> Self {
-        let extents = lines.waiting.iter().filter(|_| options.locations);
-        Self {
-            spans: extents.map(|line| whole.span(line.1..line.2)).collect(),
-        }
+    fn of(
+        lines: &CleanLines,
+        options: &AzaJsonParser,
+        whole: WholeText<'_>,
+        records: bool,
+    ) -> Self {
+        let extents = lines.waiting.extents();
+        let places = if !options.locations {
+            Places::Unasked
+        } else if records {
+            let ends = extents.map(|extent| whole.span(extent.end..extent.end).end.offset);
+            Places::Ends {
+                left: ends.collect::<Vec<_>>().into_iter(),
+                last: 0,
+            }
+        } else {
+            let spans = extents.map(|extent| whole.span(extent));
+            Places::Spans(spans.collect::<Vec<_>>().into_iter())
+        };
+        Self { places }
     }
 
-    #[cold]
     fn tell<T>(&mut self, options: &AzaJsonParser, item: &mut AzaJsonSuccess<'static, T>) {
-        item.span = self.spans.pop_front().map(Box::new);
+        match &mut self.places {
+            Places::Unasked => {}
+            Places::Spans(spans) => item.span = spans.next().map(Box::new),
+            Places::Ends { left, last } => *last = left.next().unwrap_or(*last),
+        }
         item.diagnostics = options.clean_report();
     }
 }
@@ -1019,16 +1047,31 @@ impl Run {
         self.waiting.is_empty()
     }
 
-    fn take_from(&mut self, lines: &mut CleanLines, options: &AzaJsonParser, whole: WholeText<'_>) {
+    /// `records`: see [`Self::last_end`].
+    fn take_from(
+        &mut self,
+        lines: &mut CleanLines,
+        options: &AzaJsonParser,
+        whole: WholeText<'_>,
+        records: bool,
+    ) {
         let tells = options.locations || options.diagnostics.reporting();
-        self.told = tells.then(|| Box::new(Told::of(lines, options, whole)));
-        (self.batch, self.last) = (lines.batch.take(), None);
+        self.told = tells.then(|| Box::new(Told::of(lines, options, whole, records)));
         core::mem::swap(&mut self.waiting, &mut lines.waiting);
+    }
+
+    /// Where the value handed out last ends, in the caller's units. Only the reader of typed records asks.
+    #[cfg(all(feature = "serde", feature = "std"))]
+    pub(crate) fn last_end(&self) -> Option<usize> {
+        match &self.told.as_ref()?.places {
+            Places::Ends { last, .. } => Some(*last),
+            Places::Unasked | Places::Spans(_) => None,
+        }
     }
 
     /// The value handed out last, while others wait.
     pub(crate) fn last(&self, options: &AzaJsonParser) -> Option<AzaJsonDocument<'static>> {
-        let (batch, root) = (self.batch.clone()?, self.last?);
+        let (batch, root) = self.waiting.last()?;
         Some(clean_value(options, batch, root).value)
     }
 
@@ -1038,34 +1081,24 @@ impl Run {
         &mut self,
         options: &AzaJsonParser,
     ) -> Option<Outcome<'static, AzaJsonDocument<'static>>> {
-        if let Some(told) = self.told.take() {
-            return self.next_told(options, told);
+        if self.told.is_some() {
+            return self.next_told(options);
         }
-        let (root, ..) = self.waiting.pop_front()?;
-        self.last = Some(root);
-        // The last one takes the batch along, so its buffers are free for the next.
-        let batch = if self.waiting.is_empty() {
-            self.batch.take()
-        } else {
-            self.batch.clone()
-        };
-        Some(Ok(clean_value(options, batch?, root)))
+        let (batch, root, _) = self.waiting.next()?;
+        Some(Ok(clean_value(options, batch, root)))
     }
 
-    /// [`Self::next`] for a caller who is told more of each value than the value.
-    #[cold]
+    /// [`Self::next`] for a caller who is told more of each value than the value. Out of line, since what is
+    /// added to an item afterwards has the plain one built in memory too and copied from there.
     #[inline(never)]
     fn next_told(
         &mut self,
         options: &AzaJsonParser,
-        mut told: Box<Told>,
     ) -> Option<Outcome<'static, AzaJsonDocument<'static>>> {
-        let mut item = self.next(options)?;
-        if let Ok(success) = &mut item {
-            told.tell(options, success);
-        }
-        self.told = Some(told);
-        Some(item)
+        let (batch, root, _) = self.waiting.next()?;
+        let mut item = clean_value(options, batch, root);
+        self.told.as_mut()?.tell(options, &mut item);
+        Some(Ok(item))
     }
 }
 
@@ -1073,7 +1106,7 @@ impl Run {
 #[inline]
 fn clean_value(
     options: &AzaJsonParser,
-    doc: Arc<crate::yy::Doc>,
+    doc: crate::yy::DocHandle,
     root: usize,
 ) -> AzaJsonSuccess<'static, AzaJsonDocument<'static>> {
     AzaJsonSuccess {
@@ -1091,7 +1124,7 @@ fn clean_value(
 fn told_line<'a>(
     options: &AzaJsonParser,
     whole: &WholeText<'a>,
-    (doc, root, extent): (Arc<crate::yy::Doc>, usize, Range<usize>),
+    (doc, root, extent): (crate::yy::DocHandle, usize, Range<usize>),
 ) -> Outcome<'a, AzaJsonDocument<'a>> {
     Ok(AzaJsonSuccess {
         span: options.locations.then(|| Box::new(whole.span(extent))),
@@ -1109,23 +1142,76 @@ pub(super) struct EveryValue<'a, 'p> {
     /// Something was handed over. An input without a value answers so, else a caller could not tell
     /// it from one whose values are all read.
     answered: bool,
+    /// Of a value read among many lines nothing is told but the value, and none is left out.
+    plain: bool,
     /// Where the line of an error was counted to last: counted from the start for each, a file of
     /// refused lines costs its square.
     reached: Option<Reached>,
 }
 
 impl<'a, 'p> EveryValue<'a, 'p> {
-    /// `None` for options another reader serves.
     pub(super) fn new(options: &'p AzaJsonParser, input: AzaJsonInput<'a>) -> Self {
-        let text = CallText::of(input, options);
+        Self::over(options, CallText::of(input, options))
+    }
+
+    /// The values of a text that is decoded already.
+    pub(super) fn over(options: &'p AzaJsonParser, text: CallText<'a>) -> Self {
         Self {
             lines: CleanLines::serve(options, text.text()).then(|| CleanLines::starting(options)),
+            plain: Self::hands_plain(&text, options),
             roots: Some(Roots::new(text.text(), options).over(text.kept(), options)),
             text,
             options,
             answered: false,
             reached: None,
         }
+    }
+
+    /// The values from `line` on, whose first byte starts one that others stand before.
+    #[cfg(feature = "std")]
+    pub(super) fn starting_at(
+        options: &'p AzaJsonParser,
+        whole: WholeText<'a>,
+        line: usize,
+    ) -> Self {
+        let mut values = Self::over(options, CallText::Given(whole));
+        if let Some(roots) = values.roots.as_mut().filter(|_| line > 0) {
+            roots.send_to(line);
+            values.answered = true;
+        }
+        values
+    }
+
+    /// Whether the values left are those [`Self::starting_at`] reads from `line` on.
+    #[cfg(feature = "std")]
+    pub(super) fn rests_at(&self, line: usize) -> bool {
+        self.answered
+            && self
+                .roots
+                .as_ref()
+                .is_some_and(|roots| roots.rests_at(line))
+    }
+
+    /// Whether the value read last ends behind `line`.
+    #[cfg(feature = "std")]
+    pub(super) fn is_past(&self, line: usize) -> bool {
+        self.roots.as_ref().is_some_and(|roots| roots.at() > line)
+    }
+
+    /// [`Self::step`] as far as `to`, or to the end of the text.
+    #[cfg(feature = "std")]
+    pub(super) fn step_to(
+        &mut self,
+        to: Option<usize>,
+    ) -> Poll<Option<Outcome<'a, AzaJsonDocument<'a>>>> {
+        let left = |to| self.roots.as_ref().map_or(0, |roots| roots.short_of(to));
+        self.read_on(to.map_or(usize::MAX, left))
+    }
+
+    /// See [`Self::plain`].
+    fn hands_plain(text: &CallText<'_>, options: &AzaJsonParser) -> bool {
+        let tells = options.locations || options.diagnostics.reporting();
+        matches!(text, CallText::Given(_)) && !tells && !options.filters_roots()
     }
 
     /// The text, and where the value handed over last stands in it. A value read among many lines
@@ -1161,14 +1247,33 @@ impl<'a, 'p> EveryValue<'a, 'p> {
     /// item anew, which is why a caller's loop asks here first.
     #[inline]
     pub(super) fn already_read(&mut self) -> Option<Outcome<'a, AzaJsonDocument<'a>>> {
-        let CallText::Given(whole) = &self.text else {
-            return None;
-        };
-        let line = self.lines.as_mut()?.waiting()?;
-        if self.options.locations || self.options.diagnostics.reporting() {
-            return Some(told_line(self.options, whole, line));
+        let (doc, root, extent) = self.lines.as_mut()?.waiting.next()?;
+        if !self.plain {
+            return self.already_told((doc, root, extent));
         }
-        Some(Ok(clean_value(self.options, line.0, line.1)))
+        Some(Ok(clean_value(self.options, doc, root)))
+    }
+
+    /// [`Self::already_read`] where the value is not all there is to hand over, or may not be.
+    #[cold]
+    #[inline(never)]
+    fn already_told(
+        &mut self,
+        mut line: (crate::yy::DocHandle, usize, Range<usize>),
+    ) -> Option<Outcome<'a, AzaJsonDocument<'a>>> {
+        if line.1 == CleanLines::DROPPED {
+            line = self.lines.as_mut()?.waiting()?;
+        }
+        match &self.text {
+            CallText::Given(whole) => Some(told_line(self.options, whole, line)),
+            CallText::Decoded(text, input) => {
+                let told = told_line(self.options, &text.whole(*input), line);
+                Some(
+                    told.map(AzaJsonSuccess::into_owned)
+                        .map_err(|failed| Box::new(failed.into_owned())),
+                )
+            }
+        }
     }
 
     /// Out of line, so that a caller's loop holds only the hand-over of a value read already, and
@@ -1278,6 +1383,7 @@ impl PausedValues {
             None => CallText::of(input, options),
         };
         EveryValue {
+            plain: EveryValue::hands_plain(&text, options),
             roots: Some(self.roots.over(text.kept(), options)),
             text,
             options,
@@ -1829,7 +1935,10 @@ impl StreamValues {
         };
         lines.damaged.text_changed();
         lines.read(options, text, settings, None, (from, false), Some(bytes));
-        let read = (lines.waiting.len(), lines.waiting.back()?.2);
+        let read = (
+            lines.waiting.len(),
+            lines.waiting.extents().next_back()?.end,
+        );
         let whole = WholeText {
             text: Text {
                 bytes,
@@ -1839,7 +1948,7 @@ impl StreamValues {
             stream: Some(held),
             reached: None,
         };
-        run.take_from(lines, options, whole);
+        run.take_from(lines, options, whole, self.records);
         Some(read)
     }
 
@@ -2135,7 +2244,7 @@ impl StreamValues {
             None => {
                 // Only a changed document needs its own copy behind a retained snapshot.
                 arrived.value.change_yy(|doc| {
-                    Arc::make_mut(doc);
+                    doc.for_change();
                     true
                 });
                 arrived.value.yy_alone()?
@@ -2172,7 +2281,7 @@ impl StreamValues {
     ) -> Option<Arrival> {
         let mut doc = None;
         self.arrived.take()?.value.change_yy(|grown| {
-            doc = Some(Arc::clone(grown));
+            doc = Some(grown.clone());
             true
         });
         let Growing {
@@ -2182,7 +2291,7 @@ impl StreamValues {
         } = self.growing.take()?;
         let mut doc = doc?;
         if settles_last {
-            doc = Arc::new(Arc::unwrap_or_clone(doc).with_settings(options));
+            doc = crate::yy::DocHandle::new(doc.into_doc().with_settings(options));
         }
         let bytes = held.input.bytes_from(0).unwrap_or_default();
         let whole = WholeText {
@@ -2249,7 +2358,7 @@ impl StreamValues {
             return Took::Nothing;
         };
         // A caller who kept that view goes on with it as it was.
-        let Some(doc) = arrived.value.yy_alone() else {
+        let Some(doc) = arrived.value.yy_to_lengthen() else {
             return Took::Nothing;
         };
         let took = growing.push_text(new, text, doc);
@@ -2295,7 +2404,7 @@ impl StreamValues {
 
     /// The value that grows and what it holds since this was last asked. `None`: what is shown was read
     /// anew.
-    pub(crate) fn news(&mut self) -> Option<(&crate::yy::Doc, crate::stream::News<'_>)> {
+    pub(crate) fn news(&mut self) -> Option<(&crate::yy::SharedDoc, crate::stream::News<'_>)> {
         let doc = self.arrived.as_ref()?.value.yy_doc()?;
         Some((doc, self.growing.as_mut()?.news(doc)))
     }
@@ -2313,7 +2422,8 @@ impl StreamValues {
         };
         Some(AzaJsonCompletion {
             limited: arrived.completion.limited.clone(),
-            ..AzaJsonCompletion::of(Some(growing.cut(doc, held)))
+            cut: Some(Box::new(growing.cut(doc, held))),
+            unchecked_from: None,
         })
     }
 
@@ -2420,7 +2530,7 @@ impl StreamValues {
         if let (Some(mut growing), Some(mut arrived)) = (growing, self.arrived.take()) {
             arrived.value.change_yy(|doc| {
                 if growing.shows_suffix() {
-                    growing.hide_suffix(Arc::make_mut(doc));
+                    growing.hide_suffix(doc.for_change());
                 }
                 roots.take_back(doc, growing);
                 true
@@ -2495,7 +2605,7 @@ impl StreamValues {
                         .fill(text.bytes, &mut roots, options, answered)
                         .is_some()
                     {
-                        run.take_from(lines, options, whole);
+                        run.take_from(lines, options, whole, self.records);
                         self.answered = true;
                         break false;
                     }
@@ -2800,37 +2910,28 @@ impl Arrival {
     }
 }
 
-/// How many bytes at the end start a character the next ones may complete. Asked of each piece of a
-/// stream, and nearly every one ends in ASCII: a call for those was 2% of a live view fed 16 bytes at a time.
+/// How many bytes at the end start a character the next ones may complete: 0 where they stand complete or
+/// can never become one. Each piece of a stream asks this, whatever its language, and an answer by
+/// validation cost text beyond ASCII up to 5% of a live view fed 16 bytes at a time. The lead and the byte
+/// behind it decide alone.
 #[inline]
 pub(crate) fn split_character(bytes: &[u8]) -> usize {
-    match bytes.last() {
-        Some(0x80..) => split_beyond_ascii(bytes),
-        _ => 0,
-    }
-}
-
-#[inline(never)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "three bytes at most, and only the error tells cut from wrong"
-)]
-fn split_beyond_ascii(bytes: &[u8]) -> usize {
-    let tail = &bytes[bytes.len().saturating_sub(3)..];
-    let Some(lead) = tail.iter().rposition(|&b| b >= 0xC0) else {
-        return 0;
+    // Which bytes may follow a lead of three or four: not one that spells a shorter character again, a
+    // surrogate or a number past the last character.
+    let goes_on = |lead: u8, next: u8| match lead {
+        0xE0 => next >= 0xA0,
+        0xED => next < 0xA0,
+        0xF0 => next >= 0x90,
+        0xF4 => next < 0x90,
+        _ => true,
     };
-    let there = tail.len() - lead;
-    match (tail[lead], there) {
-        // All of it stands there, right or wrong.
-        (..0xE0, 2..) | (..0xF0, 3) => 0,
-        (0xC2..0xF5, 1) => 1,
-        // Most of these characters: any byte that goes on may follow the lead.
-        (0xE1..=0xEC | 0xEE | 0xEF, 2) if tail[lead + 1] >= 0x80 => 2,
-        _ => match core::str::from_utf8(&tail[lead..]) {
-            Err(error) if error.error_len().is_none() => there,
-            _ => 0,
-        },
+    match *bytes {
+        [.., 0xC2..=0xF4] => 1,
+        [.., lead @ 0xE0..=0xF4, next @ 0x80..=0xBF] => 2 * usize::from(goes_on(lead, next)),
+        [.., lead @ 0xF0..=0xF4, next @ 0x80..=0xBF, 0x80..=0xBF] => {
+            3 * usize::from(goes_on(lead, next))
+        }
+        _ => 0,
     }
 }
 
@@ -2922,7 +3023,7 @@ impl AzaJsonParser {
         log: &Log,
     ) -> AzaJsonCompletion {
         let mut completion = AzaJsonCompletion::of(cut);
-        let limited = log.limited.iter();
+        let limited = log.limited().iter();
         completion.limited = limited
             .map(|(kind, at, path)| crate::report::AzaJsonLimited {
                 kind: *kind,
@@ -2978,6 +3079,9 @@ impl AzaJsonParser {
     }
 
     /// `root` as the caller gets it: the value, or the failure a refusal in it makes.
+    // Behind a call of its own, the root and its log are copied in and out once more, which a
+    // document of a few bytes feels.
+    #[inline(always)]
     fn accepted_root<'a>(
         &self,
         whole: WholeText<'a>,
@@ -2995,7 +3099,7 @@ impl AzaJsonParser {
             ..
         } = root;
         let completion = Self::completion_of(whole, cut, &log);
-        if let Some((resource, at)) = log.limit {
+        if let Some((resource, at)) = log.limit() {
             let recovered = AzaJsonRecovery {
                 value: self.document(doc, &mut log),
                 completion,
@@ -3279,6 +3383,34 @@ impl Verb<'_, AzaJsonSpan> {
 mod tests {
     use super::*;
     use alloc::vec::Vec;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the validator says what is cut and what is wrong"
+    )]
+    fn a_split_character_is_one_more_bytes_can_complete() {
+        for lead in 0..=u8::MAX {
+            for next in 0..=u8::MAX {
+                for last in [
+                    0, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC2, 0xE1, 0xF0, 0xFF,
+                ] {
+                    let tail = [lead, next, last];
+                    for from in 0..3 {
+                        let tail = &tail[from..];
+                        let cut = (0..tail.len()).find(|&at| {
+                            tail[at] >= 0xC0
+                                && core::str::from_utf8(&tail[at..]).is_err_and(|error| {
+                                    error.valid_up_to() == 0 && error.error_len().is_none()
+                                })
+                        });
+                        let told = super::split_character(tail);
+                        assert_eq!(told, cut.map_or(0, |at| tail.len() - at), "{tail:x?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// Steps of any length give the answer of one read: a pause may fall into every token.
     #[test]

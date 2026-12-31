@@ -24,7 +24,11 @@ use core::fmt::{self, Display};
 
 use serde::ser::{self, Serialize};
 
+use crate::de::number::{ask, gives_digits};
 use crate::value::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonString};
+
+mod own;
+use own::{NumberToken, Tree};
 
 /// Newtype-struct name that marks a number's exact digits; see the module comment.
 const EXACT_TOKEN: &str = "$partial_json_repair::exact";
@@ -136,54 +140,28 @@ pub fn to_writer_pretty<W: std::io::Write, T: ?Sized + Serialize>(
         .map_err(|error| AzaJsonSerializeError(error.to_string()))
 }
 
-/// Appends `text` as a JSON string body plus its quotes. The body comes from the kernels crate's
-/// `escape_into` (sonic-rs's copy-then-find design, its doc has the reasons): the previous loop
-/// found runs with recovery's `string_stop`, which also stops on `'`, and appended each run
-/// through a capacity-checked `push_str`.
+/// Appends `text` as a JSON string.
 fn write_escaped(out: &mut String, text: &str) {
     crate::yy::escape::push_quoted(text, out);
 }
 
 /// Appends an integer's decimal digits without the formatting machinery.
 fn write_integer(out: &mut String, negative: bool, mut magnitude: u128) {
+    // Nearly every integer fits, and a division of a `u128` is a library call.
+    if let Ok(magnitude) = u64::try_from(magnitude) {
+        return partial_json_repair_kernels::push_integer(out, negative, magnitude);
+    }
     let mut digits = [0u8; 40];
     let mut at = digits.len();
-    // Every integer a parsed value holds fits u64; a u128 division is a library call per digit,
-    // so the u64 path writes two digits per step from a table, as itoa (sonic-rs, serde_json) does.
-    if let Ok(mut small) = u64::try_from(magnitude) {
-        const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
-            2021222324252627282930313233343536373839\
-            4041424344454647484950515253545556575859\
-            6061626364656667686970717273747576777879\
-            8081828384858687888990919293949596979899";
-        while small >= 100 {
-            let pair = (small % 100) as usize * 2;
-            small /= 100;
-            at -= 2;
-            digits[at..at + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
-        }
-        if small >= 10 {
-            let pair = small as usize * 2;
-            at -= 2;
-            digits[at..at + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
-        } else {
-            at -= 1;
-            digits[at] = b'0' + small as u8;
-        }
-        magnitude = 0;
-    }
-    while magnitude != 0 || at == digits.len() {
+    while magnitude != 0 {
         at -= 1;
         digits[at] = b'0' + (magnitude % 10) as u8;
         magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
     }
     if negative {
         out.push('-');
     }
-    // ASCII digits, so this never fails; one push instead of one per digit.
+    // ASCII digits, so this never fails.
     out.push_str(partial_json_repair_kernels::utf8_checked(&digits[at..]).unwrap_or_default());
 }
 
@@ -195,7 +173,9 @@ fn write_integer(out: &mut String, negative: bool, mut magnitude: u128) {
 /// `core::fmt`, which held about 80% of writing a float-heavy tree (`write-only:file/canada`
 /// switch-off B/A 0.20). zmij switches to exponent form outside about 1e-5..1e16, so only a
 /// value inside the JavaScript window that zmij spelled with an exponent is laid out again here.
-fn write_finite(out: &mut String, value: f64) {
+///
+/// An `f32` has a shortest spelling of its own: as a double, `0.1` would be `0.10000000149011612`.
+fn write_finite<F: zmij::Float + Into<f64> + Copy>(out: &mut String, value: F) {
     let mut buffer = zmij::Buffer::new();
     let text = buffer.format_finite(value);
     let Some(e) = text.find('e') else {
@@ -203,7 +183,7 @@ fn write_finite(out: &mut String, value: f64) {
         out.push_str(text);
         return;
     };
-    if !(1e-6..1e21).contains(&value.abs()) {
+    if !(1e-6..1e21).contains(&value.into().abs()) {
         // zmij's `1e+300` and `1.5e-7` are already the canonical exponent spelling.
         out.push_str(text);
         return;
@@ -241,11 +221,12 @@ fn write_finite(out: &mut String, value: f64) {
     }
 }
 
-fn write_double(out: &mut String, value: f64) {
-    if value == 0.0 && value.is_sign_negative() {
+fn write_double<F: zmij::Float + Into<f64> + Copy>(out: &mut String, value: F) {
+    let double: f64 = value.into();
+    if double == 0.0 && double.is_sign_negative() {
         // JavaScript's `String(-0)` is "0", which loses the sign.
         out.push_str("-0.0");
-    } else if value.is_finite() {
+    } else if double.is_finite() {
         write_finite(out, value);
     } else {
         // JSON has no spelling for them; serde_json writes `null` too.
@@ -363,7 +344,7 @@ impl<'w, 'o> ser::Serializer for &'w mut Writer<'o> {
         Ok(())
     }
     fn serialize_f32(self, v: f32) -> Result<(), Self::Error> {
-        write_double(self.out, v.into());
+        write_double(self.out, v);
         Ok(())
     }
     fn serialize_f64(self, v: f64) -> Result<(), Self::Error> {
@@ -418,20 +399,24 @@ impl<'w, 'o> ser::Serializer for &'w mut Writer<'o> {
         value: &T,
     ) -> Result<(), Self::Error> {
         // A number of a yy document: its source token, copied verbatim.
-        if name == NUMBER_TOKEN {
-            self.out.push_str(crate::yy::number_token_of(value));
+        if let Some(token) = own::number_token(value) {
+            self.out.push_str(token);
             return Ok(());
         }
         // A yy container: the whole subtree by one walk (`write_yy`).
-        if name == YY_TOKEN {
-            // `YY_TOKEN` is private to this module and only `YyNode` serializes under it, always
-            // with a `&YyTree`.
-            let tree = crate::yy::tree_of(value);
-            write_yy(self.out, self.pretty, tree.0, tree.1);
+        if let Some(&Tree(doc, at)) = own::tree(value) {
+            write_yy(self.out, self.pretty, doc, at);
             return Ok(());
         }
+        #[cfg(feature = "edit")]
+        if let Some(bytes) = own::room(value) {
+            self.out.reserve(bytes);
+        }
         self.raw = name == EXACT_TOKEN;
-        value.serialize(self)
+        let written = value.serialize(&mut *self);
+        // Whatever else stood under that name leaves the next string alone.
+        self.raw = false;
+        written
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
@@ -764,7 +749,6 @@ impl ser::Serializer for KeyWriter<'_> {
 /// Recursive per nesting level, as serde's model is; parsing bounds the depth (`max_depth`).
 impl Serialize for AzaJson<'_> {
     fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use ser::{SerializeMap, SerializeSeq};
         match self {
             Self::Null | Self::Undefined => serializer.serialize_unit(),
             Self::Bool(b) => serializer.serialize_bool(*b),
@@ -797,39 +781,17 @@ impl Serialize for AzaJson<'_> {
                 serializer.serialize_newtype_struct(EXACT_TOKEN, digits.as_ref())
             }
             Self::String(text) => serialize_text(text, serializer),
-            Self::Array(crate::value::AzaJsonArray(crate::document::view::Items::Yy(
-                doc,
-                node,
-                _,
-                _,
-            ))) => YyNode(doc, *node).serialize(serializer),
-            Self::Object(crate::value::AzaJsonObject(crate::document::view::Members::Yy(
-                doc,
-                node,
-                _,
-                _,
-            ))) => YyNode(doc, *node).serialize(serializer),
-            Self::Array(items) => {
-                let mut seq = serializer.serialize_seq(Some(items.len()))?;
-                for item in items.iter() {
-                    seq.serialize_element(&item)?;
-                }
-                seq.end()
-            }
-            Self::Object(object) => {
-                let mut map = serializer.serialize_map(Some(object.len()))?;
-                for (key, value) in object.members() {
-                    map.serialize_key(&Text(&key))?;
-                    map.serialize_value(&value)?;
-                }
-                map.end()
+            Self::Array(crate::value::AzaJsonArray(crate::document::view::Items(place)))
+            | Self::Object(crate::value::AzaJsonObject(crate::document::view::Members(place))) => {
+                let (doc, at, _) = place.open();
+                YyNode(doc, at).serialize(serializer)
             }
         }
     }
 }
 
 /// A value of a yy document, written from the document itself: a number as its source token
-/// ([`NUMBER_TOKEN`]), never parsed into a double and formatted again, which cost
+/// ([`NumberToken`]), never parsed into a double and formatted again, which cost
 /// `write-only:file/canada` half its instructions; a container by one preorder step per child. The
 /// value written is exact, and only the spelling may differ from a double's (`1.50` stays `1.50`).
 struct YyNode<'v>(&'v crate::yy::Doc, usize);
@@ -840,48 +802,36 @@ impl Serialize for YyNode<'_> {
         use crate::yy::Kind;
         let Self(doc, at) = *self;
         match doc.kind(at) {
-            Kind::Number => {
-                serializer.serialize_newtype_struct(NUMBER_TOKEN, &NumberToken(doc.number(at)))
-            }
+            Kind::Number => serializer.serialize_newtype_struct(OWN, &NumberToken(doc.number(at))),
             Kind::Str => match doc.text(at) {
                 Some(text) => serializer.serialize_str(text),
-                // A lone surrogate is written as our Document's strings are.
-                None => crate::document::view::yy_value(doc, at, crate::stored::Reads::default())
+                // A lone surrogate is written as `serialize_text` writes any.
+                None => crate::document::view::yy_scalar(doc, at, crate::stored::Reads::default())
                     .serialize(serializer),
             },
-            Kind::NonJson => {
-                crate::document::view::yy_value(doc, at, crate::stored::Reads::default())
+            // A double of a built value: written as any double is.
+            Kind::NonJson | Kind::Float => {
+                crate::document::view::yy_scalar(doc, at, crate::stored::Reads::default())
                     .serialize(serializer)
             }
             Kind::Uint => serializer.serialize_u64(doc.number_bits(at)),
             Kind::Int => serializer.serialize_i64(doc.number_bits(at) as i64),
-            Kind::Float => serializer.serialize_f64(f64::from_bits(doc.number_bits(at))),
             Kind::Null => serializer.serialize_unit(),
             Kind::False => serializer.serialize_bool(false),
             Kind::True => serializer.serialize_bool(true),
-            // Containers go to our writer whole (`YY_TOKEN`, `write_yy`); other serializers read
-            // `YyTree`'s per-value path.
-            Kind::Array | Kind::Object => {
-                serializer.serialize_newtype_struct(YY_TOKEN, &YyTree(doc, at))
-            }
+            // Our writer writes a container whole (`write_yy`); other serializers read `Tree`'s
+            // per-value path.
+            Kind::Array | Kind::Object => serializer.serialize_newtype_struct(OWN, &Tree(doc, at)),
         }
     }
 }
 
-/// A yy container as other serializers read it, one serde call per value; our writer never
-/// calls this (it catches [`YY_TOKEN`]).
-use crate::yy::{NumberToken, Tree as YyTree};
+/// The newtype name a value goes under that our writer writes from the document (`own`). Only that
+/// value's type says so; to every serializer the name means nothing.
+pub(crate) const OWN: &str = "$partial_json_repair::own";
 
-/// The newtype name a yy number is serialized under: our writer copies the token, every other
-/// serializer writes the number inside. Private to this file, so nothing else is ever serialized
-/// under it, which `yy::number_token_of` rests on.
-const NUMBER_TOKEN: &str = "$partial_json_repair::number-token";
-
-/// The newtype name a yy container is serialized under, so our writer writes the whole subtree
-/// by one walk of the document (yyjson's writer) instead of a serde call per value.
-const YY_TOKEN: &str = "$partial_json_repair::yy-tree";
-
-impl Serialize for YyTree<'_> {
+/// A yy container as other serializers read it, one serde call per value.
+impl Serialize for Tree<'_> {
     fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use crate::yy::Kind;
         use ser::{SerializeMap, SerializeSeq};
@@ -922,18 +872,18 @@ fn write_yy(out: &mut String, pretty: Option<usize>, doc: &crate::yy::Doc, root:
             raw: false,
         };
         // Our writer never fails.
-        let _ = match doc.text(at) {
-            None if doc.kind(at) == crate::yy::Kind::Str => serialize_text(
+        let _ = match doc.kind(at) == crate::yy::Kind::Str && doc.lone_surrogate(at) {
+            true => serialize_text(
                 &AzaJsonString::Wtf8(alloc::borrow::Cow::Borrowed(doc.bytes(at))),
                 &mut writer,
             ),
-            _ => YyNode(doc, at).serialize(&mut writer),
+            false => YyNode(doc, at).serialize(&mut writer),
         };
     });
 }
 
-/// What a serializer other than our writer gets for a yy number: the number our Document holds
-/// for that token (`number::proven`), so `serde_json` and others write a number, never a string.
+/// What a serializer other than our writer gets for a yy number: the number that token
+/// stands for (`number::proven`), so `serde_json` and others write a number, never a string.
 impl Serialize for NumberToken<'_> {
     fn serialize<S: ser::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         AzaJson::Number(crate::number::proven(self.0)).serialize(serializer)
@@ -1085,7 +1035,12 @@ impl<'b> ser::Serializer for &'b mut Build {
         self.integer(false, v)
     }
     fn serialize_f32(self, v: f32) -> Result<(), Self::Error> {
-        self.serialize_f64(v.into())
+        // The double of its shortest text, as reading what our writer writes gives it.
+        let shortest = v
+            .is_finite()
+            .then(|| zmij::Buffer::new().format_finite(v).parse().ok())
+            .flatten();
+        self.serialize_f64(shortest.unwrap_or_else(|| v.into()))
     }
     fn serialize_f64(self, v: f64) -> Result<(), Self::Error> {
         self.leaf(AzaJson::Number(AzaJsonNumber::Double(v)))
@@ -1134,7 +1089,9 @@ impl<'b> ser::Serializer for &'b mut Build {
         value: &T,
     ) -> Result<(), Self::Error> {
         self.raw = name == EXACT_TOKEN;
-        value.serialize(self)
+        let written = value.serialize(&mut *self);
+        self.raw = false;
+        written
     }
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
         self,
@@ -1325,7 +1282,8 @@ impl<'de> serde::Deserialize<'de> for AzaJsonDocument<'static> {
             builder: crate::AzaJsonBuilder::default(),
             raw: false,
         };
-        deserializer.deserialize_any(Visit(&mut build))?;
+        let digits = gives_digits::<D::Error>();
+        ask(deserializer, Visit(&mut build, digits))?;
         build
             .builder
             .finish()
@@ -1333,13 +1291,14 @@ impl<'de> serde::Deserialize<'de> for AzaJsonDocument<'static> {
     }
 }
 
-/// One value, written into the shared builder; a seed so nested values reach the same builder.
-struct Visit<'b>(&'b mut Build);
+/// One value, written into the shared builder; a seed so nested values reach the same builder. The
+/// flag: the bytes met here are a number's digits (`de::number::ask`).
+struct Visit<'b>(&'b mut Build, bool);
 
 impl<'de> serde::de::DeserializeSeed<'de> for Visit<'_> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
+        ask(deserializer, self)
     }
 }
 
@@ -1402,18 +1361,35 @@ impl<'de> serde::de::Visitor<'de> for Visit<'_> {
         self.visit_unit()
     }
     fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        ask(deserializer, self)
+    }
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<(), D::Error> {
         deserializer.deserialize_any(self)
+    }
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<(), E> {
+        match partial_json_repair_kernels::utf8_text(v) {
+            Some(digits) if self.1 => forward((self.0).leaf(AzaJson::Number(
+                AzaJsonNumber::Exact(String::from(digits).into()),
+            ))),
+            _ => Err(E::invalid_type(serde::de::Unexpected::Bytes(v), &self)),
+        }
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         self.0.builder.open_array();
-        while seq.next_element_seed(Visit(&mut *self.0))?.is_some() {}
+        while seq
+            .next_element_seed(Visit(&mut *self.0, self.1))?
+            .is_some()
+        {}
         self.0.builder.close();
         Ok(())
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         self.0.builder.open_object();
         while map.next_key_seed(VisitKey(&mut *self.0))?.is_some() {
-            map.next_value_seed(Visit(&mut *self.0))?;
+            map.next_value_seed(Visit(&mut *self.0, self.1))?;
         }
         self.0.builder.close();
         Ok(())
@@ -1549,6 +1525,62 @@ mod document_write_tests {
                 crate::to_string_pretty(&recovered.root()).unwrap(),
                 "{input}"
             );
+        }
+    }
+
+    /// The text of a small value of a large document takes the room of that value: a caller who keeps
+    /// one string for each record otherwise keeps the size of the document with every one.
+    #[test]
+    fn a_small_value_of_a_large_document_is_written_into_small_room() {
+        use alloc::{format, string::String, vec::Vec};
+        let records = [
+            r#"{"id":7,"tags":["a\nb","é"],"at":{"x":1.50}}"#,
+            "[[[[]]],{},null,true,[false]]",
+            r#"[true,[{"k":null},"end"],false]"#,
+        ];
+        let wide = "x".repeat(100_000);
+        let input = format!(r#"["{wide}",{},"{wide}"]"#, records.join(","));
+        for recovered in [false, true] {
+            crate::parse::YY_OFF.with(|off| off.set(recovered));
+            let read = AzaJsonParser::default()
+                .parse(&*input)
+                .expect("clean")
+                .value;
+            crate::parse::YY_OFF.with(|off| off.set(false));
+            let root = read.root();
+            let texts: Vec<String> = (1..=records.len())
+                .map(|at| crate::to_string(&root.item(at).expect("a record")).expect("writes"))
+                .collect();
+            assert_eq!(texts, records);
+            for text in &texts {
+                assert!(text.capacity() < 1000, "{} for {text}", text.capacity());
+            }
+        }
+    }
+
+    /// A long text with a few escapes, as a model answers with, takes about its own length: each byte
+    /// may take six, and room for that was kept with every text.
+    #[test]
+    fn a_long_text_with_few_escapes_is_written_into_its_own_room() {
+        let text = "a line of an answer\n".repeat(1000);
+        let alone = crate::to_string(&text).expect("writes");
+        let read = AzaJsonParser::default()
+            .parse(&*alone)
+            .expect("clean")
+            .value;
+        let whole = crate::to_string(&read.root()).expect("writes");
+        let member = alloc::format!("[1,{{\"a\":{alone}}}]");
+        let list = AzaJsonParser::default()
+            .parse(&*member)
+            .expect("clean")
+            .value;
+        let record = crate::to_string(&list.root().item(1).expect("a record")).expect("writes");
+        assert_eq!(alone, serde_json::to_string(&text).unwrap());
+        assert_eq!(whole, alone);
+        assert_eq!(member, alloc::format!("[1,{record}]"));
+        for written in [&alone, &whole, &record] {
+            let room = written.capacity();
+            assert!(room <= 2 * written.len(), "{room} for {}", written.len());
         }
     }
 }

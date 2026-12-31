@@ -1548,7 +1548,7 @@ impl HeldText {
     }
 
     /// See [`StreamValues::news`].
-    pub(super) fn news(&mut self) -> Option<(&crate::yy::Doc, super::News<'_>)> {
+    pub(super) fn news(&mut self) -> Option<(&crate::yy::SharedDoc, super::News<'_>)> {
         self.values.news()
     }
 
@@ -2283,6 +2283,12 @@ impl HeldText {
         // Behind a record in doubt what is queued may be an error, which can end the stream.
         let clean = self.record.stands.then(|| self.queued.pop_front());
         clean.flatten()?.item
+    }
+
+    /// See [`Run::last_end`].
+    #[cfg(all(feature = "serde", feature = "std"))]
+    pub(super) fn last_end(&self) -> Option<usize> {
+        self.run.last_end()
     }
 
     /// The one handed out last, while more of its run wait.
@@ -5723,7 +5729,7 @@ mod tests {
             Ok(success) => alloc::format!(
                 "{} {:?}",
                 canonical_of(&success.value),
-                success.completion.map(|c| (c.cut, c.limited.len()))
+                success.completion.map(|c| (c.cut.clone(), c.limited.len()))
             ),
             Err(failed) => alloc::format!("{:?}", failed.failure),
         };
@@ -5871,7 +5877,7 @@ mod tests {
             items.extend(stream.end());
             assert_eq!(items.len(), 1, "{open}");
             let item = items.remove(0).expect("a value");
-            let limited = item.completion.expect("completion").limited;
+            let limited = &item.completion.as_ref().expect("completion").limited;
             assert_eq!(limited.len(), 1, "{open}");
             assert_eq!(limited[0].kind, crate::AzaJsonRepairKind::RetainedCut);
         }

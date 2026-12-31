@@ -172,6 +172,8 @@ pub(crate) struct Growing {
     unfinished: Option<Pending>,
     /// The last string that began.
     string: Quoted,
+    /// Kept from piece to piece: a reader that knew nothing would guess anew at each.
+    blocks_from: super::super::BlocksFrom,
     /// So many bytes behind it, held too, begin a character whose end has not come. Only between
     /// [`Self::push_text`] and [`Self::give_back`].
     begun: usize,
@@ -539,6 +541,7 @@ impl Growing {
             next: Next::First,
             unfinished: None,
             string: Quoted::behind(0, b'"', false),
+            blocks_from: super::super::BlocksFrom::default(),
             begun: 0,
             open,
             key: None,
@@ -548,7 +551,7 @@ impl Growing {
             asked: asked.filter(|_| !settles_last),
             settles_last,
         };
-        (growing, Doc { text, vals })
+        (growing, Doc::of(text, vals))
     }
 
     /// Goes on where recovery stands between two tokens: at `at`, `open` innermost, with `want` to
@@ -615,6 +618,7 @@ impl Growing {
             next,
             unfinished: None,
             string: Quoted::behind(at, b'"', false),
+            blocks_from: super::super::BlocksFrom::default(),
             begun: 0,
             open,
             key: waiting,
@@ -974,7 +978,7 @@ impl Growing {
         options: &AzaJsonParser,
         doc: &mut Doc,
     ) -> Option<Grown> {
-        let Doc { text, vals } = doc;
+        let Doc { text, vals, .. } = doc;
         let to = self.held;
         let new = &source[from..];
         #[cfg(test)]
@@ -1259,10 +1263,10 @@ impl Growing {
 
     /// The reader of clean input over the text at `base`, which ends `end` bytes behind it.
     pub(super) fn reader(
-        base: *mut u8,
-        end: usize,
+        (base, end): (*mut u8, usize),
         vals: &mut Vec<Val>,
         depth_left: usize,
+        blocks_from: super::super::BlocksFrom,
     ) -> Reader<'_, false, false> {
         Reader {
             base,
@@ -1272,6 +1276,7 @@ impl Growing {
             high: false,
             lone: false,
             last_length: super::super::LastLength::default(),
+            blocks_from,
             trailing: false,
             stop: Stop::NEVER,
             comments: None,
@@ -1325,9 +1330,10 @@ impl Growing {
             let Quoted {
                 from, len, read, ..
             } = self.string;
-            let mut reader = Self::reader(base, end, vals, 0);
+            let mut reader = Self::reader((base, end), vals, 0, self.blocks_from);
             let at = |at: usize| base.wrapping_add(at);
             let closed = reader.text_on(at(from), at(from + len), at(read));
+            self.blocks_from = reader.blocks_from;
             let (stop, lone) = (reader.stop, reader.lone);
             let Some((value, closed)) = closed else {
                 if lone {
@@ -1403,14 +1409,19 @@ impl Growing {
             ..from
         };
         let (mut passed, mut repaired) = (PassedComments::default(), 0);
-        let mut reader = Self::reader(base, end, vals, depth_left);
+        let mut reader = Self::reader((base, end), vals, depth_left, self.blocks_from);
         reader.trailing = loose.allows(Mends::COMMAS);
         reader.comments = Some(&mut passed);
         reader.changes = super::Noting::LastEnd(&mut repaired);
         // SAFETY: `at` is no further than `end`, behind which `PAD` zeros stand.
-        let closed =
-            reader.containers_in::<true, true>(unsafe { base.add(at) }, &from, &mut parents);
+        let closed = reader.containers_in::<true, true, false>(
+            unsafe { base.add(at) },
+            &from,
+            &mut parents,
+            None,
+        );
         let ended = closed.map(|closed| reader.offset(closed) as usize);
+        self.blocks_from = reader.blocks_from;
         let (stop, lone) = (reader.stop, reader.lone);
         self.mended |= repaired != 0;
         if let Some(ended) = ended {
@@ -1866,7 +1877,8 @@ fn unfinished_tokens_share_the_document_but_report_the_latest_cut() {
     }
     let ended = stream.end().next().unwrap().unwrap();
     assert_eq!(crate::canonical_of(&kept.value), "[1,2,3,4]");
-    assert_eq!(kept.completion.cut.unwrap().text.as_deref(), Some("0.12"));
+    let cut = kept.completion.cut.as_ref().unwrap();
+    assert_eq!(cut.text.as_deref(), Some("0.12"));
     assert!(crate::canonical_of(&ended.value).starts_with("[1,2,3,4,0.123"));
 }
 

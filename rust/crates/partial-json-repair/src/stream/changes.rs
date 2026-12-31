@@ -8,7 +8,7 @@
 //! any more, and the whole value is told again.
 
 use crate::document::view::{yy_string, yy_value};
-use crate::yy::{Doc, Kind};
+use crate::yy::{Doc, Kind, SharedDoc};
 use crate::{AzaJson, AzaJsonPathStep, AzaJsonString};
 use alloc::borrow::Cow;
 
@@ -85,7 +85,7 @@ pub(crate) type Open = (usize, usize);
 /// document and in the innermost of them. `None`: it is the root.
 #[derive(Clone, Copy)]
 struct Place<'v> {
-    doc: Option<&'v Doc>,
+    doc: Option<&'v SharedDoc>,
     around: &'v [Open],
     value: usize,
     index: usize,
@@ -159,7 +159,7 @@ pub(crate) struct News<'v> {
 pub(super) struct Changes<'v> {
     whole: Option<AzaJson<'v>>,
     /// The value that grows, until all of it is told.
-    grown: Option<(&'v Doc, crate::stored::Reads)>,
+    grown: Option<(&'v SharedDoc, crate::stored::Reads)>,
     news: News<'v>,
     /// Up to where the document is told, and which of its container's values comes next.
     at: usize,
@@ -178,7 +178,7 @@ impl<'v> Changes<'v> {
         }
     }
 
-    pub(super) fn grown(doc: &'v Doc, reads: crate::stored::Reads, news: News<'v>) -> Self {
+    pub(super) fn grown(doc: &'v SharedDoc, reads: crate::stored::Reads, news: News<'v>) -> Self {
         if news.first {
             return Self::whole(Some(yy_value(doc, Doc::ROOT, reads)));
         }

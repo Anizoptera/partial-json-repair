@@ -31,6 +31,8 @@ pub(crate) mod selected;
 #[cfg(feature = "shape")]
 mod shape;
 mod source;
+#[cfg(feature = "std")]
+mod threads;
 mod verbs;
 mod whole;
 
@@ -47,6 +49,8 @@ pub use selected::AzaJsonSelectedManyOperation;
 pub use source::AzaJsonOwnedInput;
 pub use source::{AzaJsonChunk, AzaJsonInput, AzaJsonUtf16};
 pub(crate) use source::{Chunks, DroppedPlace, LineColumn, StreamInput, last_newline};
+#[cfg(feature = "std")]
+pub use threads::AzaJsonValueRun;
 pub use verbs::{find_json_span, parse, parse_many, repair};
 #[cfg(feature = "select")]
 pub(crate) use whole::StreamMatch;

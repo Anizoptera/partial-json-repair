@@ -3,7 +3,7 @@
 //! reads whole documents slower on AMD (`rust/bench/per-cpu.md`).
 
 use crate::{
-    Blocks, Nesting,
+    Blocks, FirstBytes, Marked, Nesting,
     push_seen::halves::{HIGH, LOW},
 };
 use core::arch::x86_64::{
@@ -11,8 +11,8 @@ use core::arch::x86_64::{
     _mm_set1_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_cmpeq_epi8,
     _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
-    _mm512_cmpeq_epi8_mask, _mm512_cmpgt_epu8_mask, _mm512_loadu_si512, _mm512_or_si512,
-    _mm512_set1_epi8,
+    _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_cmpeq_epi8_mask, _mm512_cmpgt_epu8_mask,
+    _mm512_loadu_si512, _mm512_or_si512, _mm512_set1_epi8, _mm512_shuffle_epi8,
 };
 
 /// AVX2 and what came with it: `avx2,bmi1,bmi2,popcnt,pclmulqdq`.
@@ -58,6 +58,11 @@ impl Blocks for Wide {
         unsafe { nesting(block) }
     }
     #[inline(always)]
+    fn marked(self, block: &[u8; 64], names: &FirstBytes) -> Marked {
+        // SAFETY: `found` alone makes a `Wide`.
+        unsafe { marked(block, names) }
+    }
+    #[inline(always)]
     fn between_quotes(self, quotes: u64) -> u64 {
         // SAFETY: `found` alone makes a `Wide`.
         unsafe { between_quotes(quotes) }
@@ -69,6 +74,11 @@ impl Blocks for Widest {
     fn nesting(self, block: &[u8; 64]) -> Nesting {
         // SAFETY: `found` alone makes a `Widest`.
         unsafe { nesting_of_masks(block) }
+    }
+    #[inline(always)]
+    fn marked(self, block: &[u8; 64], names: &FirstBytes) -> Marked {
+        // SAFETY: `found` alone makes a `Widest`.
+        unsafe { marked_of_masks(block, names) }
     }
     #[inline(always)]
     fn between_quotes(self, quotes: u64) -> u64 {
@@ -99,6 +109,57 @@ pub(crate) fn kinds(bytes: &[u8]) -> u8 {
     // SAFETY: the array holds the 32 bytes written, at any alignment.
     unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), all) };
     lanes.iter().fold(0, |all, kinds| all | kinds)
+}
+
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+fn marked_of_masks(block: &[u8; 64], names: &FirstBytes) -> Marked {
+    // SAFETY: the array holds the 64 bytes read, at any alignment.
+    let block = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+    let either = _mm512_or_si512(block, _mm512_set1_epi8(0x20));
+    let is = |bytes, byte: u8| _mm512_cmpeq_epi8_mask(bytes, _mm512_set1_epi8(byte.cast_signed()));
+    // SAFETY: the array holds the sixteen bytes read, at any alignment.
+    let first = unsafe { _mm_loadu_si128(names.by_low_half.as_ptr().cast()) };
+    let half = _mm512_and_si512(block, _mm512_set1_epi8(15));
+    let there = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(first), half);
+    Marked {
+        quote: is(block, b'"'),
+        backslash: is(block, b'\\'),
+        brackets: is(either, b'{') | is(either, b'}'),
+        firsts: _mm512_cmpeq_epi8_mask(there, block),
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn marked(block: &[u8; 64], names: &FirstBytes) -> Marked {
+    let load = |at: usize| {
+        let half: &[u8; 32] = &block.as_chunks().0[at];
+        // SAFETY: the array holds the 32 bytes read, at any alignment.
+        unsafe { _mm256_loadu_si256(half.as_ptr().cast()) }
+    };
+    let (low, high) = (load(0), load(1));
+    let mask = |low: __m256i, high: __m256i| {
+        let (low, high) = (_mm256_movemask_epi8(low), _mm256_movemask_epi8(high));
+        u64::from(low.cast_unsigned()) | u64::from(high.cast_unsigned()) << 32
+    };
+    let is =
+        |half: __m256i, byte: u8| _mm256_cmpeq_epi8(half, _mm256_set1_epi8(byte.cast_signed()));
+    let is_bracket = |half: __m256i| {
+        let either = _mm256_or_si256(half, _mm256_set1_epi8(0x20));
+        _mm256_or_si256(is(either, b'{'), is(either, b'}'))
+    };
+    let first = twice(&names.by_low_half);
+    let is_first = |half: __m256i| {
+        let place = _mm256_and_si256(half, _mm256_set1_epi8(15));
+        _mm256_cmpeq_epi8(_mm256_shuffle_epi8(first, place), half)
+    };
+    Marked {
+        quote: mask(is(low, b'"'), is(high, b'"')),
+        backslash: mask(is(low, b'\\'), is(high, b'\\')),
+        brackets: mask(is_bracket(low), is_bracket(high)),
+        firsts: mask(is_first(low), is_first(high)),
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]

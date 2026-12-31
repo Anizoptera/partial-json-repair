@@ -99,10 +99,9 @@ fn read_the_suite_typed() {
             let recovered = partial_json_repair::AzaJsonParser::default()
                 .parse(&bytes[..])
                 .unwrap_or_else(|_| panic!("{}: nothing recovered", path.display()));
-            // A lone surrogate becomes U+FFFD here and is refused there.
-            if let Ok(taken) = serde_json::Value::deserialize(recovered.value.root()) {
-                assert_eq!(filled, taken, "{}", path.display());
-            }
+            let taken = serde_json::Value::deserialize(recovered.value.root())
+                .unwrap_or_else(|failure| panic!("{}: {failure}", path.display()));
+            assert_eq!(filled, taken, "{}", path.display());
         }
     }
     assert!(accepted > 100, "only {accepted} accepted");

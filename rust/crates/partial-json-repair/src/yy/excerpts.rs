@@ -8,7 +8,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{BYTES_PER_VAL, Doc, Kind, NONE, PAD, Reader, Stop, Val, Want, buffers, kind_of};
+use super::{
+    BYTES_PER_VAL, Doc, Kind, NONE, PAD, Reader, SharedDoc, Stop, Val, Want, buffers, kind_of,
+};
 
 /// What is copied at first for a value: most matches are smaller, and so is a cache's fetch.
 const LEAST_WINDOW: usize = 1 << 10;
@@ -33,7 +35,7 @@ pub(super) struct Excerpts<'a> {
     utf8: bool,
     max_depth: usize,
     /// Its text: what was kept of earlier windows, the current one, then `PAD` zeros.
-    doc: Doc,
+    doc: SharedDoc,
     /// The part of the input the current window copies, and where the copy starts in `text`.
     window: Range<usize>,
     from: usize,
@@ -54,7 +56,7 @@ impl<'a> Excerpts<'a> {
             input,
             utf8,
             max_depth,
-            doc: Doc { text, vals },
+            doc: Doc::of(text, vals).into(),
             window: 0..0,
             from: 0,
             kept: 0,
@@ -76,29 +78,30 @@ impl<'a> Excerpts<'a> {
     fn try_read(&mut self, start: usize) -> Excerpt {
         if !self.window.contains(&start) {
             // A zero stands between two values, so a number ends where its text does.
-            self.doc.text.truncate(self.kept);
-            self.doc.text.push(0);
-            self.from = self.doc.text.len();
+            self.doc.doc.text.truncate(self.kept);
+            self.doc.doc.text.push(0);
+            self.from = self.doc.doc.text.len();
             self.window = start..start;
             self.grow(0);
         }
         let first = self.from + (start - self.window.start);
         let container = matches!(self.input[start], b'{' | b'[');
-        let written = self.doc.vals.len();
+        let written = self.doc.doc.vals.len();
         let (mut at, mut stop) = (first, Stop::NEVER);
         let (mut depth_left, mut high) = (self.max_depth, false);
         let end = loop {
-            let end = self.doc.text.len() - PAD;
-            let base = self.doc.text.as_mut_ptr();
+            let end = self.doc.doc.text.len() - PAD;
+            let base = self.doc.doc.text.as_mut_ptr();
             let mut reader = Reader::<false, false> {
                 base,
                 // SAFETY: `text` ends in `PAD` zeros, which `end` starts.
                 end: unsafe { base.add(end) },
-                vals: &mut self.doc.vals,
+                vals: &mut self.doc.doc.vals,
                 depth_left,
                 high,
                 lone: false,
                 last_length: super::LastLength::default(),
+                blocks_from: super::BlocksFrom::default(),
                 trailing: false,
                 stop: Stop::NEVER,
                 comments: None,
@@ -160,22 +163,22 @@ impl<'a> Excerpts<'a> {
 
     /// Adds a string without escapes, a number or a literal, by its text.
     pub(super) fn scalar(&mut self, kind: Kind, text: &[u8]) {
-        self.doc.text.truncate(self.kept);
+        self.doc.doc.text.truncate(self.kept);
         // As between any two values; the window is given up with it.
-        self.doc.text.push(0);
+        self.doc.doc.text.push(0);
         self.window = 0..0;
-        self.doc.vals.push(Val {
+        self.doc.doc.vals.push(Val {
             tag: (text.len() as u64) << 8 | kind as u64,
-            payload: self.doc.text.len() as u64,
+            payload: self.doc.doc.text.len() as u64,
         });
-        self.doc.text.extend_from_slice(text);
-        self.kept = self.doc.text.len();
+        self.doc.doc.text.extend_from_slice(text);
+        self.kept = self.doc.doc.text.len();
     }
 
     /// Adds a number that was read where it stands.
     #[inline(always)]
     pub(super) fn double(&mut self, number: f64) {
-        self.doc.vals.push(Val {
+        self.doc.doc.vals.push(Val {
             tag: Kind::Float as u64,
             payload: number.to_bits(),
         });
@@ -183,7 +186,7 @@ impl<'a> Excerpts<'a> {
 
     /// How many values the document holds, those inside others included.
     pub(super) fn len(&self) -> usize {
-        self.doc.vals.len()
+        self.doc.doc.vals.len()
     }
 
     /// A speculative path can fall back to reading an enclosing value.
@@ -202,40 +205,42 @@ impl<'a> Excerpts<'a> {
 
     /// Forgets every value but the first `len`.
     pub(super) fn truncate(&mut self, len: usize) {
-        self.doc.vals.truncate(len);
+        self.doc.doc.vals.truncate(len);
     }
 
     /// Each string of the value read last, keys included: its index, and where its opening quote
     /// stands in the input.
     pub(super) fn strings(&self, value: usize) -> impl Iterator<Item = (usize, usize, &[u8])> {
-        (value + 1..self.doc.vals.len()).filter_map(|at| {
-            let Val { tag, payload } = self.doc.vals[at];
+        (value + 1..self.doc.doc.vals.len()).filter_map(|at| {
+            let Val { tag, payload } = self.doc.doc.vals[at];
             let start = payload as usize;
             (kind_of(tag) == Kind::Str).then(|| {
                 let quote = self.window.start + (start - self.from) - 1;
                 (
                     at,
                     quote,
-                    &self.doc.text[start..start + (tag >> 8) as usize],
+                    &self.doc.doc.text[start..start + (tag >> 8) as usize],
                 )
             })
         })
     }
 
     pub(super) fn finish(mut self) -> Doc {
-        self.doc.text.truncate(self.kept);
-        self.doc.text.resize(self.kept + PAD, 0);
-        self.doc
+        self.doc.doc.text.truncate(self.kept);
+        self.doc.doc.text.resize(self.kept + PAD, 0);
+        self.doc.doc
     }
 
-    /// The values read so far.
-    pub(super) const fn doc(&self) -> &Doc {
+    /// The values read so far, to look at until more are read. What the last who looked found out went
+    /// for the values of then, and is forgotten here, once, not at each of the many places that add some.
+    pub(super) fn doc(&mut self) -> &SharedDoc {
+        self.doc.places.forget();
         &self.doc
     }
 
     /// Forgets every value, so that memory holds only the window.
     pub(super) fn clear(&mut self) {
-        self.doc.vals.clear();
+        self.doc.doc.vals.clear();
         self.kept = 0;
     }
 
@@ -261,19 +266,20 @@ impl<'a> Excerpts<'a> {
                 .position(|&b| ends_token(b))
                 .map_or(self.input.len(), |more| goal + more + 1)
         };
-        self.doc.text.truncate(self.from + held);
+        self.doc.doc.text.truncate(self.from + held);
         if most {
             let more = (end - start) / BYTES_PER_VAL;
-            let mut text = Vec::with_capacity(self.doc.text.len() + end - start + PAD);
-            text.extend_from_slice(&self.doc.text);
-            let mut vals = Vec::with_capacity(self.doc.vals.len() + more);
-            vals.extend_from_slice(&self.doc.vals);
-            (self.doc.text, self.doc.vals) = (text, vals);
+            let mut text = Vec::with_capacity(self.doc.doc.text.len() + end - start + PAD);
+            text.extend_from_slice(&self.doc.doc.text);
+            let mut vals = Vec::with_capacity(self.doc.doc.vals.len() + more);
+            vals.extend_from_slice(&self.doc.doc.vals);
+            (self.doc.doc.text, self.doc.doc.vals) = (text, vals);
         }
         self.doc
+            .doc
             .text
             .extend_from_slice(&self.input[self.window.end..end]);
-        self.doc.text.resize(self.doc.text.len() + PAD, 0);
+        self.doc.doc.text.resize(self.doc.doc.text.len() + PAD, 0);
         self.window.end = end;
     }
 
@@ -293,7 +299,7 @@ impl<'a> Excerpts<'a> {
 
     /// The window ended between a key and its colon: the loop goes on at a key, not behind one.
     fn take_back_key(&mut self, stop: &mut Stop) {
-        if let Some(key) = self.doc.vals.pop() {
+        if let Some(key) = self.doc.doc.vals.pop() {
             let quote = key.payload as usize - 1;
             self.restore(quote, stop.at);
             (stop.at, stop.want) = (quote, Want::Key);
@@ -304,7 +310,7 @@ impl<'a> Excerpts<'a> {
     fn restore(&mut self, from: usize, to: usize) {
         if from < to {
             let stands = self.window.start + (from - self.from);
-            self.doc.text[from..to].copy_from_slice(&self.input[stands..stands + (to - from)]);
+            self.doc.doc.text[from..to].copy_from_slice(&self.input[stands..stands + (to - from)]);
         }
     }
 }
@@ -356,7 +362,13 @@ fn ends_token(byte: u8) -> bool {
 
 /// The first quote at or after `at` that no backslash escapes: where the string whose body holds
 /// `at` ends. Whatever else the string holds is the caller's to judge.
+#[inline]
 pub(super) fn closing_quote(bytes: &[u8], at: usize) -> Option<usize> {
-    let end = super::quote_or_resume(bytes, at, b'"');
+    let rest = bytes.get(at..)?;
+    let stop = at + partial_json_repair_kernels::string_stop(rest);
+    if bytes.get(stop) == Some(&b'"') {
+        return Some(stop);
+    }
+    let end = partial_json_repair_kernels::closing_quote(bytes, stop);
     (end < bytes.len()).then_some(end)
 }

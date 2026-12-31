@@ -177,7 +177,7 @@ const CANNOT: Record<string, { jobs: string[]; why: string }[]> = Object.fromEnt
       ...(crate === "jiter" || crate === "struson"
         ? [
             {
-              jobs: ["read", "push", "clone", "change", "build", "look-up"].map(
+              jobs: ["read", "push", "clone", "change", "build", "look-up", "items", "members"].map(
                 (job) => `ours-edit-${job}`,
               ),
               why:

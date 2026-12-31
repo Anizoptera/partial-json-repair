@@ -828,6 +828,12 @@ fn record_shapes() -> Vec<(String, String)> {
         ("records-number".into(), 32_768, "#\n"),
         ("records-string".into(), 32_768, "\"value #\"\n"),
         ("records-list".into(), 32_768, "[#]\n"),
+        // Each line of another kind than the one before.
+        (
+            "records-mixed".into(),
+            32_768,
+            "{\"id\":#}\n#\n[#,true]\n\"value #\"\n{}\n",
+        ),
         // The body of a list streamed without its brackets.
         ("records-comma".into(), 32_768, "{\"id\":#},"),
         // The history of a chat kept as one message a line.
@@ -3332,9 +3338,9 @@ impl Resume {
 /// scanner there), numbers converted (Clinger fast path, else std), control bytes in strings
 /// refused and escapes flagged. No recursion: an explicit stack of open container node indices.
 /// Not done, each priced separately: escape decoding (flagged only), duplicate keys, exact spans.
-/// `POST` writes the crate Document's layout instead (`document/store.rs`): values go on a member
-/// stack and a container's close copies its members into the nodes and pushes its own node after
-/// them, so the gap between the two subjects prices the crate's post-order layout alone.
+/// `POST` writes each container behind its members instead: values go on a member stack, and a
+/// container's close copies its members into the nodes and pushes its own node after them, so the gap
+/// between the two subjects prices that layout alone.
 pub fn proto_descent<const POST: bool>(input: &[u8]) -> usize {
     #[derive(Clone, Copy)]
     #[expect(

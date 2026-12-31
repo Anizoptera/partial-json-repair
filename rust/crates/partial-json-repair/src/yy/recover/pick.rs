@@ -310,7 +310,9 @@ impl Picks {
     fn leave_told_parts(&self, log: &mut Log) {
         let told = |repair: &Logged| self.told.contains(&(repair.kind, repair.at));
         log.repairs.retain(|repair| !told(repair));
-        log.earlier.clone_from(&self.left);
+        if !self.left.is_empty() {
+            log.seldom_mut().earlier.clone_from(&self.left);
+        }
     }
 
     /// See [`HandsOut::forget_noted`].
@@ -413,7 +415,12 @@ impl Picks {
             }
             alloc::boxed::Box::new(Log {
                 repairs,
-                earlier,
+                seldom: (!earlier.is_empty()).then(|| {
+                    alloc::boxed::Box::new(super::Seldom {
+                        earlier,
+                        ..super::Seldom::default()
+                    })
+                }),
                 index: log.index,
                 ..Log::default()
             })
@@ -1067,10 +1074,7 @@ impl Recovery<'_, '_> {
     fn stretch(&self, at: usize, to: usize, (start, end): (usize, usize)) -> Doc {
         // A number or literal may stand past what was taken in of the source.
         let text = self.text.get(start..end.min(self.held)).unwrap_or_default();
-        let mut doc = Doc {
-            text: text.to_vec(),
-            vals: self.vals[at..to].to_vec(),
-        };
+        let mut doc = Doc::of(text.to_vec(), self.vals[at..to].to_vec());
         doc.text.resize(end - start, 0);
         for (val, at) in doc.vals.iter_mut().zip(at..) {
             match kind_of(val.tag) {
@@ -1089,10 +1093,7 @@ impl Recovery<'_, '_> {
 
     /// The closed value at `at`, which ends before `to`, as a document of its own.
     fn excerpt(&self, at: usize, to: usize) -> Doc {
-        let mut doc = Doc {
-            text: Vec::new(),
-            vals: self.vals[at..to].to_vec(),
-        };
+        let mut doc = Doc::of(Vec::new(), self.vals[at..to].to_vec());
         for (val, at) in doc.vals.iter_mut().zip(at..) {
             if matches!(kind_of(val.tag), Kind::Str | Kind::Number) {
                 val.payload = doc.text.len() as u64;

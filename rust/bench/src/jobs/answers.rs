@@ -32,7 +32,7 @@ fn expected<'a>(
             "roots" | "jr" | "ladder" | "transcript" | "wide" | "floats" | "string" | "cjk"
             | "sroot" | "sroot-esc" | "sroot-cjk" | "escaped" | "indented" | "tabbed"
             | "messages" | "records-number" | "records-string" | "records-list"
-            | "records-comma" | "records-message" => input,
+            | "records-mixed" | "records-comma" | "records-message" => input,
             // The generator leaves out one bracket on every line.
             "damage-records-closer" => return Some(input.replace('}', "]}").into()),
             _ => {
@@ -60,6 +60,7 @@ fn each_record(case: &str, source: &str) -> String {
         | "records-number"
         | "records-string"
         | "records-list"
+        | "records-mixed"
         | "records-message"
         | "damage-records-closer" => source.lines().collect(),
         _ => vec![source],

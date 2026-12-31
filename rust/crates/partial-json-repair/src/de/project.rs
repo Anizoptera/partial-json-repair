@@ -20,10 +20,10 @@ impl crate::AzaJsonParser {
     ) -> Result<crate::AzaJsonSuccess<'a, AzaJsonConverted<'static, T>>, AzaJsonTypedFailure<'a>>
     {
         let schema = crate::schema_of::<T>();
-        let success = self
+        let mut success = self
             .project_with(schema.root(), input)
             .map_err(AzaJsonTypedFailure::Recovery)?;
-        if let Some(crate::AzaJsonCompletion { cut: Some(cut), .. }) = success.completion {
+        if let Some(cut) = success.completion.as_mut().and_then(|read| read.cut.take()) {
             return Err(AzaJsonTypedFailure::Cut {
                 recovered: success.value,
                 cut,

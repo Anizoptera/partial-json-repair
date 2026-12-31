@@ -42,9 +42,11 @@ mod project;
 
 mod error;
 mod fill;
+pub(crate) mod number;
 mod yy;
 pub use error::AzaJsonConversionFailure;
 use error::Unfit;
+use number::{Asked, DIGITS, give_what_is_asked, visit_double, visit_exact};
 mod text;
 use text::{BorrowText, SourceText, Text, ValueText};
 
@@ -71,8 +73,8 @@ impl<'a> AzaJson<'a> {
     /// with no copy — the same reason the recovered value borrows in the first place. Detach the
     /// document with [`crate::AzaJsonDocument::into_owned`] first if the target must outlive the input.
     ///
-    /// A number kept exact reaches the narrowest integer that holds it, and arrives as its digits
-    /// otherwise, so a field declared `String` receives `1e400` unrounded rather than infinity.
+    /// A number arrives as the type asks for it: an integer gets every digit or an error, a `String`
+    /// the digits of a number no double holds, everything else the nearest double.
     ///
     /// A recursive target (`serde_json::Value`, a tree type) recurses on the native stack once per
     /// nesting level, in its own `Deserialize`, which no deserializer can make iterative. The
@@ -205,23 +207,14 @@ fn lone_surrogates<'a>(
                 AzaJson::Array(items) => levels.push(Level::Items(items.iter().enumerate())),
                 AzaJson::Object(object) => {
                     let entries = object.members();
-                    if entries.clone().any(|(key, _)| lone(&key)) {
-                        let mut texts: Vec<(String, usize, AzaJsonString<'_>)> = entries
-                            .clone()
-                            .enumerate()
-                            .map(|(at, (key, _))| (host_text_lossy(&key), at, key))
-                            .collect();
-                        texts.sort();
-                        if let Some(pair) = texts.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-                            let (first, second) = (&pair[0].2, &pair[1].2);
-                            let mut failure = AzaJsonConversionFailure::refuse(format!(
-                                "keys {first:?} and {second:?} both become {:?} once unpaired \
-                                 surrogates are replaced, which would merge two members",
-                                pair[0].0
-                            ));
-                            failure.path = path.clone();
-                            return Err(failure);
-                        }
+                    if let Some((first, second)) = object.merged_by_replacement() {
+                        let mut failure = AzaJsonConversionFailure::refuse(format!(
+                            "keys {first:?} and {second:?} both become {:?} once unpaired \
+                             surrogates are replaced, which would merge two members",
+                            first.lossy_text()
+                        ));
+                        failure.path = path.clone();
+                        return Err(failure);
                     }
                     levels.push(Level::Members(entries));
                 }
@@ -281,12 +274,6 @@ struct Node<'v, B = ValueText> {
 impl<'de> Deserializer<'de> for AzaJson<'de> {
     type Error = AzaJsonConversionFailure<'de>;
 
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        Node::strict(self)
-            .deserialize_any(visitor)
-            .map_err(Unfit::told)
-    }
-
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         Node::strict(self)
             .deserialize_option(visitor)
@@ -325,15 +312,22 @@ impl<'de> Deserializer<'de> for AzaJson<'de> {
             .map_err(Unfit::told)
     }
 
-    forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map
-        identifier
-    }
+    give_what_is_asked!();
+    give_what_is_asked! { Text: deserialize_string; }
 
     /// Nobody asked for it, so nothing in it is looked at.
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_unit()
+    }
+}
+
+impl<'de> AzaJson<'de> {
+    fn give<V: Visitor<'de>>(
+        self,
+        asked: Asked,
+        visitor: V,
+    ) -> Result<V::Value, AzaJsonConversionFailure<'de>> {
+        Node::strict(self).give(asked, visitor).map_err(Unfit::told)
     }
 }
 
@@ -348,20 +342,19 @@ impl<'de> Node<'de> {
     }
 }
 
-impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
-    type Error = Unfit<'de>;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+impl<'v, B> Node<'v, B> {
+    /// The value, for a type that asked for `asked`. Inlined, as in `yy::Yy`.
+    #[inline(always)]
+    fn give<'de, V: Visitor<'de>>(self, asked: Asked, visitor: V) -> Result<V::Value, Unfit<'de>>
+    where
+        B: BorrowText<'v, 'de>,
+    {
         // Such a document converts on its own values, unless what no Rust string holds is replaced.
         if !self.lossy {
             let Self { resolve, text, .. } = self;
             match self.value {
-                AzaJson::Array(crate::value::AzaJsonArray(crate::document::view::Items::Yy(
-                    doc,
-                    at,
-                    _,
-                    reads,
-                ))) => {
+                AzaJson::Array(items) => {
+                    let (doc, at, reads) = items.0.0.open();
                     let list = yy::Yy {
                         doc,
                         at,
@@ -371,9 +364,8 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
                     };
                     return yy::visit_items(list, visitor);
                 }
-                AzaJson::Object(crate::value::AzaJsonObject(
-                    crate::document::view::Members::Yy(doc, at, _, reads),
-                )) => {
+                AzaJson::Object(object) => {
+                    let (doc, at, reads) = object.0.0.open();
                     let object = yy::Yy {
                         doc,
                         at,
@@ -389,9 +381,9 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
         match self.value {
             AzaJson::Null => visitor.visit_unit(),
             AzaJson::Bool(b) => visitor.visit_bool(b),
-            AzaJson::Number(AzaJsonNumber::Double(n)) => visit_double(n, visitor),
+            AzaJson::Number(AzaJsonNumber::Double(n)) => visit_double(n, asked, visitor),
             AzaJson::Number(AzaJsonNumber::Exact(text)) => {
-                visit_exact(text::text(self.text, &text), visitor)
+                visit_exact(text::text(self.text, &text), asked, visitor)
             }
             AzaJson::String(s) => text_value(&s, self.lossy, self.text)?.deserialize_any(visitor),
             AzaJson::Array(items) => visitor.visit_seq(Elements {
@@ -409,6 +401,10 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
             AzaJson::Undefined => Err(de::Error::invalid_type(unexpected(&self.value), &visitor)),
         }
     }
+}
+
+impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
+    type Error = Unfit<'de>;
 
     /// `null` and `undefined` are both absence here. JavaScript distinguishes them and so does
     /// [`AzaJson`]; `Option` has one empty case, and mapping either onto `Some` would hand the caller
@@ -423,9 +419,12 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
     /// A newtype adds no JSON structure, so it reads whatever it wraps.
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
+        if name == DIGITS {
+            return self.give(Asked::Digits, visitor);
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -465,11 +464,8 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
         }
     }
 
-    forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct seq tuple tuple_struct map
-        identifier
-    }
+    give_what_is_asked!();
+    give_what_is_asked! { Text: deserialize_string; }
 
     /// Nobody asked for it, so nothing in it is looked at.
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
@@ -490,76 +486,6 @@ impl<'v, 'de, B: BorrowText<'v, 'de>> Deserializer<'de> for Node<'v, B> {
             AzaJson::Array(_) => Err(de::Error::invalid_type(unexpected(&self.value), &visitor)),
             _ => self.deserialize_any(visitor),
         }
-    }
-}
-
-/// Exactly `2^64`. `u64::MAX as f64` rounds UP to this, so a bound written from `u64::MAX` would
-/// admit `2^64` itself and the saturating cast would then answer `u64::MAX` — a silently wrong
-/// number. The literal is exact in a double, so the comparison below is exact.
-const POW2_64: f64 = 18_446_744_073_709_551_616.0;
-/// `-2^63`, exact in a double, so the cast it guards is exact too.
-const I64_MIN: f64 = -9_223_372_036_854_775_808.0;
-
-/// A double, handed to the widest visitor that loses nothing.
-///
-/// JSON spells `1` and `1.0` as the same double, so a `u32` field must accept the first — visiting
-/// every number as `f64` would reject it, because Serde's integer visitors refuse a float. The
-/// reverse costs nothing: Serde's float impls accept integer visits. Negative zero is excluded from
-/// the integer path because `0u64` would drop the sign the parser was careful to keep.
-fn visit_double<'de, V: Visitor<'de>>(n: f64, visitor: V) -> Result<V::Value, Unfit<'de>> {
-    // `%` is the only integrality test `core` has: `fract` and `trunc` are `std`, and the tidier
-    // `n as u64 as f64 == n` is WRONG at the boundary — the cast saturates, so `2^64` round-trips
-    // through `u64::MAX` and passes. Hence the explicit bounds below rather than a cast round trip.
-    if n.is_finite() && n % 1.0 == 0.0 {
-        if !n.is_sign_negative() && n < POW2_64 {
-            return visitor.visit_u64(n as u64);
-        }
-        if (I64_MIN..0.0).contains(&n) {
-            return visitor.visit_i64(n as i64);
-        }
-    }
-    visitor.visit_f64(n)
-}
-
-/// A number kept exact because a double would change it.
-///
-/// It reaches the NARROWEST integer that holds it and otherwise arrives as the digits themselves. It
-/// is never handed to a float visitor: rounding here would undo the one decision that made the value
-/// exact, so `1e400` fits a `String` field and refuses an `f64` one rather than becoming infinity.
-///
-/// Narrowest, not widest, because Serde's integer impls WIDEN but never NARROW. MEASURED against
-/// serde 1.0.229: a `u64` field handed `visit_i128(u64::MAX)` answers `invalid type: integer … as
-/// i128, expected u64` — it does not range-check. Reaching for `i128` first would therefore refuse
-/// every exact number that fits an ordinary field, which is most of them.
-fn visit_exact<'de, V: Visitor<'de>>(
-    text: Text<'_, 'de>,
-    visitor: V,
-) -> Result<V::Value, Unfit<'de>> {
-    let (negative, digits) = match text.as_str().strip_prefix('-') {
-        Some(digits) => (true, digits),
-        None => (false, text.as_str()),
-    };
-    // No 128-bit integer has more digits, so a longer one is not read to find out.
-    let magnitude = (digits.trim_start_matches('0').len() <= 39
-        && digits.bytes().all(|b| b.is_ascii_digit()))
-    .then(|| digits.parse::<u128>().ok())
-    .flatten();
-    let Some(magnitude) = magnitude else {
-        return text.deserialize_any(visitor);
-    };
-    let signed = if negative {
-        0_i128.checked_sub_unsigned(magnitude)
-    } else {
-        i128::try_from(magnitude).ok()
-    };
-    match signed {
-        Some(n) => match (i64::try_from(n), u64::try_from(n)) {
-            (Ok(n), _) => visitor.visit_i64(n),
-            (_, Ok(n)) => visitor.visit_u64(n),
-            _ => visitor.visit_i128(n),
-        },
-        None if negative => text.deserialize_any(visitor),
-        None => visitor.visit_u128(magnitude),
     }
 }
 
@@ -755,31 +681,13 @@ fn visit_object<'v, 'de, B: BorrowText<'v, 'de>, V: Visitor<'de>>(
 fn resolved_members<'v>(
     object: &crate::value::AzaJsonObject<'v>,
 ) -> Option<Vec<(AzaJsonString<'v>, AzaJson<'v>)>> {
-    // Held values resolve every object (`Node::strict`), so the screen reads key nodes' bytes and
-    // builds no member handles: screening through `members()` cost `typed-tree:ladder` 42 of
-    // 103/B (switch-off of this function: 60.9/B).
-    if !object.0.repeats() {
-        return None;
-    }
-    let all: Vec<_> = object.members().collect();
-    let mut index = crate::document::key_index::KeyIndex::default();
-    // `last[at]`: where the member first named at `at` is last named; `usize::MAX` marks a repeat.
-    let mut last: Vec<usize> = (0..all.len()).collect();
-    let mut repeated = false;
-    for (at, (key, _)) in all.iter().enumerate() {
-        if let Some(first) = index.claim(key, at, &|m: usize| all.get(m).map(|(k, _)| k.bytes())) {
-            last[first] = at;
-            last[at] = usize::MAX;
-            repeated = true;
-        }
-    }
-    repeated.then(|| {
-        last.iter()
-            .enumerate()
-            .filter(|&(_, &to)| to != usize::MAX)
-            .map(|(at, &to)| (all[at].0.clone(), all[to].1.clone()))
-            .collect()
-    })
+    let (doc, at, reads) = object.0.0.open();
+    let once = yy::resolved(doc, at)?;
+    let members = once.into_iter().map(|(key, value)| {
+        let value = crate::document::view::yy_value(doc, value, reads);
+        (crate::document::view::yy_string(doc, key), value)
+    });
+    Some(members.collect())
 }
 
 /// Object members in source order, one per key (`resolved_members`), so nothing here re-decides
@@ -1114,7 +1022,7 @@ assert_eq!((read.value.value.port, repaired), (8080, true));
                 },
             ));
         }
-        let success = match self.parse(input) {
+        let mut success = match self.parse(input) {
             Ok(success) => success,
             Err(failed) => {
                 return Err(match failed.failure {
@@ -1128,7 +1036,7 @@ assert_eq!((read.value.value.port, repaired), (8080, true));
                 });
             }
         };
-        if let Some(crate::AzaJsonCompletion { cut: Some(cut), .. }) = success.completion {
+        if let Some(cut) = success.completion.as_mut().and_then(|read| read.cut.take()) {
             return Err(AzaJsonTypedFailure::Cut {
                 recovered: success.value,
                 cut,
@@ -1185,13 +1093,13 @@ static STRICT_DOOR: crate::AzaJsonParser = {
 };
 
 /// The serde_json-shaped door: the value alone, so nothing a repair changed may pass as clean
-/// (HLD D3: whoever swaps imports must get no new silent acceptance). An unpaired surrogate
-/// escape still becomes `MALFORMED_BYTE`, matching TypeScript strings and caller A's job.
+/// (HLD D3: whoever swaps imports must get no new silent acceptance). The value alone cannot say that
+/// an unpaired surrogate was replaced either, so that is refused too.
 fn serde_json_shaped<'a, T: de::Deserialize<'a>>(
     input: impl Into<crate::AzaJsonInput<'a>>,
 ) -> Result<T, AzaJsonTypedFailure<'a>> {
     STRICT_DOOR
-        .typed(input, true, true)
+        .typed(input, false, true)
         .map(|success| success.value.value)
 }
 
@@ -1264,7 +1172,8 @@ const fn strict_json(utf8: bool) -> crate::yy::on_demand::Allowed {
 
 /// `serde_json::from_str`'s call: strict JSON, whole input. Repairs, prose and a second value are
 /// [`AzaJsonTypedFailure::NotStrict`] carrying the recovered value; [`parse_typed`] accepts them
-/// and lists what changed. An unpaired surrogate escape becomes `MALFORMED_BYTE`.
+/// and lists what changed. An unpaired surrogate, which no Rust string holds, is
+/// [`AzaJsonTypedFailure::Conversion`]; that call replaces and lists it.
 ///
 /// # Errors
 /// [`AzaJsonTypedFailure`].
@@ -1321,13 +1230,5 @@ impl AzaJsonTypedFailure<'_> {
                 diagnostics: diagnostics.map(|report| alloc::boxed::Box::new(report.into_owned())),
             },
         }
-    }
-}
-
-/// A key as the lossy pass will spell it, for the collision check.
-fn host_text_lossy(key: &AzaJsonString<'_>) -> String {
-    match key {
-        AzaJsonString::Text(t) => t.to_string(),
-        AzaJsonString::Wtf8(_) => key.lossy_text().into_owned(),
     }
 }

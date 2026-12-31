@@ -25,7 +25,8 @@
 // (maintainer ruling: benchmark every use case during work and see any degradation on any path).
 // An instruction increase beyond the row's spread-based margin fails the comparison.
 //
-// A 60 ms pilot sizes each build and case. Count N and 3N calls with PJR_PROFILE_CALLS,
+// A build counts the least of many short batches itself (PJR_LEAST). For one from before that mode a
+// 60 ms pilot sizes each build and case: count N and 3N calls with PJR_PROFILE_CALLS,
 // so the clock reads in calibration never enter the difference. macOS only.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { originOf, subjectOf } from "../../bench/prior-art/inspection-scope";
@@ -40,6 +41,7 @@ import {
   type Observation,
   assess,
   candidates,
+  cheaperPeers,
   checkedJob,
   checkedText,
   replayedText,
@@ -101,6 +103,9 @@ const ROWS: string[] = [
   // plus input shapes that reach other paths: number parsing, the iterative walk, the string
   // kernel alone, multibyte validation.
   ...each(["ours"], [...SIZES, ...SHAPES]),
+  // Escapes at places no processor learns, as in every long text read once.
+  ...each(["ours", "ours-repair"], ["transcript/4194304"]),
+  ...fed(["ours-text-stream"], ["transcript/4194304"]),
   // String-root crossover sweep (`jobs::cases` `sroot`): `parse_converted` borrows a root spelled
   // without escapes and reads any other into a document.
   ...each(
@@ -335,7 +340,10 @@ const ROWS: string[] = [
   "ours-many:roots/512",
   "ours-many:roots/4096",
   // Records of one plain value, and records parted by commas (`jobs.rs` `record_shapes`).
-  ...each(["ours-many"], ["records-number/32768", "records-string/32768", "records-list/32768"]),
+  ...each(
+    ["ours-many"],
+    ["records-number/32768", "records-string/32768", "records-list/32768", "records-mixed/32768"],
+  ),
   ...fed(
     ["ours-stream"],
     ["roots/4096", "records-number/32768", "records-list/32768", "records-comma/32768"],
@@ -399,7 +407,17 @@ const ROWS: string[] = [
   ),
   // sonic-rs `value_operator`: read, build, copy and change a value (`src/jobs/editing.rs`).
   ...each(["ours-edit-read", "ours-edit-clone", "ours-edit-change"], ["file/twitter"]),
-  ...each(["ours-edit-push", "ours-edit-build", "ours-edit-look-up"], ["transcript/1024"]),
+  ...each(
+    [
+      "ours-edit-push",
+      "ours-edit-build",
+      "ours-edit-look-up",
+      // Every item by its place and every member by its key: a walk to each costs the square.
+      "ours-edit-items",
+      "ours-edit-members",
+    ],
+    ["transcript/1024"],
+  ),
   // Text with every object's keys in order, to compare or hash.
   ...each(["ours-write-sorted"], ["file/twitter", "file/citm_catalog", "ladder/65536"]),
   // yyjson_benchmark writes every file of its suite, minified and pretty.
@@ -549,7 +567,9 @@ const EXTENDED: string[] = [
 // Apples to apples (`AGENTS.md` here): each stream row lists only rivals delivering what its
 // caller reads. Token-event parsers (actson, bufjson, json-skimmer) build no values, so they serve no row;
 // they stay measured under `--extended` as a lower bound only. jsonmodem delivers finished
-// values; the reparse rivals deliver the whole partial value after every delta.
+// values; the reparse rivals deliver the whole partial value after every delta. deltajson (0.5.0, read
+// 2026-12-30) serves neither: its snapshots leave out the string being written, which a live view is
+// there to show, and it stops at the first error. List it once its snapshots hold that string.
 const VALUES = ["jsonmodem-stream"];
 const STREAMS = [
   "jiter-reparse",
@@ -1194,7 +1214,7 @@ const RIVALS: Record<string, string[]> = {
     "yyjson-write-pretty-only",
   ],
   ...Object.fromEntries(
-    ["read", "push", "clone", "change", "build", "look-up"].map((job) => [
+    ["read", "push", "clone", "change", "build", "look-up", "items", "members"].map((job) => [
       `ours-edit-${job}`,
       ["sonic-rs", "serde_json", "simd-json"].map((crate) => `${crate}-edit-${job}`),
     ]),
@@ -1947,7 +1967,7 @@ const settings = JSON.stringify(
 const pins = await Bun.file(`${repo}/rust/bench/bench-files.ts`).text();
 const cacheFile = `${process.env.TMPDIR ?? "/tmp"}/pjr-insn-cache`;
 // Clock-checked and exact-count loops have different overhead on every call.
-type CountKey = `${"snapshot5" | "rival10"}|${string}`;
+type CountKey = `${"snapshot6" | "rival11"}|${string}`;
 type Cache = Record<CountKey, Count> &
   Record<`answers2|${CountKey}`, boolean> &
   Record<`absent|${CountKey}`, true> &
@@ -1982,9 +2002,9 @@ const keyOf = (spec: string, side: "A" | "B"): CountKey | undefined => {
   if (rivals.has(spec)) {
     if (!current) return undefined;
     const build = coexist && !buildVariant(spec) ? "all" : "default";
-    return `rival10|${build}|${current.rival}|${spec}`;
+    return `rival11|${build}|${current.rival}|${spec}`;
   }
-  return keys[side] === undefined ? undefined : `snapshot5|${keys[side]}|${spec}`;
+  return keys[side] === undefined ? undefined : `snapshot6|${keys[side]}|${spec}`;
 };
 
 const scratch = readOnly ? "" : (await $`mktemp -d -t pjr-insn`.text()).trim();
@@ -2247,7 +2267,7 @@ try {
   );
   const cases = `${scratch}/cases`;
   if (lean) await $`${home}/tA/release/rust-prior-art dump:${cases}`.quiet();
-  const once = async (spec: string, side: string, ms: number, limit = "") => {
+  const once = async (spec: string, side: string, ms: number, limit = "", least = false) => {
     const variant = buildVariant(spec);
     // Every run makes sure its own build exists: the up-front builds cover only uncached jobs, and
     // noise repeats may need a previously cached row in a variant that has no fresh jobs.
@@ -2260,6 +2280,7 @@ try {
       PJR_PROFILE_CALLS: limit,
       PJR_BENCH_CHUNK: chunk,
       PJR_BENCH_CASES: cases,
+      PJR_LEAST: least ? "1" : undefined,
     };
     const binary = lean && side === "B" ? "rust-lean" : "rust-prior-art";
     const feed = binary === "rust-lean" ? Number(chunk || 4096) : undefined;
@@ -2346,18 +2367,35 @@ try {
     };
   };
   const count = async (spec: string, side: string, prior?: number): Promise<Count> => {
-    const { short, long, calls, ...cost } = await exactPair(
-      (limit) => (limit === undefined ? once(spec, side, 60) : once(spec, side, 0, String(limit))),
-      prior,
-    );
+    // The least of many short batches: an interruption falls out of it. In one long loop it stays in, and
+    // how many there are follows the load of the machine. A build from before that mode answers as a pilot.
+    const first = prior === undefined ? await once(spec, side, 60, "", true) : undefined;
+    const least = first?.least;
+    const pair =
+      least === undefined
+        ? await exactPair(
+            (limit) =>
+              limit === undefined && first !== undefined
+                ? Promise.resolve(first)
+                : once(spec, side, 0, String(limit)),
+            prior,
+          )
+        : undefined;
+    const long = pair?.long ?? first;
+    if (long === undefined) throw new Error(`${spec} ${side}: nothing was counted`);
+    const mispredicts = (run: { mispredicts?: number | undefined } | undefined) => run?.mispredicts;
+    const [more, fewer] = [mispredicts(pair?.long), mispredicts(pair?.short)];
     return {
-      ...cost,
+      ok: pair?.ok ?? long.ok,
+      insn: pair?.insn ?? least?.insn ?? Number.NaN,
+      cyc: pair?.cyc ?? least?.cycles ?? Number.NaN,
+      ...(pair && { pairCalls: pair.pairCalls }),
       miss:
-        long.mispredicts === undefined || short.mispredicts === undefined
+        pair === undefined || more === undefined || fewer === undefined
           ? undefined
-          : (long.mispredicts - short.mispredicts) / calls,
+          : (more - fewer) / pair.calls,
       // A call that never reads its case costs the same whatever the case's size.
-      bytes: PER_CALL[plain(spec).replace(/^ours-/u, "")] ? undefined : long.bytes,
+      bytes: PER_CALL[plain(spec).replace(/^.*?-(?=edit-|get-)/u, "")] ? undefined : long.bytes,
       adapter: long.adapter,
       peak: long.peak,
       recovery: long.recovery,
@@ -3060,6 +3098,16 @@ try {
   console.log(
     `Overlapping flags · rival disagreement ${table.filter((r) => r.conflict).length} · revision comparison void ${table.filter((r) => r.changed).length} · incomplete root skip ${table.filter((r) => r.current.wholeSkip === false).length} · invalid or undercut models ${brokenModels.length}`,
   );
+  if (compare) {
+    const cheaper = cheaperPeers(table);
+    console.log(
+      `\nA RIVAL COSTS LESS (${cheaper.length} of ${table.length}), the widest gap first. A reason beside one says what is not shown yet: check that it does the same work, then start from its design.`,
+    );
+    for (const { spec, times, name, reason } of cheaper)
+      console.log(
+        `  ${times.toFixed(2)}x ${spec} · ${name}${reason === undefined ? "" : ` · ${reason}`}`,
+      );
+  }
   // In --lean, B is another build, not a change: a lean row above its twin is no regression.
   // The margin bounds the effect of spread. Volatility fails separately and can overlap
   // any list, so an instruction flag alone cannot establish repeatability.

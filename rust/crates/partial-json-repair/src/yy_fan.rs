@@ -8,7 +8,7 @@
 //! A fixed key takes the last member of that name, `*` and key patterns every child in order.
 
 use crate::stored::Reads;
-use crate::yy::{Doc, Kind};
+use crate::yy::{Doc, Kind, Name};
 use crate::{AzaJsonPathSegment, AzaJsonValueTest};
 
 /// The member test of one level, decided once when the level opens, never per member: the
@@ -17,11 +17,8 @@ use crate::{AzaJsonPathSegment, AzaJsonValueTest};
 #[derive(Clone, Copy)]
 pub(crate) enum Keys<'s> {
     All,
-    /// A one- or two-byte prefix, compared as one load: the shape the rival's `starts_with("n")`
-    /// or `starts_with("k1")` literal compiles to. The general byte loop was about 4% of
-    /// `ours-key-wide:wide/4096` samples (`lines.ts`, `fan.rs` prefix loop) and the row's lead gap.
-    Prefix1(u8),
-    Prefix2([u8; 2]),
+    /// A prefix of 1 to 8 bytes, compared as one word.
+    Short(Name<'s>),
     Prefix(&'s [u8]),
     Pattern(&'s crate::AzaJsonKeyPattern<'s>),
 }
@@ -39,10 +36,9 @@ impl<'s> Keys<'s> {
     }
 
     fn prefix(prefix: &'s [u8]) -> Self {
-        match *prefix {
-            [] => Self::All,
-            [a] => Self::Prefix1(a),
-            [a, b] => Self::Prefix2([a, b]),
+        match prefix.len() {
+            0 => Self::All,
+            1..=8 => Self::Short(Name::of(prefix)),
             _ => Self::Prefix(prefix),
         }
     }
@@ -51,8 +47,7 @@ impl<'s> Keys<'s> {
     pub(crate) fn pass(self, name: &[u8]) -> bool {
         match self {
             Self::All => true,
-            Self::Prefix1(a) => name.first() == Some(&a),
-            Self::Prefix2(ab) => name.first_chunk::<2>() == Some(&ab),
+            Self::Short(prefix) => prefix.starts(name),
             // A byte loop, not `starts_with`: prefixes are a few bytes, and `starts_with` on a
             // runtime slice is a `memcmp` call per key.
             Self::Prefix(prefix) => {
@@ -71,6 +66,32 @@ struct Level<'s> {
     left: usize,
     object: bool,
     keys: Keys<'s>,
+}
+
+impl Level<'_> {
+    /// The next child it names, if one is left.
+    #[inline(always)]
+    fn child(&mut self, doc: &Doc) -> Option<usize> {
+        if self.left == 0 {
+            return None;
+        }
+        if !self.object {
+            let value = self.next;
+            self.next = doc.next(value);
+            self.left -= 1;
+            return Some(value);
+        }
+        let found = match self.keys {
+            Keys::All => doc.next_member(self.next, self.left, |_| true),
+            Keys::Short(prefix) => {
+                doc.next_member(self.next, self.left, |own| doc.starts_short(own, prefix))
+            }
+            keys => doc.next_member(self.next, self.left, |own| keys.pass(doc.bytes_of(own))),
+        };
+        let (key, next, left) = found.unwrap_or((0, 0, 0));
+        (self.next, self.left) = (next, left);
+        found.map(|_| key + 1)
+    }
 }
 
 /// Levels kept inline; a longer selection takes a heap stack.
@@ -99,16 +120,8 @@ fn only(doc: &Doc, at: usize, segment: &AzaJsonPathSegment<'_>) -> Option<usize>
         (Kind::Object, AzaJsonPathSegment::Key(want)) => {
             // The LAST member of that name: `Keep` answers a fixed key as `JSON.parse` does, and
             // every other route (the recovering read, `frontier`, `each_query`) answers so too.
-            let want = want.bytes();
-            let mut key = at + 1;
-            let mut last = None;
-            for _ in 0..doc.len(at) {
-                if doc.bytes(key) == want {
-                    last = Some(key + 1);
-                }
-                key = doc.next(key + 1);
-            }
-            last
+            let last = doc.last_named(at, doc.len(at), Name::of(want.bytes()));
+            last.map(core::num::NonZeroUsize::get)
         }
         _ => None,
     }
@@ -157,7 +170,7 @@ fn passes(doc: &Doc, at: usize, test: &AzaJsonValueTest<'_>, reads: Reads) -> bo
         Kind::False => test.text_passes(b"false"),
         Kind::Null => test.text_passes(b"null"),
         Kind::Number | Kind::Uint | Kind::Int | Kind::Float => {
-            test.passes(&crate::document::view::yy_value(doc, at, reads))
+            test.passes(&crate::document::view::yy_scalar(doc, at, reads))
         }
         Kind::Array | Kind::Object | Kind::NonJson => false,
     }
@@ -264,6 +277,7 @@ pub(crate) fn walk_hits(
     };
     // The value the walk stands at, the path's segment to take from there, and the open levels.
     let (mut child, mut next, mut depth) = (root, 0, 0);
+    let passes = |at| test.is_none_or(|test| passes(doc, at, test, reads));
     loop {
         'down: {
             while let Some(segment) = path.get(next)
@@ -281,15 +295,22 @@ pub(crate) fn walk_hits(
                 {
                     return None;
                 }
-                if let Some(open) = level(doc, child, segment) {
+                if let Some(mut open) = level(doc, child, segment) {
+                    if next + 1 == path.len() && !guard.active() {
+                        // Nothing is entered from here, so no level is kept for later.
+                        while let Some(leaf) = open.child(doc) {
+                            if passes(leaf) {
+                                hit(leaf);
+                            }
+                        }
+                        break 'down;
+                    }
                     stack[depth] = (open, next + 1);
                     depth += 1;
                 }
                 break 'down;
             }
-            if let Some(test) = test
-                && !passes(doc, child, test, reads)
-            {
+            if !passes(child) {
                 break 'down;
             }
             if guard.active() && guard.declines(doc, child, doc.next(child)) {
@@ -302,24 +323,11 @@ pub(crate) fn walk_hits(
             let Some((top, behind)) = depth.checked_sub(1).map(|at| &mut stack[at]) else {
                 return Some(());
             };
-            if top.left == 0 {
+            let Some(at) = top.child(doc) else {
                 depth -= 1;
                 continue;
-            }
-            top.left -= 1;
-            child = if top.object {
-                let key = top.next;
-                top.next = doc.next(key + 1);
-                if !top.keys.pass(doc.bytes(key)) {
-                    continue;
-                }
-                key + 1
-            } else {
-                let value = top.next;
-                top.next = doc.next(value);
-                value
             };
-            next = *behind;
+            (child, next) = (at, *behind);
             break;
         }
     }
@@ -367,13 +375,13 @@ pub(crate) fn each_query<T>(
                 match doc.kind(at) {
                     Kind::Str => match doc.text(at) {
                         Some(text) => Tested::Text(text.as_bytes()),
-                        None => Tested::Value(crate::document::view::yy_value(doc, at, reads)),
+                        None => Tested::Value(crate::document::view::yy_scalar(doc, at, reads)),
                     },
                     Kind::True => Tested::Text(b"true"),
                     Kind::False => Tested::Text(b"false"),
                     Kind::Null => Tested::Text(b"null"),
                     Kind::Number | Kind::Uint | Kind::Int | Kind::Float => {
-                        Tested::Value(crate::document::view::yy_value(doc, at, reads))
+                        Tested::Value(crate::document::view::yy_scalar(doc, at, reads))
                     }
                     Kind::Array | Kind::Object | Kind::NonJson => Tested::Nothing,
                 }
@@ -416,10 +424,11 @@ pub(crate) fn each_query<T>(
             }
             Pick::Key(key) if object && !occurrences => {
                 // The last member of that name (Keep's answer through a fixed key).
+                let key = Name::of(key);
                 let mut last = None;
                 let mut k = first;
                 for i in 0..len {
-                    if doc.bytes(k) == key {
+                    if doc.is_named(k, key) {
                         last = Some((k, i));
                     }
                     k = doc.next(k + 1);
@@ -516,7 +525,7 @@ fn superseded(
     key: usize,
     gone: &mut Option<alloc::vec::Vec<bool>>,
 ) -> bool {
-    if len <= crate::document::store::INDEXED {
+    if len <= crate::document::key_index::INDEXED {
         let name = doc.bytes(key);
         let mut k = doc.next(key + 1);
         for _ in at + 1..len {
@@ -545,7 +554,7 @@ fn superseded(
 }
 
 /// The member values named `key` beneath the value at `root`, itself included, into `out` in the
-/// order of the input; of a name an object repeats, the last (as `Keep` answers a lookup).
+/// order of the input, behind what stands there; of a name an object repeats, the last (as `Keep` answers a lookup).
 ///
 /// Every value is only compared with the key by its tag. What holds a string that spells it is found
 /// from there, by a walk that goes on from the last one found, so a name that is rare or absent costs
@@ -559,48 +568,139 @@ pub(crate) fn members_named(
 ) {
     const REPLACED: usize = usize::MAX;
     around.clear();
-    let mut replaced = false;
-    for at in root + 1..doc.next(root) {
-        if !doc.spells(at, key) {
+    let (start, mut replaced) = (out.len(), false);
+    for at in doc.that_read(Name::of(key), root + 1..doc.next(root)) {
+        let Some(object) = object_with(doc, root, at, around) else {
             continue;
+        };
+        if let Some(before) = object.found.replace(out.len()) {
+            out[before] = REPLACED;
+            replaced = true;
         }
-        while around.last().is_some_and(|top| doc.next(top.at) <= at) {
-            around.pop();
-        }
-        if around.is_empty() {
-            around.push(Around::of(root));
-        }
-        while let Some(top) = around.last_mut() {
-            let name = usize::from(doc.kind(top.at) == Kind::Object);
-            while doc.next(top.child + name) <= at {
-                top.child = doc.next(top.child + name);
-            }
-            if top.child == at && name == 1 {
-                if let Some(before) = top.found.replace(out.len()) {
-                    out[before] = REPLACED;
-                    replaced = true;
-                }
-                out.push(at + 1);
-                break;
-            }
-            let value = top.child + name;
-            if value == at {
-                break;
-            }
-            around.push(Around::of(value));
-        }
+        out.push(at + 1);
     }
     if replaced {
-        out.retain(|&at| at != REPLACED);
+        // Those of an earlier call are no part of it.
+        let mut kept = start;
+        for nth in start..out.len() {
+            if out[nth] != REPLACED {
+                out[kept] = out[nth];
+                kept += 1;
+            }
+        }
+        out.truncate(kept);
     }
 }
 
-/// A container around the place [`members_named`] came to.
+/// The member values named by the last of `keys` that stand in a value named by the one before it, and so
+/// on: `..a..b..c`, beneath the value at `root`, itself included, into `out` behind what stands there. Each once,
+/// in no order that is promised.
+///
+/// One pass however many names. Inside a value named `a` only `b` is looked for: another `a` in there leads to
+/// nothing the first does not.
+fn members_in_turn(
+    doc: &Doc,
+    root: usize,
+    keys: &[&[u8]],
+    around: &mut alloc::vec::Vec<Around>,
+    out: &mut alloc::vec::Vec<usize>,
+) {
+    if let [key] = keys {
+        return members_named(doc, root, key, around, out);
+    }
+    around.clear();
+    let start = out.len();
+    // Where the values named so far end, each inside the one before it.
+    let mut ends = alloc::vec![doc.next(root)];
+    let mut from = root + 1;
+    while let Some(&end) = ends.last() {
+        let mut met = doc.that_read(Name::of(keys[ends.len() - 1]), from..end);
+        let Some(at) = met.next() else {
+            ends.pop();
+            from = end;
+            continue;
+        };
+        from = at + 1;
+        let Some(object) = object_with(doc, root, at, around) else {
+            continue;
+        };
+        if object.found.replace(at).is_some() {
+            // An object repeats a name, and its last member alone counts: what was found below another is
+            // taken back, and one name is looked for after the other.
+            out.truncate(start);
+            return members_one_by_one(doc, root, keys, around, out);
+        }
+        if ends.len() == keys.len() {
+            out.push(at + 1);
+        } else {
+            ends.push(doc.next(at + 1));
+        }
+    }
+}
+
+/// [`members_in_turn`] with a pass for each name over what lies below the values of the one before.
+#[cold]
+fn members_one_by_one(
+    doc: &Doc,
+    root: usize,
+    keys: &[&[u8]],
+    around: &mut alloc::vec::Vec<Around>,
+    out: &mut alloc::vec::Vec<usize>,
+) {
+    let mut roots = alloc::vec![root];
+    for key in keys {
+        let mut found = alloc::vec::Vec::new();
+        // A value inside another one here is searched with it.
+        let mut covered = 0;
+        for root in roots {
+            if root >= covered {
+                covered = doc.next(root);
+                members_named(doc, root, key, around, &mut found);
+            }
+        }
+        roots = found;
+    }
+    out.extend(roots);
+}
+
+/// The object a member of which has its key at `at`, beneath the value at `root`; `None`: the string there is
+/// a value. `around` holds the way to the place asked for before, which does not stand behind this one.
+#[inline]
+fn object_with<'a>(
+    doc: &Doc,
+    root: usize,
+    at: usize,
+    around: &'a mut alloc::vec::Vec<Around>,
+) -> Option<&'a mut Around> {
+    while around.last().is_some_and(|top| doc.next(top.at) <= at) {
+        around.pop();
+    }
+    if around.is_empty() {
+        around.push(Around::of(root));
+    }
+    loop {
+        let top = around.last_mut()?;
+        let name = usize::from(doc.kind(top.at) == Kind::Object);
+        while doc.next(top.child + name) <= at {
+            top.child = doc.next(top.child + name);
+        }
+        let value = top.child + name;
+        if top.child == at && name == 1 {
+            return around.last_mut();
+        }
+        if value == at {
+            return None;
+        }
+        around.push(Around::of(value));
+    }
+}
+
+/// A container around the place [`object_with`] came to.
 pub(crate) struct Around {
     at: usize,
     /// The child reached in it: a member's key, an item.
     child: usize,
-    /// Which of the values found is a member of it.
+    /// Which of the values found is a member of it, as who looks for it counts them.
     found: Option<usize>,
 }
 
@@ -636,16 +736,27 @@ pub(crate) fn frontier(
     if matches!(path.last(), Some(AzaJsonPathSegment::AnyDepth)) {
         return None;
     }
+    // What the path names is met in document order, and once: no list is needed to tell that.
+    if let [AzaJsonPathSegment::AnyDepth, below] = path {
+        let nth = match below {
+            AzaJsonPathSegment::Any => Some(None),
+            AzaJsonPathSegment::Index(nth) => Some(Some(*nth)),
+            _ => None,
+        };
+        if let Some(nth) = nth {
+            each_below(doc, root, nth, hit);
+            return Some(());
+        }
+    }
     struct Frame {
         end: usize,
         object: bool,
         key_next: bool,
-        /// `..` fused with the `Key` after it: this object's latest member value under that key.
-        last: Option<usize>,
     }
     let mut nodes: alloc::vec::Vec<usize> = alloc::vec![root];
     let mut next: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
     let mut stack: alloc::vec::Vec<Frame> = alloc::vec::Vec::new();
+    let mut around = alloc::vec::Vec::new();
     let mut deep = 0;
     let mut step = 0;
     while let Some(segment) = path.get(step) {
@@ -653,19 +764,13 @@ pub(crate) fn frontier(
         next.clear();
         match segment {
             AzaJsonPathSegment::Key(key) => {
-                let key = key.as_str()?.as_bytes();
+                let key = Name::of(key.as_str()?.as_bytes());
                 for &node in &nodes {
                     if doc.kind(node) != Kind::Object {
                         continue;
                     }
-                    let (mut member, mut last) = (node + 1, None);
-                    for _ in 0..doc.len(node) {
-                        if doc.bytes(member) == key {
-                            last = Some(member + 1);
-                        }
-                        member = doc.next(member + 1);
-                    }
-                    next.extend(last);
+                    let last = doc.last_named(node, doc.len(node), key);
+                    next.extend(last.map(core::num::NonZeroUsize::get));
                 }
             }
             AzaJsonPathSegment::Index(want) => {
@@ -692,18 +797,21 @@ pub(crate) fn frontier(
                 // flat layout stores beside their values: each open object frame remembers whether
                 // its next child is a key.
                 //
-                // `..` then `Key(k)` is fused: the `Key` step would keep only values under `k` from
-                // a list of every node, so the scan compares each member key instead and lists only
-                // those values (`rs-user-mention` spent a third of its row listing every node).
-                // `Keep` answers an object's LAST repeat, so a frame holds its latest match and
-                // emits it when the frame closes.
-                let fused = match path.get(step) {
-                    Some(AzaJsonPathSegment::Key(key)) => {
-                        step += 1;
-                        Some(key.as_str()?.as_bytes())
+                // `..` then `Key(k)` is one search for the key: a list of every node would hold nearly
+                // all of them for nothing.
+                // Names with nothing but another `..` between them are looked for in the same pass.
+                let mut keys = alloc::vec::Vec::new();
+                while let Some(AzaJsonPathSegment::Key(key)) = path.get(step) {
+                    keys.push(key.as_str()?.as_bytes());
+                    step += 1;
+                    if !matches!(
+                        path.get(step..step + 2),
+                        Some([AzaJsonPathSegment::AnyDepth, AzaJsonPathSegment::Key(_)])
+                    ) {
+                        break;
                     }
-                    _ => None,
-                };
+                    step += 1;
+                }
                 // After an earlier `..` the list holds nodes inside each other's subtrees; scanning
                 // each one's range read nested subtrees once per enclosing listed node (89% of
                 // `rs-ast-nested-inner`). Sorted ids are document order, so a node below the end of
@@ -716,13 +824,16 @@ pub(crate) fn frontier(
                     }
                     let end = doc.next(node);
                     covered = end;
+                    if !keys.is_empty() {
+                        members_in_turn(doc, node, &keys, &mut around, &mut next);
+                        continue;
+                    }
                     stack.clear();
                     let mut at = node;
                     while at < end {
                         while let Some(frame) = stack.last()
                             && at >= frame.end
                         {
-                            next.extend(frame.last);
                             stack.pop();
                         }
                         if let Some(frame) = stack.last_mut()
@@ -731,31 +842,20 @@ pub(crate) fn frontier(
                             // Flips on every child: key, value, key, value.
                             frame.key_next = !frame.key_next;
                             if frame.key_next {
-                                if let Some(key) = fused
-                                    && doc.bytes(at) == key
-                                {
-                                    frame.last = Some(at + 1);
-                                }
                                 at += 1;
                                 continue;
                             }
                         }
-                        if fused.is_none() {
-                            next.push(at);
-                        }
+                        next.push(at);
                         match doc.kind(at) {
                             Kind::Object | Kind::Array if doc.len(at) > 0 => stack.push(Frame {
                                 end: doc.next(at),
                                 object: doc.kind(at) == Kind::Object,
                                 key_next: false,
-                                last: None,
                             }),
                             _ => {}
                         }
                         at += 1;
-                    }
-                    while let Some(frame) = stack.pop() {
-                        next.extend(frame.last);
                     }
                 }
             }
@@ -786,6 +886,56 @@ pub(crate) fn frontier(
     Some(())
 }
 
+/// Hands `hit` every value below the one at `root`, at any depth, or of each list only item `nth`. In one
+/// pass: values stand in reading order, a key in front of its value.
+fn each_below(doc: &Doc, root: usize, nth: Option<usize>, hit: &mut impl FnMut(usize)) {
+    /// A container the scan is in.
+    #[derive(Clone, Copy)]
+    struct Inside {
+        end: usize,
+        object: bool,
+        /// Of a list, how many of its items were passed.
+        items: usize,
+    }
+    let enter = |at: usize| {
+        let kind = doc.kind(at);
+        matches!(kind, Kind::Array | Kind::Object).then(|| Inside {
+            end: doc.next(at),
+            object: kind == Kind::Object,
+            items: 0,
+        })
+    };
+    let Some(mut inside) = enter(root) else {
+        return;
+    };
+    let mut around: alloc::vec::Vec<Inside> = alloc::vec::Vec::new();
+    let mut at = root + 1;
+    loop {
+        while at >= inside.end {
+            let Some(outer) = around.pop() else {
+                return;
+            };
+            inside = outer;
+        }
+        at += usize::from(inside.object);
+        match nth {
+            None => hit(at),
+            Some(nth) => {
+                if !inside.object {
+                    if inside.items == nth {
+                        hit(at);
+                    }
+                    inside.items += 1;
+                }
+            }
+        }
+        if let Some(inner) = enter(at) {
+            around.push(core::mem::replace(&mut inside, inner));
+        }
+        at += 1;
+    }
+}
+
 /// The ids of `node`'s children (an object's member values), in order; nothing for a scalar.
 fn children(doc: &Doc, node: usize, out: &mut alloc::vec::Vec<usize>) {
     let object = match doc.kind(node) {
@@ -800,5 +950,172 @@ fn children(doc: &Doc, node: usize, out: &mut alloc::vec::Vec<usize>) {
         }
         out.push(at);
         at = doc.next(at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::String, vec::Vec};
+
+    use crate::yy::{Doc, Kind};
+    use crate::{AzaJson, AzaJsonParser, AzaJsonPathSegment as Segment, canonical_of};
+
+    /// What the paths mean, told by walking the value a caller gets.
+    fn below(value: &AzaJson<'_>, nth: Option<usize>, found: &mut Vec<String>) {
+        let mut take = |at: Option<usize>, child: &AzaJson<'_>| {
+            if nth.is_none() || nth == at {
+                found.push(canonical_of(child));
+            }
+            below(child, nth, found);
+        };
+        match value {
+            AzaJson::Array(items) => {
+                items
+                    .iter()
+                    .enumerate()
+                    .for_each(|(at, item)| take(Some(at), &item));
+            }
+            AzaJson::Object(members) => members
+                .members()
+                .for_each(|(_, member)| take(None, &member)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_value_below_is_met_once_and_in_order() {
+        let small = [
+            "1",
+            "[]",
+            "{}",
+            "\"a\"",
+            "[2,[3]]",
+            "{\"b\":[4,{}],\"c\":{\"d\":5}}",
+        ];
+        for first in small {
+            for second in small {
+                for text in [
+                    String::from(first),
+                    format!("[{first},{second}]"),
+                    format!("{{\"x\":{first},\"y\":[[{second},{first}],{second}]}}"),
+                ] {
+                    let value = crate::parse(text.as_str()).expect("clean").value;
+                    for (step, nth) in [
+                        (Segment::Any, None),
+                        (Segment::Index(0), Some(0)),
+                        (Segment::Index(1), Some(1)),
+                    ] {
+                        let mut want = Vec::new();
+                        below(&value.root(), nth, &mut want);
+                        let path = Vec::from([Segment::AnyDepth, step]);
+                        let selected = AzaJsonParser::default().select(Vec::from([path]));
+                        let selected = selected.expect("a path");
+                        let mut found = Vec::new();
+                        let left = selected.for_each_match(text.as_bytes(), |value| {
+                            found.push(canonical_of(&value))
+                        });
+                        assert!(left.is_none(), "{text} is clean");
+                        assert_eq!(found, want, "{nth:?} of {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the steps of a path lead to, each worked out for every value alone: `None` for `..`.
+    fn steps(doc: &Doc, root: usize, path: &[Option<&str>]) -> Vec<usize> {
+        // The members and items of each value, a repeated name told by its last member.
+        let children = |at: usize| -> Vec<(Option<&[u8]>, usize)> {
+            let mut children: Vec<(Option<&[u8]>, usize)> = Vec::new();
+            let mut child = at + 1;
+            for _ in 0..doc.len(at) {
+                let key = (doc.kind(at) == Kind::Object).then(|| doc.bytes(child));
+                child += usize::from(key.is_some());
+                children.retain(|(own, _)| key.is_none() || *own != key);
+                children.push((key, child));
+                child = doc.next(child);
+            }
+            children
+        };
+        let children = |at| match doc.kind(at) {
+            Kind::Object | Kind::Array => children(at),
+            _ => Vec::new(),
+        };
+        let mut nodes = Vec::from([root]);
+        for step in path {
+            let mut next = Vec::new();
+            for &node in &nodes {
+                match step {
+                    None => next.extend(node..doc.next(node)),
+                    Some(name) => next.extend(
+                        (children(node).iter())
+                            .filter(|(key, _)| *key == Some(name.as_bytes()))
+                            .map(|(_, value)| value),
+                    ),
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            nodes = next;
+        }
+        nodes
+    }
+
+    /// Objects and lists of three names, three deep: names inside each other, repeated, and as values.
+    #[test]
+    fn names_below_each_other_are_found_as_one_step_after_the_other_finds_them() {
+        fn write(random: &mut u32, depth: usize, text: &mut String) {
+            let mut below = |most: u32| {
+                *random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (*random >> 16) % most
+            };
+            let (kind, len) = (if depth == 0 { 2 } else { below(3) }, below(4));
+            let names = [0; 3].map(|_| ["\"a\"", "\"b\"", "\"c\""][below(3) as usize]);
+            if kind == 2 {
+                text.push_str(["1", "\"a\"", "\"b\"", "[]"][len as usize]);
+                return;
+            }
+            text.push(['{', '['][kind as usize]);
+            for (nth, name) in names.iter().take(len as usize).enumerate() {
+                text.push_str(if nth > 0 { "," } else { "" });
+                if kind == 0 {
+                    text.push_str(name);
+                    text.push(':');
+                }
+                write(random, depth - 1, text);
+            }
+            text.push(['}', ']'][kind as usize]);
+        }
+        let (a, b, c, deep) = (Some("a"), Some("b"), Some("c"), None);
+        let paths: [&[Option<&str>]; 7] = [
+            &[deep, a],
+            &[deep, a, deep, b],
+            &[deep, a, deep, a],
+            &[deep, a, deep, a, deep, b],
+            &[deep, a, deep, b, c],
+            &[a, deep, b, deep, c],
+            &[deep, a, b, deep, c, deep, a],
+        ];
+        let (mut random, mut met, mut repeated) = (7, 0, 0);
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            write(&mut random, 5, &mut text);
+            let read = crate::parse(text.as_str()).expect("clean").value;
+            let Some(doc) = read.yy_doc() else { continue };
+            repeated += usize::from(doc.repeats_key());
+            for path in paths {
+                let segments: Vec<Segment<'_>> = (path.iter())
+                    .map(|step| step.map_or(Segment::AnyDepth, |name| Segment::Key(name.into())))
+                    .collect();
+                let mut found = Vec::new();
+                super::frontier(doc, Doc::ROOT, &segments, &mut |at| found.push(at));
+                met += found.len();
+                assert_eq!(found, steps(doc, Doc::ROOT, path), "{path:?} in {text}");
+            }
+        }
+        assert!(
+            met > 10_000 && repeated > 1_000,
+            "{met} found, {repeated} repeat a name"
+        );
     }
 }

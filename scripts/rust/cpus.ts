@@ -5,10 +5,11 @@
  * Compares whole calls of the crate with an earlier commit: here within the minute, and on processors
  * this machine does not have.
  *
- * `here <commit> <call>...`
+ * `here <commit> [<call>...]`
  *                   counts instructions and cycles of the working tree against `<commit>`, built for
  *                   this machine and for x86_64 with AVX2, which it translates: a gain on one that
- *                   costs the other shows at once
+ *                   costs the other shows at once. Without calls named, every published file through
+ *                   every main call, and it fails when one costs more
  * `push`            sends the files of the checked commit to `origin` and collects what the free
  *                   runners print
  * `collect`         waits for the last run and prints it, pushing nothing
@@ -21,7 +22,7 @@
  * pushes a tag and writes to no branch but its own.
  */
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, readdirSync } from "node:fs";
 import { cpus } from "node:os";
 import { basename, join } from "node:path";
 
@@ -53,9 +54,17 @@ const CALLS = [
   "ours:poet",
   "ours:github_events",
   "ours:twitterescaped",
+  // One long text full of escapes, and many with few: both are read by blocks once long enough, which only
+  // pays where the processor cannot foresee the escapes.
+  "ours:event_stacktrace_10kb",
+  "ours-stream:event_stacktrace_10kb@4096",
+  "ours-stream:gsoc-2018@4096",
   "ours:jiter-string_array",
   "ours:jiter-short_numbers",
   "ours-repair:twitter",
+  "ours-typed:twitter",
+  "ours-skip:twitter",
+  "ours-skip:jiter-string_array",
   "ours-stream:twitter@4096",
   "ours-view:github_events@4096",
   "ours-view:github_events@16",
@@ -65,6 +74,10 @@ const CALLS = [
   "ours-last:twitter",
   "ours-last-parse:twitter",
   "ours-write:twitter",
+  // Into a value read before: one path, then a thousand records by place and by name.
+  "ours-pointer:twitter",
+  "ours-items:twitter",
+  "ours-members:twitter",
   // The same text in another form took up to forty times as much, and no row showed it.
   "ours-utf16:poet",
   "ours-lone:twitter",
@@ -250,9 +263,47 @@ const time = async () => {
   );
 };
 
-/** The loop while a change is made: only the crate is built, no rival, so an answer takes a minute. */
-const here = async (commit: string, calls: readonly string[]) => {
-  if (calls.length === 0) throw new Error(`name calls, such as ${CALLS.slice(0, 3).join(" ")}`);
+/** What one call costs, the same to a few thousandths of a percent under any load (`least` in
+ * `rust/bench/lean/src/rusage.rs`). */
+interface Cost {
+  readonly insn: number;
+  readonly cycles: number;
+  readonly answer: number;
+}
+/** Every published file through the calls most work goes through, and one row of each other call. */
+const everyCall = (cases: string) => [
+  ...new Set([
+    ...readdirSync(cases)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => name.slice(0, -".json".length))
+      .flatMap((name) =>
+        [
+          "ours:",
+          // Loops of their own around the same steps: what `parse` gains, these have lost.
+          "ours-converted:",
+          "ours-iter:",
+          "ours-repair:",
+          "ours-stream:|@4096",
+          "ours-stream:|@16",
+          "ours-view:|@4096",
+        ].map((call) => (call.includes("|") ? call.replace("|", name) : call + name)),
+      ),
+    ...CALLS,
+  ]),
+];
+/** Below this a ratio is the last digit of the count. */
+const LEVEL = 0.0005;
+/** How often a call that looks dearer is counted again. */
+const TURNS = 12;
+const least = (a: Cost, b: Cost): Cost => ({
+  insn: Math.min(a.insn, b.insn),
+  cycles: Math.min(a.cycles, b.cycles),
+  answer: a.answer === b.answer ? a.answer : Number.NaN,
+});
+
+/** The loop while a change is made: only the crate is built, no rival, so an answer takes a minute.
+ * Without calls named, all of them, and what moved. */
+const here = async (commit: string, named: readonly string[]) => {
   const cases = await benchFiles();
   using old = scratchDir("pjr-cpus-");
   const sources = earlier(commit, old.path);
@@ -262,30 +313,79 @@ const here = async (commit: string, calls: readonly string[]) => {
       Promise.all([lean("before", target, sources), lean("default", target)]),
     ),
   );
-  const env = { PJR_BENCH_CASES: cases, PJR_PROFILE_MS: "150", ROSETTA_ADVERTISE_AVX: "1" };
-  const compared = (call: string, pair: readonly string[]) => {
-    // Other work only adds to a count, so the least of a few runs is the call itself.
-    const [before, after] = pair.map((program) => {
-      const runs = Array.from(
-        { length: 5 },
-        () =>
-          JSON.parse(run([program, ...argumentsOf(call)], { env, quiet: true })) as Measured & {
-            readonly loopInsn: number;
-            readonly loopCycles: number;
-          },
-      );
-      const least = (count: "loopInsn" | "loopCycles") =>
-        Math.min(...runs.map((each) => each[count] / each.calls));
-      return { insn: least("loopInsn"), cycles: least("loopCycles"), answer: runs[0]?.answer ?? 0 };
-    });
-    if (before === undefined || after === undefined || !(before.insn > 0) || after.answer === 0)
-      throw new Error(`no measurement: ${call}`);
-    const ratio = (count: "insn" | "cycles") => (after[count] / before[count]).toFixed(4);
-    const differs = before.answer === after.answer ? "" : ", ANSWERS DIFFER";
-    return `B/A ${ratio("insn")} instructions, ${ratio("cycles")} cycles${differs}`;
+  const env = {
+    ...process.env,
+    PJR_BENCH_CASES: cases,
+    PJR_LEAST: "1",
+    ROSETTA_ADVERTISE_AVX: "1",
   };
-  for (const call of calls)
-    console.log(`\`${call}\` ${programs.map((pair) => compared(call, pair)).join("; x86 ")}`);
+  const cost = async (program: string, call: string) => {
+    const child = Bun.spawn([program, ...argumentsOf(call)], { env, stderr: "pipe" });
+    const [out, err, code] = await Promise.all([
+      child.stdout.text(),
+      child.stderr.text(),
+      child.exited,
+    ]);
+    if (code !== 0) throw new Error(`${call}: ${err}`);
+    return JSON.parse(out) as Cost;
+  };
+  const calls = named.length > 0 ? named : everyCall(cases);
+  const left = [...calls.entries()];
+  const lines: { text: string; most: number; fewest: number }[] = [];
+  const refused: string[] = [];
+  // A few at a time: more would only wait for each other.
+  const work = async () => {
+    for (let next = left.shift(); next !== undefined; next = left.shift()) {
+      const [nth, call] = next;
+      const pairs: [Cost, Cost][] = [];
+      for (const [before, after] of programs) {
+        // oxlint-disable-next-line no-await-in-loop -- one program at a time: both at once would slow each other
+        let pair: [Cost, Cost] = [await cost(before, call), await cost(after, call)];
+        // Fresh memory and the translation of x86 move some counts by a few percent, and only upwards.
+        // What costs more after many turns of both programs does so by itself.
+        for (let turn = 0; turn < TURNS && pair[1].insn > pair[0].insn * (1 + LEVEL); turn++)
+          pair = [
+            // oxlint-disable-next-line no-await-in-loop -- as above
+            least(pair[0], await cost(before, call)),
+            // oxlint-disable-next-line no-await-in-loop -- as above
+            least(pair[1], await cost(after, call)),
+          ];
+        pairs.push(pair);
+      }
+      // A file no value stands in is no work to compare.
+      if (pairs.every(([before, after]) => before.answer === 0 && after.answer === 0)) {
+        refused.push(call);
+        continue;
+      }
+      const ratios = pairs.map(([before, after]) => after.insn / before.insn);
+      const text = pairs.map(([before, after], cpu) => {
+        const differs = before.answer === after.answer ? "" : ", ANSWERS DIFFER";
+        return `B/A ${ratios[cpu]?.toFixed(4)} instructions, ${(after.cycles / before.cycles).toFixed(4)} cycles${differs}`;
+      });
+      const differs = text.some((each) => each.includes("DIFFER"));
+      lines[nth] = {
+        text: `\`${call}\` ${text.join("; x86 ")}`,
+        most: differs ? Infinity : Math.max(...ratios),
+        fewest: Math.min(...ratios),
+      };
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, work));
+  const all = lines.filter(Boolean);
+  if (named.length > 0) {
+    for (const { text } of all) console.log(text);
+    if (refused.length > 0) throw new Error(`no answer: ${refused.join(" ")}`);
+    return;
+  }
+  const worse = all.filter(({ most }) => most > 1 + LEVEL).toSorted((a, b) => b.most - a.most);
+  const better = all.filter(({ most, fewest }) => most <= 1 + LEVEL && fewest < 1 - LEVEL);
+  console.log(
+    `WORSE ${worse.length}, better ${better.length}, of ${all.length} calls; ${refused.length} without an answer`,
+  );
+  for (const { text } of worse) console.log(`worse ${text}`);
+  for (const { text } of better.toSorted((a, b) => a.fewest - b.fewest).slice(0, 12))
+    console.log(`better ${text}`);
+  if (worse.length > 0) process.exitCode = 1;
 };
 
 /** The programs run from a folder of their own on the other machine, which is removed with them. */
@@ -453,7 +553,7 @@ else if (verb === "time") await time();
 else if (verb === "remote" && host !== undefined) await remote(host, commit);
 else {
   console.error(
-    "usage: bun scripts/rust/cpus.ts here <commit> <call>... | push | collect | remote <host> [<commit>] | answers | time",
+    "usage: bun scripts/rust/cpus.ts here <commit> [<call>...] | push | collect | remote <host> [<commit>] | answers | time",
   );
   process.exit(2);
 }

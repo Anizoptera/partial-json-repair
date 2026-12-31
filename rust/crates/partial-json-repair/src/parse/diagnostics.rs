@@ -24,7 +24,8 @@ fn recovered<'a>(
     later: &crate::yy::roots::Later,
 ) -> AzaJsonDiagnostics<'a> {
     let (source, start) = whole.source();
-    let mut by_kind = log.earlier.clone();
+    let seldom = log.seldom.as_ref();
+    let mut by_kind = seldom.map_or_else(Vec::new, |seldom| seldom.earlier.clone());
     for repair in &log.repairs {
         match by_kind.iter_mut().find(|(seen, _)| *seen == repair.kind) {
             Some((_, count)) => *count += repair.times,
@@ -51,9 +52,9 @@ fn recovered<'a>(
             value_index: log.index,
         })
         .collect();
-    let blocked = log
-        .blocked
+    let blocked = seldom
         .iter()
+        .flat_map(|seldom| &seldom.blocked)
         .map(|&(key, count)| (options.dangerous_key_name(key), count))
         .collect();
     let mut report = assemble(

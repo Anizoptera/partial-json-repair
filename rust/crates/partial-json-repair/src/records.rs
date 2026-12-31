@@ -5,13 +5,15 @@
 //! split across reads decodes exactly as it would whole (HLD P3). A block is read only when the
 //! queue of decoded records is empty, so memory holds one block plus the open record.
 
-use alloc::collections::VecDeque;
+use alloc::boxed::Box;
 use std::io::Read;
 
 use crate::read::{AzaJsonReadChunks, read_chunks};
 
 use crate::de::{AzaJsonConverted, AzaJsonTypedFailure, convert_source};
-use crate::{AzaJsonCompletion, AzaJsonParser, AzaJsonStreamItem, AzaJsonStreamParser};
+use crate::{
+    AzaJsonFailed, AzaJsonOwnedStreamItem, AzaJsonParsedStream, AzaJsonParser, AzaJsonStreamFailure,
+};
 
 /// One record as its type, and what a caller keeping the source text needs beside it.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,12 +30,8 @@ pub struct AzaJsonRecord<T> {
 }
 
 /// Iterator returned by [`AzaJsonParser::records`].
-pub struct AzaJsonRecords<R, T> {
-    chunks: AzaJsonReadChunks<R>,
-    stream: AzaJsonStreamParser,
-    read: usize,
-    queue: VecDeque<AzaJsonStreamItem<'static>>,
-    ended: bool,
+pub struct AzaJsonRecords<R: Read, T> {
+    values: AzaJsonParsedStream<AzaJsonReadChunks<R>, std::io::Error>,
     /// `parse_typed`'s rule: an unpaired surrogate becomes `MALFORMED_BYTE` and is listed, except under
     /// `fail_fast`, so a record reads the same through every typed door.
     replace: bool,
@@ -51,20 +49,13 @@ impl AzaJsonParser {
         &self,
         reader: R,
     ) -> AzaJsonRecords<R, T> {
-        // Spans supply record offsets. Configuration failure must enter the queue before a Read
-        // call; otherwise an invalid selector consumes bytes and can masquerade as an I/O error.
-        let mut stream = AzaJsonStreamParser::reader(Self {
+        // So that each record tells where it ends.
+        let parser = Self {
             locations: true,
             ..self.clone()
-        });
-        let initial = stream.initial_failure();
-        let ended = initial.is_some();
+        };
         AzaJsonRecords {
-            chunks: read_chunks(reader),
-            stream,
-            read: 0,
-            queue: initial.into_iter().collect(),
-            ended,
+            values: AzaJsonParsedStream::records(read_chunks(reader), parser),
             replace: !self.fail_fast,
             _type: core::marker::PhantomData,
         }
@@ -75,50 +66,39 @@ impl<R: Read, T: serde::de::DeserializeOwned> Iterator for AzaJsonRecords<R, T> 
     type Item = Result<AzaJsonRecord<T>, AzaJsonTypedFailure<'static>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.queue.is_empty() {
-            if self.ended {
-                return None;
-            }
-            match self.chunks.next() {
-                None => {
-                    self.ended = true;
-                    self.queue.extend(self.stream.end());
-                }
-                Some(Err(error)) => {
-                    self.ended = true;
-                    let (recovered, diagnostics) =
-                        crate::stream::recover_source_tail(self.stream.end());
-                    self.stream.close();
-                    return Some(Err(AzaJsonTypedFailure::Io {
-                        cause: error,
-                        recovered,
-                        diagnostics,
-                    }));
-                }
-                Some(Ok(block)) => {
-                    self.read += block.len();
-                    self.queue.extend(self.stream.feed(block));
-                }
-            }
-        }
-        let item = self.queue.pop_front()?;
+        let item = self.values.next()?;
         Some(self.typed(item))
     }
 }
 
-impl<R, T: serde::de::DeserializeOwned> AzaJsonRecords<R, T> {
+impl<R: Read, T: serde::de::DeserializeOwned> AzaJsonRecords<R, T> {
     fn typed(
         &self,
-        item: AzaJsonStreamItem<'static>,
+        item: AzaJsonOwnedStreamItem<std::io::Error>,
     ) -> Result<AzaJsonRecord<T>, AzaJsonTypedFailure<'static>> {
-        let success = item.map_err(AzaJsonTypedFailure::Recovery)?;
-        if let Some(AzaJsonCompletion { cut: Some(cut), .. }) = success.completion {
+        let mut success = item.map_err(|failed| match failed.failure {
+            AzaJsonStreamFailure::Parse(failure) => {
+                AzaJsonTypedFailure::Recovery(Box::new(AzaJsonFailed {
+                    failure,
+                    diagnostics: failed.diagnostics,
+                }))
+            }
+            AzaJsonStreamFailure::SourceFailed { cause, recovered } => AzaJsonTypedFailure::Io {
+                cause,
+                recovered,
+                diagnostics: failed.diagnostics,
+            },
+        })?;
+        if let Some(cut) = success.completion.as_mut().and_then(|read| read.cut.take()) {
             return Err(AzaJsonTypedFailure::Cut {
                 recovered: success.value,
                 cut,
             });
         }
-        let end = success.span.map_or(self.read, |span| span.end.offset);
+        let span = success.span.map(|span| span.end.offset);
+        let end = span.or_else(|| self.values.last_end());
+        debug_assert!(end.is_some(), "a value of a stream asked for places");
+        let end = end.unwrap_or(0);
         let value = success.value;
         match convert_source(value.root(), None, None, self.replace) {
             Ok(converted) => Ok(AzaJsonRecord {

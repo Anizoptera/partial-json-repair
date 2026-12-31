@@ -32,9 +32,9 @@
     "commit": "aa6f78c5"
   },
   "ours-change-view:ladder/65536@4096": {
-    "perByte": 13.948544413955522,
+    "perByte": 12.533937685685991,
     "adapter": "jobs::change_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 18
   },
   "ours-change-view:ladder/65536@tokens": {
@@ -44,21 +44,21 @@
     "answer": 7267
   },
   "ours-change-view:transcript/1024@4096": {
-    "perByte": 8.406391086030425,
+    "perByte": 8.399220272904484,
     "adapter": "jobs::change_view_stream",
-    "commit": "cc0f1595",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-change-view:transcript/1024@tokens": {
-    "perByte": 130.12426045520198,
+    "perByte": 128.07699100714007,
     "adapter": "jobs::change_view_stream",
-    "commit": "337e63ec",
+    "commit": "5081264b",
     "answer": 112
   },
   "ours-change-view:transcript/32768@4096": {
-    "perByte": 3.490590044005645,
+    "perByte": 3.2014625434603294,
     "adapter": "jobs::change_view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 10
   },
   "ours-change-view:transcript/32768@tokens": {
@@ -68,15 +68,15 @@
     "answer": 3619
   },
   "ours-converted:file/apache_builds": {
-    "perByte": 5.22026873940201,
+    "perByte": 4.977096837556473,
     "adapter": "ours_converted",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/book": {
-    "perByte": 11.681501142555204,
+    "perByte": 11.155040871934606,
     "adapter": "ours_converted",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/canada": {
@@ -86,9 +86,9 @@
     "answer": 1
   },
   "ours-converted:file/citm_catalog": {
-    "perByte": 10.61918197231781,
+    "perByte": 9.930963283956194,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/event_stacktrace_10kb": {
@@ -98,27 +98,27 @@
     "answer": 1
   },
   "ours-converted:file/fgo": {
-    "perByte": 9.330669179354564,
+    "perByte": 8.339444671462712,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/github_events": {
-    "perByte": 3.8305093447734757,
+    "perByte": 3.762868233043935,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/golang_source": {
-    "perByte": 8.606842849133024,
+    "perByte": 7.940420165815327,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/gsoc-2018": {
-    "perByte": 2.0573286508605033,
+    "perByte": 1.9994368160727285,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/hdfs_log": {
@@ -128,9 +128,9 @@
     "answer": 1
   },
   "ours-converted:file/instruments": {
-    "perByte": 6.026618790577185,
+    "perByte": 5.865447977272108,
     "adapter": "ours_converted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-bigints_array": {
@@ -164,15 +164,15 @@
     "answer": 1
   },
   "ours-converted:file/jiter-medium_response": {
-    "perByte": 6.116678681115519,
+    "perByte": 5.497123228853585,
     "adapter": "ours_converted",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-pass1": {
-    "perByte": 8.57034715589467,
+    "perByte": 7.9890353920888275,
     "adapter": "ours_converted",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-pass2": {
@@ -194,33 +194,33 @@
     "answer": 1
   },
   "ours-converted:file/jiter-short_numbers": {
-    "perByte": 17.183119854752057,
+    "perByte": 14.681399708394084,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-string_array": {
-    "perByte": 8.708645126182471,
+    "perByte": 8.306714285714285,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-string_array_unique": {
-    "perByte": 7.080325079432826,
+    "perByte": 6.7467,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-true_array": {
-    "perByte": 7.464079165161164,
+    "perByte": 6.994833333333332,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-true_object": {
-    "perByte": 6.977312639490593,
+    "perByte": 6.410575539568346,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/jiter-unicode": {
@@ -236,32 +236,33 @@
     "answer": 1
   },
   "ours-converted:file/jiter-x100": {
-    "perByte": 1.9562953027467553,
-    "commit": "f902e495",
+    "perByte": 1.912621359223301,
+    "adapter": "ours_converted",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/log": {
-    "perByte": 4.2386900616293435,
+    "perByte": 4.110758620689655,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/lottie": {
-    "perByte": 15.412822640763334,
+    "perByte": 14.494000256118285,
     "adapter": "ours_converted",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/marine_ik": {
-    "perByte": 11.285332905331964,
+    "perByte": 10.800386195116687,
     "adapter": "ours_converted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/mesh": {
-    "perByte": 11.834956665647946,
+    "perByte": 11.72594275542878,
     "adapter": "ours_converted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/mesh.pretty": {
@@ -277,15 +278,15 @@
     "answer": 1
   },
   "ours-converted:file/otfcc": {
-    "perByte": 13.848363019987772,
+    "perByte": 10.931631957221896,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/poet": {
-    "perByte": 3.26352565163984,
+    "perByte": 3.2032338668944895,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/random": {
@@ -307,39 +308,39 @@
     "answer": 1
   },
   "ours-converted:file/synthea_fhir": {
-    "perByte": 5.723191579660682,
+    "perByte": 5.524030094302953,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/twitter": {
-    "perByte": 4.9093300189479745,
+    "perByte": 4.653735441395056,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/twitterescaped": {
-    "perByte": 6.708604729136032,
+    "perByte": 6.243454929517361,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:file/update-center": {
-    "perByte": 4.688208760179393,
+    "perByte": 4.507864165438184,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:jiter-big": {
-    "perByte": 11.53928009687543,
+    "perByte": 10.804658815024325,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-cjk/1024": {
-    "perByte": 1.4731522202506333,
+    "perByte": 1.4647749510763208,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-cjk/128": {
@@ -361,105 +362,105 @@
     "answer": 1
   },
   "ours-converted:sroot-cjk/384": {
-    "perByte": 2.311799998454125,
+    "perByte": 2.289817232375979,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-cjk/512": {
-    "perByte": 1.9475714544335225,
+    "perByte": 1.931640625,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-cjk/64": {
-    "perByte": 6.8126165236751515,
+    "perByte": 6.661290322580645,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/1024": {
-    "perByte": 8.187448343191294,
+    "perByte": 6.43720703125,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/128": {
-    "perByte": 11.97634297050637,
+    "perByte": 9.7109375,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/192": {
-    "perByte": 10.50802807688315,
+    "perByte": 8.541666666666666,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/256": {
-    "perByte": 9.81283528476907,
+    "perByte": 7.866796875,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/384": {
-    "perByte": 9.180367967529925,
+    "perByte": 7.298958333333334,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/512": {
-    "perByte": 8.696067398993403,
+    "perByte": 6.9216796875,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot-esc/64": {
-    "perByte": 17.08718837786121,
+    "perByte": 14.390625,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/1024": {
-    "perByte": 0.6973170060463277,
+    "perByte": 0.689453125,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/128": {
-    "perByte": 1.6406602007455342,
+    "perByte": 1.578125,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/192": {
-    "perByte": 1.2815227013895687,
+    "perByte": 1.2395833333333333,
     "adapter": "ours_converted",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/256": {
-    "perByte": 1.1016717354183487,
+    "perByte": 1.0703125,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/384": {
-    "perByte": 0.9218974148909452,
+    "perByte": 0.9010416666666666,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/512": {
-    "perByte": 0.8320925332402228,
+    "perByte": 0.81640625,
     "adapter": "ours_converted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:sroot/64": {
-    "perByte": 2.656275023151393,
+    "perByte": 2.515625,
     "adapter": "ours_converted",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-converted:transcript/1024": {
@@ -473,15 +474,15 @@
     "answer": 1
   },
   "ours-exact:floats/4096": {
-    "perByte": 7.078534161722285,
+    "perByte": 6.92473095785975,
     "adapter": "jobs::exact_numbers",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-exact:ladder/65536": {
-    "perByte": 9.146745828955396,
+    "perByte": 8.853477565323379,
     "adapter": "jobs::exact_numbers",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-exact+arbitrary-precision:file/canada": {
@@ -491,9 +492,9 @@
     "answer": 1
   },
   "ours-exact+arbitrary-precision:floats/4096": {
-    "perByte": 7.077264682710189,
+    "perByte": 6.924823931385538,
     "adapter": "jobs::exact_numbers",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-fragments:ladder/65536@4096": {
@@ -515,9 +516,9 @@
     "answer": 1802
   },
   "ours-fragments:messages/32768@tokens": {
-    "perByte": 156.09522495158768,
+    "perByte": 155.745888948323,
     "adapter": "jobs::fragment_stream",
-    "commit": "cc0f1595",
+    "commit": "5081264b",
     "answer": 2460
   },
   "ours-fragments:records-message/32768@4096": {
@@ -527,9 +528,9 @@
     "answer": 1835
   },
   "ours-fragments:records-message/32768@tokens": {
-    "perByte": 202.34574642364652,
+    "perByte": 199.42034740200845,
     "adapter": "jobs::fragment_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 2489
   },
   "ours-fragments:transcript/1024@4096": {
@@ -539,15 +540,15 @@
     "answer": 5
   },
   "ours-fragments:transcript/1024@tokens": {
-    "perByte": 98.4479447299855,
+    "perByte": 98.15945434396077,
     "adapter": "jobs::fragment_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 101
   },
   "ours-fragments:transcript/32768@4096": {
-    "perByte": 8.557261917108892,
+    "perByte": 8.163463533719867,
     "adapter": "jobs::fragment_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 12
   },
   "ours-fragments:transcript/32768@tokens": {
@@ -557,9 +558,9 @@
     "answer": 3604
   },
   "ours-iter:file/jiter-bigints_array": {
-    "perByte": 12.210499295513753,
+    "perByte": 12.097105999200869,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1001
   },
   "ours-iter:file/jiter-doubles_array": {
@@ -581,27 +582,27 @@
     "answer": 501
   },
   "ours-iter:file/jiter-massive_ints_array": {
-    "perByte": 15.2738874431637,
+    "perByte": 8.395775845472631,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1001
   },
   "ours-iter:file/jiter-medium_response": {
-    "perByte": 8.186943770346172,
+    "perByte": 8.128295405753542,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 75
   },
   "ours-iter:file/jiter-pass1": {
-    "perByte": 14.757083538400163,
+    "perByte": 11.146773074253991,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 69
   },
   "ours-iter:file/jiter-pass2": {
-    "perByte": 35.23345530434673,
+    "perByte": 28.709615384615386,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 20
   },
   "ours-iter:file/jiter-sentence": {
@@ -617,27 +618,27 @@
     "answer": 1001
   },
   "ours-iter:file/jiter-string_array": {
-    "perByte": 14.045174671809212,
+    "perByte": 12.042714285714284,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 101
   },
   "ours-iter:file/jiter-true_array": {
-    "perByte": 13.353736041694134,
+    "perByte": 10.852666666666668,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 101
   },
   "ours-iter:file/jiter-true_object": {
-    "perByte": 12.68091140225224,
+    "perByte": 11.026043165467627,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 101
   },
   "ours-iter:file/jiter-unicode": {
-    "perByte": 4.163645852893945,
+    "perByte": 4.16246719160105,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-iter:file/jiter-unicode_dense": {
@@ -647,15 +648,15 @@
     "answer": 1
   },
   "ours-iter:file/jiter-x100": {
-    "perByte": 4.17553239107176,
+    "perByte": 1.6407766990291262,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-iter:jiter-big": {
-    "perByte": 14.866009524820988,
+    "perByte": 14.175090878940495,
     "adapter": "jobs::direct::ours_iter",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 252840
   },
   "ours-key-prefix-text:ladder/1024": {
@@ -669,15 +670,15 @@
     "answer": 628
   },
   "ours-key-prefix:ladder/1024": {
-    "perByte": 15.239369706533642,
+    "perByte": 12.033528265107211,
     "adapter": "jobs::key_prefix",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-key-prefix:ladder/65536": {
-    "perByte": 14.00746130778949,
+    "perByte": 10.425428506132398,
     "adapter": "jobs::key_prefix",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-key-wide-text:wide/4096": {
@@ -686,9 +687,9 @@
     "answer": 1112
   },
   "ours-key-wide:wide/4096": {
-    "perByte": 13.627735557776516,
+    "perByte": 13.08898861431735,
     "adapter": "jobs::key_wide",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1112
   },
   "ours-malformed:transcript/32768": {
@@ -703,15 +704,15 @@
     "answer": 24513
   },
   "ours-many:damage-records-closer/262144": {
-    "perByte": 90.59548247209688,
+    "perByte": 85.53946728487128,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 312304
   },
   "ours-many:damage-records-closer/32768": {
-    "perByte": 94.94303594578435,
+    "perByte": 89.49787909304526,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 41696
   },
   "ours-many:jsonl-escaped-key/67108864": {
@@ -727,45 +728,51 @@
     "answer": 24512
   },
   "ours-many:ladder/1024": {
-    "perByte": 10.047691179719248,
+    "perByte": 9.61276777020448,
     "adapter": "jobs::many_records",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-many:lossy/32768": {
-    "perByte": 17.2170767958194,
+    "perByte": 16.7057290080984,
     "adapter": "jobs::many_records",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-many:records-list/32768": {
-    "perByte": 61.67971221379675,
+    "perByte": 37.962844435629066,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 77440
   },
-  "ours-many:records-number/32768": {
-    "perByte": 68.2158641666003,
+  "ours-many:records-mixed/32768": {
+    "perByte": 42.988936483476245,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
+    "answer": 64800
+  },
+  "ours-many:records-number/32768": {
+    "perByte": 37.51910988373867,
+    "adapter": "jobs::many_records",
+    "commit": "9c1e345f",
     "answer": 108416
   },
   "ours-many:records-string/32768": {
-    "perByte": 26.84335194142386,
+    "perByte": 14.681701837102139,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 41696
   },
   "ours-many:roots/4096": {
-    "perByte": 42.5479131747913,
+    "perByte": 26.237187691992627,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 65536
   },
   "ours-many:roots/512": {
-    "perByte": 45.87868167462139,
+    "perByte": 28.542880662542405,
     "adapter": "jobs::many_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 8192
   },
   "ours-many:transcript/1024": {
@@ -787,21 +794,21 @@
     "answer": 51029
   },
   "ours-mixed:ladder/65536@4096": {
-    "perByte": 57.00021404085364,
+    "perByte": 53.2012493334349,
     "adapter": "ours_mixed",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 65657
   },
   "ours-mixed:transcript/32768@4096": {
-    "perByte": 14.033317422927654,
+    "perByte": 13.5136064852722,
     "adapter": "ours_mixed",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 32786
   },
   "ours-nested:transcript/1024": {
-    "perByte": 8.71844864967272,
+    "perByte": 8.033723196881091,
     "adapter": "jobs::nested_json",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-nested:transcript/32768": {
@@ -821,21 +828,21 @@
     "answer": 628
   },
   "ours-occurrences:ladder/1024": {
-    "perByte": 7.668443515685775,
+    "perByte": 7.4869395711500974,
     "adapter": "jobs::occurrences",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-occurrences:ladder/65536": {
-    "perByte": 6.752037751464739,
+    "perByte": 6.511937228612783,
     "adapter": "jobs::occurrences",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-open-view:ladder/65536@4096": {
-    "perByte": 11.733166913328978,
+    "perByte": 10.317102155861964,
     "adapter": "jobs::open_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 17
   },
   "ours-open-view:ladder/65536@tokens": {
@@ -845,33 +852,33 @@
     "answer": 7266
   },
   "ours-open-view:transcript/1024@4096": {
-    "perByte": 7.652141386316198,
+    "perByte": 7.600779727095516,
     "adapter": "jobs::open_view_stream",
-    "commit": "cc0f1595",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-open-view:transcript/1024@tokens": {
-    "perByte": 71.44953218765336,
+    "perByte": 67.84171539961014,
     "adapter": "jobs::open_view_stream",
-    "commit": "1108fe00",
+    "commit": "9c1e345f",
     "answer": 111
   },
   "ours-open-view:transcript/32768@4096": {
-    "perByte": 3.258428912930222,
+    "perByte": 2.9642753125963037,
     "adapter": "jobs::open_view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 9
   },
   "ours-open-view:transcript/32768@tokens": {
-    "perByte": 44.506449172360036,
+    "perByte": 43.261916386939276,
     "adapter": "jobs::open_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 3618
   },
   "ours-opt-diagnostics:ladder/65536": {
-    "perByte": 9.148752388625908,
+    "perByte": 8.85813971204388,
     "adapter": "ours_opt_diagnostics",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-opt-diagnostics:transcript/32768": {
@@ -881,9 +888,9 @@
     "answer": 1
   },
   "ours-opt-drop-dangerous:ladder/65536": {
-    "perByte": 10.656712679389225,
+    "perByte": 10.08076483583454,
     "adapter": "ours_opt_drop_dangerous",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-opt-drop-dangerous:transcript/32768": {
@@ -893,9 +900,9 @@
     "answer": 1
   },
   "ours-opt-locations:ladder/65536": {
-    "perByte": 9.148202491351197,
+    "perByte": 8.85783499657195,
     "adapter": "ours_opt_locations",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-opt-locations:transcript/32768": {
@@ -933,15 +940,15 @@
     "answer": 628
   },
   "ours-path-each:ladder/1024": {
-    "perByte": 14.111844515726087,
+    "perByte": 12.275536062378169,
     "adapter": "jobs::path_each",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-path-each:ladder/65536": {
-    "perByte": 12.420769282554508,
+    "perByte": 10.074289632056068,
     "adapter": "jobs::path_each",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-path-index-text:ladder/1024": {
@@ -957,87 +964,87 @@
     "answer": 2
   },
   "ours-path-index:ladder/1024": {
-    "perByte": 3.1387930522883565,
+    "perByte": 2.9696881091617935,
     "adapter": "jobs::path_index",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-path-index:ladder/65536": {
-    "perByte": 0.04905804218140665,
+    "perByte": 0.04642187857088444,
     "adapter": "jobs::path_index",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-read-view:transcript/1024@4096": {
-    "perByte": 7.901901947428702,
+    "perByte": 7.77056530214425,
     "adapter": "jobs::read_view_stream",
-    "commit": "cc0f1595",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-read-view:transcript/1024@tokens": {
-    "perByte": 90.94498171471108,
+    "perByte": 80.01793372319688,
     "adapter": "jobs::read_view_stream",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 112
   },
   "ours-read-view:transcript/32768@4096": {
-    "perByte": 3.312225121975508,
+    "perByte": 3.021159018777542,
     "adapter": "jobs::read_view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 10
   },
   "ours-read-view:transcript/32768@tokens": {
-    "perByte": 63.37810730435265,
+    "perByte": 55.134757400061034,
     "adapter": "jobs::read_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 3619
   },
   "ours-reader:damage-records-closer/262144": {
-    "perByte": 110.48615925603104,
+    "perByte": 86.78771594883982,
     "adapter": "jobs::reader_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 312304
   },
   "ours-reader:ladder/1024": {
-    "perByte": 12.73261695061516,
+    "perByte": 11.818342259006815,
     "adapter": "jobs::reader_records",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-reader:records-number/32768": {
-    "perByte": 123.66318177070252,
+    "perByte": 40.793519804095084,
     "adapter": "jobs::reader_records",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 108416
   },
   "ours-reader:transcript/1024": {
-    "perByte": 5.51075681781426,
+    "perByte": 5.089855160662123,
     "adapter": "jobs::reader_records",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-record-shape:damage-jsonl-record/67108864": {
-    "perByte": 10.158360726995022,
+    "perByte": 6.585469758878274,
     "adapter": "jobs::record_shape",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 3
   },
   "ours-record-shape:jsonl-escaped-key/67108864": {
-    "perByte": 10.156390768928059,
+    "perByte": 6.585345012156983,
     "adapter": "jobs::record_shape",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 3
   },
   "ours-record-shape:jsonl/67108864": {
-    "perByte": 10.159989538006014,
+    "perByte": 6.586155067195757,
     "adapter": "jobs::record_shape",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-repair:cut/65536": {
-    "perByte": 10.29876910602074,
+    "perByte": 9.935027339980701,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 59074,
     "textJob": "repaired text:cut/65536 (59071 bytes)"
   },
@@ -1084,58 +1091,58 @@
     "answer": 16447
   },
   "ours-repair:dirty/32768": {
-    "perByte": 29.281273633724535,
+    "perByte": 29.027687893033765,
     "adapter": "jobs::repair_text",
-    "commit": "cc0f1595",
+    "commit": "9c1e345f",
     "answer": 33188,
     "textJob": "repaired text:dirty/32768 (32758 bytes)"
   },
   "ours-repair:file/json5-invalid": {
-    "perByte": 36.02554165120016,
+    "perByte": 35.78809523809524,
     "adapter": "jobs::repair_text",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 59,
     "textJob": "repaired text:file/json5-invalid (630 bytes)"
   },
   "ours-repair:file/json5-reserved-unquoted-key": {
-    "perByte": 65.59505996850835,
+    "perByte": 63.89473684210526,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 21,
     "textJob": "repaired text:file/json5-reserved-unquoted-key (19 bytes)"
   },
   "ours-repair:file/json5-single-quoted-key": {
-    "perByte": 53.64416864593726,
+    "perByte": 52.333333333333336,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 24,
     "textJob": "repaired text:file/json5-single-quoted-key (24 bytes)"
   },
   "ours-repair:file/json5-structure": {
-    "perByte": 10.673862442340996,
+    "perByte": 10.486928934010153,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 333,
     "textJob": "repaired text:file/json5-structure (788 bytes)"
   },
   "ours-repair:file/json5-trailing-comma-object": {
-    "perByte": 65.5808612133803,
+    "perByte": 64.04285714285714,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 19,
     "textJob": "repaired text:file/json5-trailing-comma-object (21 bytes)"
   },
   "ours-repair:file/json5-unquoted-keys": {
-    "perByte": 19.882632634554277,
+    "perByte": 19.506,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 162,
     "textJob": "repaired text:file/json5-unquoted-keys (150 bytes)"
   },
   "ours-repair:file/json5-valid": {
-    "perByte": 17.24324605857494,
+    "perByte": 17.083741973146527,
     "adapter": "jobs::repair_text",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 5841,
     "textJob": "repaired text:file/json5-valid (6852 bytes)"
   },
@@ -1191,10 +1198,17 @@
     "commit": "259f7de1",
     "answer": 32770
   },
+  "ours-repair:transcript/4194304": {
+    "perByte": 1.5080020389547162,
+    "adapter": "jobs::repair_text",
+    "commit": "9c1e345f",
+    "answer": 4194306,
+    "textJob": "repaired text:transcript/4194304 (4194306 bytes)"
+  },
   "ours-reported:comma/65536": {
-    "perByte": 9.69395015988635,
+    "perByte": 9.223124504844902,
     "adapter": "jobs::reported",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-reported:dirty/32768": {
@@ -1220,8 +1234,9 @@
     "answer": 55491
   },
   "ours-rs-ast-inner-first:file/rsonpath-ast": {
-    "perByte": 15.06580429514485,
-    "commit": "1f91b872",
+    "perByte": 10.485503838262185,
+    "adapter": "jobs::query_ours::<8>",
+    "commit": "9c1e345f",
     "answer": 55491
   },
   "ours-rs-ast-nested-inner-text:file/rsonpath-ast": {
@@ -1230,8 +1245,9 @@
     "answer": 78130
   },
   "ours-rs-ast-nested-inner:file/rsonpath-ast": {
-    "perByte": 22.22634854351873,
-    "commit": "994b74e9",
+    "perByte": 10.687854437090632,
+    "adapter": "jobs::query_ours::<7>",
+    "commit": "9c1e345f",
     "answer": 78130
   },
   "ours-rs-bestbuy-all-text:file/rsonpath-bestbuy": {
@@ -1240,9 +1256,9 @@
     "answer": 4268393
   },
   "ours-rs-bestbuy-all:file/rsonpath-bestbuy": {
-    "perByte": 14.83037331056304,
+    "perByte": 10.042518490126403,
     "adapter": "jobs::query_ours::<11>",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 4268393
   },
   "ours-rs-bestbuy-any-video-text:file/rsonpath-bestbuy": {
@@ -1262,9 +1278,9 @@
     "answer": 85
   },
   "ours-rs-bestbuy-video:file/rsonpath-bestbuy": {
-    "perByte": 2.4949364216853716,
+    "perByte": 2.4940982528001947,
     "adapter": "jobs::query_ours::<9>",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 85
   },
   "ours-rs-canada-coord-text:file/canada": {
@@ -1273,9 +1289,9 @@
     "answer": 2
   },
   "ours-rs-canada-coord:file/canada": {
-    "perByte": 2.999314748393292,
+    "perByte": 2.8514616066909255,
     "adapter": "jobs::query_ours::<1>",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-rs-canada-second-text:file/canada": {
@@ -1284,9 +1300,9 @@
     "answer": 55564
   },
   "ours-rs-canada-second:file/canada": {
-    "perByte": 13.378797013663934,
+    "perByte": 9.484246739838698,
     "adapter": "jobs::query_ours::<0>",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 55564
   },
   "ours-rs-citm-seat-text:file/citm_catalog": {
@@ -1295,9 +1311,9 @@
     "answer": 1815
   },
   "ours-rs-citm-seat:file/citm_catalog": {
-    "perByte": 3.5323816150688003,
+    "perByte": 3.4625573906803733,
     "adapter": "jobs::query_ours::<2>",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1815
   },
   "ours-rs-first-index-text:file/twitter": {
@@ -1306,9 +1322,9 @@
     "answer": 305
   },
   "ours-rs-first-index:file/twitter": {
-    "perByte": 6.992608717286616,
+    "perByte": 5.23294624613948,
     "adapter": "jobs::query_ours::<6>",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 305
   },
   "ours-rs-google-any-modes-text:file/rsonpath-google_map": {
@@ -1328,9 +1344,9 @@
     "answer": 11
   },
   "ours-rs-google-modes:file/rsonpath-google_map": {
-    "perByte": 1.6713628523497464,
+    "perByte": 1.2917275871398937,
     "adapter": "jobs::query_ours::<13>",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-rs-google-steps-text:file/rsonpath-google_map": {
@@ -1361,9 +1377,9 @@
     "answer": 2
   },
   "ours-rs-twitter-count:file/twitter": {
-    "perByte": 1.8315617621989384,
+    "perByte": 1.4369573318826487,
     "adapter": "jobs::query_ours::<3>",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-rs-user-mention-text:file/twitter": {
@@ -1383,46 +1399,46 @@
     "answer": 27251
   },
   "ours-rs-walmart-names:file/rsonpath-walmart": {
-    "perByte": 2.170298947399155,
+    "perByte": 2.146889388165657,
     "adapter": "jobs::query_ours::<15>",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 27251
   },
   "ours-rs-walmart-stock-text:file/rsonpath-walmart": {
-    "perByte": 2.4489991730161504,
+    "perByte": 2.256210370804412,
     "adapter": "jobs::query_ours::<16>",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 27251,
     "textJob": "ours-rs-walmart-stock-text:file/rsonpath-walmart (95283602 bytes)"
   },
   "ours-rs-walmart-stock:file/rsonpath-walmart": {
-    "perByte": 2.3135349590373377,
+    "perByte": 2.1422951978662605,
     "adapter": "jobs::query_ours::<16>",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 27251
   },
   "ours-schema-view:transcript/1024@4096": {
-    "perByte": 7.9460748010785585,
+    "perByte": 7.8620857699805065,
     "adapter": "jobs::schema_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-schema-view:transcript/1024@tokens": {
-    "perByte": 441.33726621588164,
+    "perByte": 404.8235867446394,
     "adapter": "jobs::schema_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 112
   },
   "ours-schema-view:transcript/32768@4096": {
-    "perByte": 4.340784067357765,
+    "perByte": 4.047251251209637,
     "adapter": "jobs::schema_view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 10
   },
   "ours-schema-view:transcript/32768@tokens": {
-    "perByte": 418.4667500762893,
+    "perByte": 374.8653036313702,
     "adapter": "jobs::schema_view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 3619
   },
   "ours-search-frequent-text:damage-jsonl-record/67108864": {
@@ -1471,15 +1487,15 @@
     "answer": 6129
   },
   "ours-search-frequent:ladder/1024": {
-    "perByte": 7.667054289374685,
+    "perByte": 7.4869395711500974,
     "adapter": "jobs::search_frequent",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-search-frequent:ladder/65536": {
-    "perByte": 6.749924162425852,
+    "perByte": 6.511914374952388,
     "adapter": "jobs::search_frequent",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-search-frequent:transcript/32768": {
@@ -1547,32 +1563,33 @@
     "answer": 1
   },
   "ours-search-rare:transcript/32768": {
-    "perByte": 2.7316087175186734,
-    "commit": "aa6f78c5",
+    "perByte": 2.5301464754348486,
+    "adapter": "jobs::search_rare",
+    "commit": "2b0c2ac8",
     "answer": 3
   },
   "ours-sel-opt-diagnostics:ladder/65536": {
-    "perByte": 15.43271847621409,
+    "perByte": 13.605454406947512,
     "adapter": "jobs::path_each_diagnostics",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-sel-opt-drop-dangerous:ladder/65536": {
-    "perByte": 16.4262951794403,
+    "perByte": 14.651877809095756,
     "adapter": "jobs::path_each_drop_dangerous",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-sel-opt-locations:ladder/65536": {
-    "perByte": 16.748187687218326,
+    "perByte": 14.892359259541402,
     "adapter": "jobs::path_each_locations",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-sel-opt-resolve:ladder/65536": {
-    "perByte": 16.714442702339618,
+    "perByte": 14.958040679515502,
     "adapter": "jobs::path_each_resolve",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 628
   },
   "ours-select-records:damage-jsonl-record/67108864": {
@@ -1588,15 +1605,15 @@
     "answer": 24513
   },
   "ours-select-records:jsonl/67108864": {
-    "perByte": 4.3652213751998215,
+    "perByte": 4.36515841970261,
     "adapter": "jobs::select_records",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 24512
   },
   "ours-select-records:ladder/1024": {
-    "perByte": 12.496127800556192,
+    "perByte": 12.058386075949366,
     "adapter": "jobs::select_records",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-select-records:transcript/1024": {
@@ -1630,9 +1647,9 @@
     "answer": 601
   },
   "ours-selected-stream:records-message/32768@4096": {
-    "perByte": 33.28809999066661,
+    "perByte": 31.604320497955698,
     "adapter": "jobs::selected_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 612
   },
   "ours-selected-stream:records-message/32768@tokens": {
@@ -1732,9 +1749,9 @@
     "answer": 36
   },
   "ours-shape-records:ladder/1024": {
-    "perByte": 34.138954108508216,
+    "perByte": 33.55458860759494,
     "adapter": "jobs::shape_records",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-shape-records:transcript/1024": {
@@ -1744,15 +1761,15 @@
     "answer": 10
   },
   "ours-shape:ladder/1024": {
-    "perByte": 40.997633892263536,
+    "perByte": 40.982261208577,
     "adapter": "jobs::shape_document",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-shape:ladder/65536": {
-    "perByte": 29.883075877578115,
+    "perByte": 28.881252380589626,
     "adapter": "jobs::shape_document",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 11
   },
   "ours-shape:transcript/32768": {
@@ -1762,15 +1779,15 @@
     "answer": 10
   },
   "ours-skip-frequent:ladder/1024": {
-    "perByte": 17.344814737797126,
+    "perByte": 16.82690058479532,
     "adapter": "jobs::skip_frequent",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-skip-frequent:ladder/65536": {
-    "perByte": 15.614922397566021,
+    "perByte": 15.096670983469185,
     "adapter": "jobs::skip_frequent",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-skip-frequent:transcript/32768": {
@@ -1786,9 +1803,9 @@
     "answer": 1
   },
   "ours-skip:file/jiter-pass1": {
-    "perByte": 7.830263088323941,
+    "perByte": 6.956835530881332,
     "adapter": "jobs::direct::ours_skip",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-skip:file/jiter-pass2": {
@@ -1798,9 +1815,9 @@
     "answer": 1
   },
   "ours-skip:file/jiter-string_array": {
-    "perByte": 8.80317320054945,
+    "perByte": 7.082714285714285,
     "adapter": "jobs::direct::ours_skip",
-    "commit": "0f0eb069",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-skip:file/jiter-unicode_dense": {
@@ -1810,9 +1827,9 @@
     "answer": 1
   },
   "ours-skip:jiter-big": {
-    "perByte": 7.556741810647602,
+    "perByte": 5.660465844237875,
     "adapter": "jobs::direct::ours_skip",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-span:ladder/65536": {
@@ -1821,9 +1838,9 @@
     "answer": 1
   },
   "ours-span:lossy/32768": {
-    "perByte": 32.44821840981262,
+    "perByte": 31.644268534023443,
     "adapter": "jobs::first_span",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-span:prose/4096": {
@@ -1838,9 +1855,9 @@
     "answer": 1
   },
   "ours-stepped:ladder/65536": {
-    "perByte": 9.710142424313277,
+    "perByte": 9.346065361468728,
     "adapter": "jobs::stepped",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stepped:transcript/32768": {
@@ -1850,9 +1867,9 @@
     "answer": 1
   },
   "ours-str:cjk/32768": {
-    "perByte": 0.8359498672667794,
+    "perByte": 0.8359036953403924,
     "adapter": "ours_str",
-    "commit": "1108fe00",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-str:file/canada": {
@@ -1880,27 +1897,27 @@
     "answer": 1
   },
   "ours-str:file/string_unicode": {
-    "perByte": 1.2259255390073907,
+    "perByte": 1.1994072251426016,
     "adapter": "ours_str",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-str:file/twitter": {
-    "perByte": 4.1753179936815865,
+    "perByte": 3.9305449062552205,
     "adapter": "ours_str",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-str:transcript/32768": {
-    "perByte": 1.250068383963431,
+    "perByte": 1.249829232544621,
     "adapter": "ours_str",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-stream:cjk/32768@4096": {
-    "perByte": 2.64570992609934,
+    "perByte": 2.5180128772390225,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:cjk/32768@tokens": {
@@ -1910,9 +1927,9 @@
     "answer": 1
   },
   "ours-stream:cut/65536@4096": {
-    "perByte": 21.114334948849166,
+    "perByte": 19.26617121768719,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:cut/65536@tokens": {
@@ -1922,15 +1939,15 @@
     "answer": 1
   },
   "ours-stream:damage-records-closer/32768@4096": {
-    "perByte": 109.93578124115433,
+    "perByte": 104.05996704101562,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2606
   },
   "ours-stream:damage-records-closer/32768@tokens": {
-    "perByte": 329.35169890432644,
+    "perByte": 327.26641845703125,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2606
   },
   "ours-stream:dirty/32768@4096": {
@@ -1946,21 +1963,21 @@
     "answer": 1
   },
   "ours-stream:escaped/16384@4096": {
-    "perByte": 13.074630860673949,
+    "perByte": 10.614779092990403,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:escaped/16384@tokens": {
-    "perByte": 48.567076240526205,
+    "perByte": 48.1130595742608,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:indented/16384@4096": {
-    "perByte": 11.067502373283077,
+    "perByte": 9.532695591566476,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:indented/16384@tokens": {
@@ -1970,21 +1987,21 @@
     "answer": 1
   },
   "ours-stream:ladder/65536@1024": {
-    "perByte": 12.751190572547674,
+    "perByte": 11.319814123562123,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:ladder/65536@16": {
-    "perByte": 34.966083545330356,
+    "perByte": 34.30070846347223,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:ladder/65536@256": {
-    "perByte": 16.313716234760314,
+    "perByte": 14.789792031690409,
     "adapter": "ours_stream",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:ladder/65536@4": {
@@ -1994,15 +2011,15 @@
     "answer": 1
   },
   "ours-stream:ladder/65536@4096": {
-    "perByte": 11.69281496776958,
+    "perByte": 10.292176430258246,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:ladder/65536@64": {
-    "perByte": 24.671197374610188,
+    "perByte": 23.596937609507123,
     "adapter": "ours_stream",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:ladder/65536@tokens": {
@@ -2012,51 +2029,51 @@
     "answer": 1
   },
   "ours-stream:records-comma/32768@4096": {
-    "perByte": 50.92642139913836,
+    "perByte": 50.4124412715846,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 2824
   },
   "ours-stream:records-comma/32768@tokens": {
-    "perByte": 195.0170033827394,
+    "perByte": 194.12148392214291,
     "adapter": "ours_stream",
-    "commit": "ed5dbf63",
+    "commit": "9c1e345f",
     "answer": 2824
   },
   "ours-stream:records-list/32768@4096": {
-    "perByte": 76.55376580522893,
+    "perByte": 53.99649069270674,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 4840
   },
   "ours-stream:records-list/32768@tokens": {
-    "perByte": 271.91942640977345,
+    "perByte": 270.12154409520906,
     "adapter": "ours_stream",
-    "commit": "ed5dbf63",
+    "commit": "9c1e345f",
     "answer": 4840
   },
   "ours-stream:records-number/32768@4096": {
-    "perByte": 80.87605507600746,
+    "perByte": 50.999176075678974,
     "adapter": "ours_stream",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 6776
   },
   "ours-stream:records-number/32768@tokens": {
-    "perByte": 271.5972678777672,
+    "perByte": 262.30445529447667,
     "adapter": "ours_stream",
-    "commit": "ed5dbf63",
+    "commit": "9c1e345f",
     "answer": 6776
   },
   "ours-stream:roots/4096@4096": {
-    "perByte": 49.50861132147937,
+    "perByte": 32.96568515905884,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 4096
   },
   "ours-stream:roots/4096@tokens": {
-    "perByte": 206.69615006757303,
+    "perByte": 205.14005825331088,
     "adapter": "ours_stream",
-    "commit": "ed5dbf63",
+    "commit": "9c1e345f",
     "answer": 4096
   },
   "ours-stream:string/1048576@tokens": {
@@ -2065,9 +2082,9 @@
     "answer": 1
   },
   "ours-stream:transcript/1024@4096": {
-    "perByte": 7.316383429989141,
+    "perByte": 7.196296296296296,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-stream:transcript/1024@tokens": {
@@ -2077,21 +2094,21 @@
     "answer": 1
   },
   "ours-stream:transcript/32768@1024": {
-    "perByte": 3.0372853802796675,
+    "perByte": 2.9772497407651537,
     "adapter": "ours_stream",
-    "commit": "70e7adb6",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-stream:transcript/32768@16": {
-    "perByte": 17.34898415014877,
+    "perByte": 17.262648764113518,
     "adapter": "ours_stream",
-    "commit": "337e63ec",
+    "commit": "2b0c2ac8",
     "answer": 1
   },
   "ours-stream:transcript/32768@256": {
-    "perByte": 4.047507063042355,
+    "perByte": 3.9249031924650564,
     "adapter": "ours_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-stream:transcript/32768@32": {
@@ -2106,15 +2123,15 @@
     "answer": 1
   },
   "ours-stream:transcript/32768@4096": {
-    "perByte": 2.840423647221323,
+    "perByte": 2.7305227008346242,
     "adapter": "ours_stream",
-    "commit": "70e7adb6",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-stream:transcript/32768@64": {
-    "perByte": 7.624238516193688,
+    "perByte": 7.584833184398733,
     "adapter": "ours_stream",
-    "commit": "337e63ec",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-stream:transcript/32768@8": {
@@ -2129,9 +2146,9 @@
     "answer": 1
   },
   "ours-text-stream:transcript/32768@4096": {
-    "perByte": 3.1293955745134,
+    "perByte": 2.969666774487277,
     "adapter": "jobs::text_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-text-stream:transcript/32768@tokens": {
@@ -2140,46 +2157,58 @@
     "commit": "f10ba1ea",
     "answer": 1
   },
+  "ours-text-stream:transcript/4194304@4096": {
+    "perByte": 3.0431535038216095,
+    "adapter": "jobs::text_stream",
+    "commit": "9c1e345f",
+    "answer": 1
+  },
+  "ours-text-stream:transcript/4194304@tokens": {
+    "perByte": 31.42047409035011,
+    "adapter": "jobs::text_stream",
+    "commit": "9c1e345f",
+    "answer": 1
+  },
   "ours-typed-recover:comma/65536": {
-    "perByte": 24.183615282250052,
+    "perByte": 24.09787311841063,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 627
   },
   "ours-typed-recover:damage-comments/16384": {
-    "perByte": 32.990000892368876,
+    "perByte": 32.18336153720181,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-recover:damage-fence/16384": {
-    "perByte": 35.80306763713555,
+    "perByte": 35.103465016081074,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-recover:damage-python-literals/16384": {
-    "perByte": 34.898836758086766,
+    "perByte": 34.00358728035508,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-recover:damage-single-quotes/16384": {
-    "perByte": 36.855361461576905,
+    "perByte": 35.95293974585031,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-recover:damage-trailing-commas/16384": {
-    "perByte": 36.493258038003354,
+    "perByte": 35.46096104970743,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-recover:damage-unquoted-keys/16384": {
-    "perByte": 45.11458141565105,
+    "perByte": 44.367563688554,
     "adapter": "jobs::typed_fill_recover",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 157
   },
   "ours-typed-reply:prose/4096": {
@@ -2207,9 +2236,9 @@
     "answer": 1
   },
   "ours-typed-struct-str:file/citm_catalog": {
-    "perByte": 16.034819469348058,
+    "perByte": 15.707474929991864,
     "adapter": "typed_struct :: ours_str",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-typed-struct-str:file/twitter": {
@@ -2225,9 +2254,9 @@
     "answer": 1
   },
   "ours-typed-struct:file/citm_catalog": {
-    "perByte": 16.335574244323414,
+    "perByte": 15.99079350548372,
     "adapter": "typed_struct :: ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-typed-struct:file/twitter": {
@@ -2237,27 +2266,27 @@
     "answer": 1
   },
   "ours-typed-tree:ladder/1024": {
-    "perByte": 39.755097563716845,
+    "perByte": 39.31881091617934,
     "adapter": "jobs::typed_from_tree",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 10
   },
   "ours-typed-tree:ladder/65536": {
-    "perByte": 40.63980744147665,
+    "perByte": 40.11516721261522,
     "adapter": "jobs::typed_from_tree",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 627
   },
   "ours-typed:ladder/1024": {
-    "perByte": 23.092306152797338,
+    "perByte": 22.99756335282651,
     "adapter": "jobs::typed_fill",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 10
   },
   "ours-typed:ladder/65536": {
-    "perByte": 23.743395180291362,
+    "perByte": 23.59398186942942,
     "adapter": "jobs::typed_fill",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 627
   },
   "ours-unbounded:deep/10000": {
@@ -2267,15 +2296,15 @@
     "answer": 1
   },
   "ours-utf16:ladder/65536": {
-    "perByte": 14.50321346637289,
+    "perByte": 13.92156623752571,
     "adapter": "jobs::utf16_parse",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-utf16:transcript/32768": {
-    "perByte": 6.734056787962892,
+    "perByte": 6.73029507725792,
     "adapter": "jobs::utf16_parse",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 1
   },
   "ours-value-equals-text:ladder/1024": {
@@ -2289,15 +2318,15 @@
     "answer": 1
   },
   "ours-value-equals:ladder/1024": {
-    "perByte": 14.267878873721404,
+    "perByte": 12.236647173489278,
     "adapter": "jobs::value_equals",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-value-equals:ladder/65536": {
-    "perByte": 13.04404222341922,
+    "perByte": 10.606734211929611,
     "adapter": "jobs::value_equals",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours-value-prefix-text:ladder/1024": {
@@ -2311,33 +2340,33 @@
     "answer": 30
   },
   "ours-value-prefix:ladder/1024": {
-    "perByte": 14.545240412385963,
+    "perByte": 12.520857699805068,
     "adapter": "jobs::value_prefix",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-value-prefix:ladder/65536": {
-    "perByte": 13.31236498770812,
+    "perByte": 10.871928087148625,
     "adapter": "jobs::value_prefix",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 30
   },
   "ours-view:cjk/32768@4096": {
-    "perByte": 2.4238732341417073,
+    "perByte": 2.140123890024717,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 10
   },
   "ours-view:cjk/32768@tokens": {
-    "perByte": 63.672311944883056,
+    "perByte": 59.46406884135364,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 3619
   },
   "ours-view:cut/65536@4096": {
-    "perByte": 21.17437336678716,
+    "perByte": 19.323915288381777,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 16
   },
   "ours-view:cut/65536@tokens": {
@@ -2347,8 +2376,9 @@
     "answer": 6550
   },
   "ours-view:dirty/32768@4096": {
-    "perByte": 42.21729677010003,
-    "commit": "56a03993",
+    "perByte": 42.085780572684534,
+    "adapter": "jobs::view_stream",
+    "commit": "9c1e345f",
     "answer": 9
   },
   "ours-view:dirty/32768@tokens": {
@@ -2357,9 +2387,9 @@
     "answer": 3618
   },
   "ours-view:ladder/65536@1024": {
-    "perByte": 12.851308860255498,
+    "perByte": 11.427180620095985,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 66
   },
   "ours-view:ladder/65536@16": {
@@ -2369,9 +2399,9 @@
     "answer": 4104
   },
   "ours-view:ladder/65536@256": {
-    "perByte": 16.430422305647735,
+    "perByte": 15.13674106802773,
     "adapter": "jobs::view_stream",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 258
   },
   "ours-view:ladder/65536@4": {
@@ -2381,15 +2411,15 @@
     "answer": 16410
   },
   "ours-view:ladder/65536@4096": {
-    "perByte": 11.725820421824038,
+    "perByte": 10.325710367943932,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 18
   },
   "ours-view:ladder/65536@64": {
-    "perByte": 31.037198262394856,
+    "perByte": 30.82236611563952,
     "adapter": "jobs::view_stream",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1027
   },
   "ours-view:ladder/65536@tokens": {
@@ -2399,15 +2429,15 @@
     "answer": 7267
   },
   "ours-view:transcript/1024@4096": {
-    "perByte": 7.776795778504185,
+    "perByte": 7.672027290448343,
     "adapter": "jobs::view_stream",
-    "commit": "cc0f1595",
+    "commit": "9c1e345f",
     "answer": 2
   },
   "ours-view:transcript/1024@tokens": {
-    "perByte": 72.87018366580546,
+    "perByte": 68.58946385948516,
     "adapter": "jobs::view_stream",
-    "commit": "337e63ec",
+    "commit": "5081264b",
     "answer": 112
   },
   "ours-view:transcript/32768": {
@@ -2417,45 +2447,45 @@
     "answer": 10
   },
   "ours-view:transcript/32768@1024": {
-    "perByte": 4.09182055789662,
+    "perByte": 3.8320769680627693,
     "adapter": "jobs::view_stream",
-    "commit": "70e7adb6",
+    "commit": "5081264b",
     "answer": 34
   },
   "ours-view:transcript/32768@16": {
-    "perByte": 26.161077255552254,
+    "perByte": 25.41531888922795,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 2050
   },
   "ours-view:transcript/32768@256": {
-    "perByte": 6.8917254050997085,
+    "perByte": 6.491662839857672,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 130
   },
   "ours-view:transcript/32768@4": {
-    "perByte": 86.68104218874741,
+    "perByte": 85.2466890448581,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 8194
   },
   "ours-view:transcript/32768@4096": {
-    "perByte": 3.2089727719209353,
+    "perByte": 2.9725259288491617,
     "adapter": "jobs::view_stream",
-    "commit": "70e7adb6",
+    "commit": "5081264b",
     "answer": 10
   },
   "ours-view:transcript/32768@64": {
-    "perByte": 11.603046392286522,
+    "perByte": 11.145544705523344,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 514
   },
   "ours-view:transcript/32768@mixed": {
-    "perByte": 6.0981093423462935,
+    "perByte": 5.909780790084447,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "5081264b",
     "answer": 226
   },
   "ours-view:transcript/32768@net": {
@@ -2465,9 +2495,9 @@
     "answer": 2
   },
   "ours-view:transcript/32768@tokens": {
-    "perByte": 44.92638065230099,
+    "perByte": 43.976594446139764,
     "adapter": "jobs::view_stream",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 3619
   },
   "ours-write-only:file/book": {
@@ -2577,9 +2607,9 @@
     "answer": 631514
   },
   "ours-write-sorted:file/citm_catalog": {
-    "perByte": 23.48336082059965,
+    "perByte": 23.321747594938227,
     "adapter": "jobs::editing::write_sorted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 500299,
     "textJob": "ours-write-sorted:file/citm_catalog (500299 bytes)"
   },
@@ -2590,9 +2620,9 @@
     "answer": 466906
   },
   "ours-write-sorted:ladder/65536": {
-    "perByte": 32.19165159633203,
+    "perByte": 31.592443056296183,
     "adapter": "jobs::editing::write_sorted",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 65635,
     "textJob": "ours-write-sorted:ladder/65536 (65635 bytes)"
   },
@@ -2632,45 +2662,45 @@
     "answer": 32770
   },
   "ours:cjk/32768": {
-    "perByte": 1.3382176834774269,
+    "perByte": 1.3365689176405968,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:comma/65536": {
-    "perByte": 9.140262956199678,
+    "perByte": 8.850783106831617,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:cut/65536": {
-    "perByte": 9.467615333202309,
+    "perByte": 9.173469215012442,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-comments/16384": {
-    "perByte": 10.655428169506742,
+    "perByte": 10.30667612860964,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-fence/16384": {
-    "perByte": 11.438182325404595,
+    "perByte": 11.019624977243764,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-missing-closers/16384": {
-    "perByte": 9.73511315885898,
+    "perByte": 9.419337184554577,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-python-literals/16384": {
-    "perByte": 10.229048614358016,
+    "perByte": 9.843509454611784,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-single-quotes/16384": {
@@ -2680,9 +2710,9 @@
     "answer": 1
   },
   "ours:damage-trailing-commas/16384": {
-    "perByte": 12.238731409946855,
+    "perByte": 11.700608783025002,
     "adapter": "ours",
-    "commit": "93635572",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:damage-unquoted-keys/16384": {
@@ -2692,15 +2722,15 @@
     "answer": 1
   },
   "ours:dirty/32768": {
-    "perByte": 16.170962867679137,
+    "perByte": 16.13734049697784,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:escaped/16384": {
-    "perByte": 10.028673083279822,
+    "perByte": 8.959413512591942,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/apache_builds": {
@@ -2710,9 +2740,9 @@
     "answer": 1
   },
   "ours:file/book": {
-    "perByte": 11.581644305260324,
+    "perByte": 11.435149863760218,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/canada": {
@@ -2734,27 +2764,27 @@
     "answer": 1
   },
   "ours:file/fgo": {
-    "perByte": 8.203035259636021,
+    "perByte": 7.867079333858067,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/github_events": {
-    "perByte": 3.815117684463695,
+    "perByte": 3.7022745598079845,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/golang_source": {
-    "perByte": 6.6209347047178895,
+    "perByte": 6.475467824323155,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/gsoc-2018": {
-    "perByte": 2.041519635928767,
+    "perByte": 1.9536404189515137,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/hdfs_log": {
@@ -2788,9 +2818,9 @@
     "answer": 1
   },
   "ours:file/jiter-long_significand_floats": {
-    "perByte": 2.1991691128217123,
+    "perByte": 2.197272456491213,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/jiter-massive_ints_array": {
@@ -2800,15 +2830,15 @@
     "answer": 1
   },
   "ours:file/jiter-medium_response": {
-    "perByte": 5.830618378393487,
+    "perByte": 5.526277372262774,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/jiter-pass1": {
-    "perByte": 7.686668226350655,
+    "perByte": 7.306453851492019,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/jiter-pass2": {
@@ -2854,9 +2884,9 @@
     "answer": 1
   },
   "ours:file/jiter-true_object": {
-    "perByte": 7.32843663654768,
+    "perByte": 6.948920863309352,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/jiter-unicode": {
@@ -2878,9 +2908,15 @@
     "answer": 1
   },
   "ours:file/json5-invalid": {
-    "perByte": 21.3737133176789,
+    "perByte": 21.003174603174603,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
+    "answer": 1
+  },
+  "ours:file/json5-single-quoted-key": {
+    "perByte": 187.15833333333333,
+    "adapter": "ours",
+    "commit": "2b0c2ac8",
     "answer": 1
   },
   "ours:file/json5-valid": {
@@ -2890,21 +2926,21 @@
     "answer": 1
   },
   "ours:file/log": {
-    "perByte": 4.445460309369907,
+    "perByte": 4.243126436781609,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/lottie": {
-    "perByte": 12.998916263625686,
+    "perByte": 12.340100855227409,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/marine_ik": {
-    "perByte": 7.844272507211412,
+    "perByte": 7.421006976449539,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/mesh": {
@@ -2920,21 +2956,21 @@
     "answer": 1
   },
   "ours:file/numbers": {
-    "perByte": 5.435117696135695,
+    "perByte": 4.668067730675975,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/otfcc": {
-    "perByte": 12.883550274327533,
+    "perByte": 10.59449769551862,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/poet": {
-    "perByte": 3.1473889365036154,
+    "perByte": 3.0680361719659985,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/random": {
@@ -2956,57 +2992,57 @@
     "answer": 1
   },
   "ours:file/synthea_fhir": {
-    "perByte": 5.60371520419492,
+    "perByte": 5.320579264556026,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/twitter": {
-    "perByte": 4.766369096085844,
+    "perByte": 4.523208097561393,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/twitterescaped": {
-    "perByte": 6.619778912237904,
+    "perByte": 6.155447646548414,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:file/update-center": {
-    "perByte": 4.707800879785335,
+    "perByte": 4.441659258258968,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:floats/4096": {
-    "perByte": 7.0714094146873725,
+    "perByte": 6.918903842130953,
     "adapter": "ours",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:indented/16384": {
-    "perByte": 7.447792455639746,
+    "perByte": 7.189336121275484,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:jiter-big": {
-    "perByte": 6.646151152628112,
+    "perByte": 6.417879534863789,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:ladder/1024": {
-    "perByte": 9.877962611779697,
+    "perByte": 9.545614035087718,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:ladder/65536": {
-    "perByte": 9.140159703516032,
+    "perByte": 8.850384703283309,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:lossy/32768": {
@@ -3021,8 +3057,9 @@
     "answer": 1
   },
   "ours:string/1048576": {
-    "perByte": 1.0184727986799595,
-    "commit": "34112529",
+    "perByte": 1.016978150513598,
+    "adapter": "ours",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:tabbed/16384": {
@@ -3032,9 +3069,9 @@
     "answer": 1
   },
   "ours:transcript/1024": {
-    "perByte": 3.1026099980080852,
+    "perByte": 3.10224171539961,
     "adapter": "ours",
-    "commit": "f10ba1ea",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours:transcript/32768": {
@@ -3043,16 +3080,22 @@
     "commit": "fd61eea1",
     "answer": 1
   },
-  "ours:wide/4096": {
-    "perByte": 8.486518355231281,
+  "ours:transcript/4194304": {
+    "perByte": 2.0165278832779485,
     "adapter": "ours",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
+    "answer": 1
+  },
+  "ours:wide/4096": {
+    "perByte": 8.21412334162927,
+    "adapter": "ours",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "ours+utf8-lossy:lossy/32768": {
-    "perByte": 16.221501614677116,
+    "perByte": 15.821297001065611,
     "adapter": "ours",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "port-jiter-iter:file/jiter-bigints_array": {
@@ -4467,15 +4510,15 @@
     "answer": 1
   },
   "port-yy-typed-struct:file/citm_catalog": {
-    "perByte": 18.95627582331665,
+    "perByte": 17.782480076914005,
     "adapter": "typed_struct :: port_yy",
-    "commit": "337e63ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "port-yy-typed-struct:file/twitter": {
-    "perByte": 11.265062156897901,
+    "perByte": 10.823662578763177,
     "adapter": "typed_struct :: port_yy",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 1
   },
   "port-yy:file/canada": {
@@ -4491,33 +4534,33 @@
     "answer": 63647
   },
   "port-yy:file/fgo": {
-    "perByte": 8.196578978374598,
+    "perByte": 7.8670738381180145,
     "adapter": "port_yy",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 6214134
   },
   "port-yy:file/otfcc": {
-    "perByte": 12.859528993393125,
+    "perByte": 10.594839364521555,
     "adapter": "port_yy",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 14801622
   },
   "port-yy:file/twitter": {
-    "perByte": 4.766819272282096,
+    "perByte": 4.5224970336641634,
     "adapter": "port_yy",
-    "commit": "1283d6ec",
+    "commit": "9c1e345f",
     "answer": 27259
   },
   "port-yy:ladder/1024": {
-    "perByte": 9.528337261886024,
+    "perByte": 9.230701754385965,
     "adapter": "port_yy",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 182
   },
   "port-yy:ladder/65536": {
-    "perByte": 9.136658838537114,
+    "perByte": 8.845753028110002,
     "adapter": "port_yy",
-    "commit": "92aa85e2",
+    "commit": "9c1e345f",
     "answer": 11613
   },
   "port-yy:transcript/1024": {

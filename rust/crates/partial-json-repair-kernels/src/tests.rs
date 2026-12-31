@@ -214,6 +214,12 @@ const EDGES: &[u8] = &[
     0x9f, 0xa0, 0xdc, 0xff, b'{', b'}', b'[', b']', b',', b'a',
 ];
 
+/// Every one of `all`, but only each `step`th where Miri reads the code for the machine: a sweep that takes a
+/// second there takes hours. A step that shares no factor with the lengths tried still meets every kind.
+pub(crate) fn thinned<T>(all: impl Iterator<Item = T>, step: usize) -> impl Iterator<Item = T> {
+    all.step_by(if cfg!(miri) { step } else { 1 })
+}
+
 /// Largest backend width, so one sweep reaches three widths of every backend.
 const MAX_WIDTH: usize = 32;
 
@@ -235,13 +241,9 @@ fn every_length_every_offset_every_stop_position() {
     let (fillers, edges): (&[u8], &[u8]) = (b"a 7", b"\"\n/:\xff");
     let mut buffer = std::vec![0u8; OFFSETS + max_len + MAX_WIDTH];
     for &filler in fillers {
-        for len in 0..=max_len {
-            #[cfg(miri)]
-            if len % 7 != 0 && len % MAX_WIDTH > 2 && len % 16 > 2 {
-                continue;
-            }
+        for len in thinned(0..=max_len, 19) {
             for offset in 0..OFFSETS {
-                for position in 0..=len {
+                for position in thinned(0..=len, 31) {
                     // One edge byte per position, rotated by length and offset, so every edge
                     // lands at every lane over the sweep without multiplying its cost by the
                     // number of edges.
@@ -263,12 +265,12 @@ fn every_length_every_offset_every_stop_position() {
 fn slices_ending_at_allocation_end() {
     let backends = backends();
     let max_len = 3 * MAX_WIDTH;
-    for len in 0..=max_len {
+    for len in thinned(0..=max_len, 13) {
         for filler in *b"a 5" {
             // A boxed slice owns exactly `len` bytes, so any read past the slice is a read past the
             // allocation, which Miri and AddressSanitizer report.
             let exact: Box<[u8]> = std::vec![filler; len].into_boxed_slice();
-            for start in 0..=len {
+            for start in thinned(0..=len, 11) {
                 check_all(&backends, &exact[start..]);
             }
         }
@@ -281,7 +283,7 @@ fn slices_ending_at_allocation_end() {
 #[test]
 fn classify64_every_byte_value_in_every_lane() {
     let backends = backends();
-    for value in 0..=u8::MAX {
+    for value in thinned(0..=u8::MAX, 29) {
         for lane in 0..64 {
             #[cfg(miri)]
             if lane % 17 != 0 && lane != 63 {
@@ -369,6 +371,29 @@ proptest! {
         prop_assert_eq!(brackets, full.iter().enumerate().fold(0u64, |m, (i, &b)| m | (u64::from(matches!(b, b'{' | b'}' | b'[' | b']')) << i)));
     }
 
+    /// Each mask of `marked` names exactly its bytes.
+    #[test]
+    fn marked_masks_equal_naive(block in prop::array::uniform32(damaged_byte()), rest in prop::array::uniform32(any::<u8>()), names in prop::collection::vec(any::<u8>(), 0..4)) {
+        let mut full = [0; 64];
+        full[..32].copy_from_slice(&block);
+        full[32..].copy_from_slice(&rest);
+        let mut first = crate::FirstBytes::default();
+        names.iter().for_each(|&name| first.add(name));
+        let of = |is: &dyn Fn(u8) -> bool| (0..64).fold(0_u64, |mask, at| mask | u64::from(is(full[at])) << at);
+        let same = |marked: crate::Marked| {
+            marked.quote == of(&|b| b == b'"')
+                && marked.backslash == of(&|b| b == b'\\')
+                && marked.brackets == of(&|b| matches!(b, b'{' | b'}' | b'[' | b']'))
+                && (first.any() || marked.firsts == of(&|b| names.contains(&b)))
+        };
+        prop_assert!(same(crate::Common.marked(&full, &first)));
+        #[cfg(all(feature = "simd", feature = "std", target_arch = "x86_64"))]
+        {
+            prop_assert!(crate::Wide::found().is_none_or(|by| same(by.marked(&full, &first))));
+            prop_assert!(crate::Widest::found().is_none_or(|by| same(by.marked(&full, &first))));
+        }
+    }
+
     /// Each mask of `nesting` names exactly its bytes.
     #[test]
     fn nesting_masks_equal_naive(block in prop::array::uniform32(damaged_byte()), rest in prop::array::uniform32(any::<u8>())) {
@@ -417,9 +442,9 @@ fn utf8_text_matches_std_on_every_short_sequence() {
         0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xED,
         0xEF, 0xF0, 0xF4, 0xF5, 0xFF,
     ];
-    for a in 0..=255u8 {
+    for a in thinned(0..=255u8, 23) {
         check_utf8(&[a]);
-        for b in 0..=255u8 {
+        for b in thinned(0..=255u8, 37) {
             check_utf8(&[a, b]);
             check_utf8(&[b'x', a, b]);
             for &c in &edges {
@@ -436,10 +461,10 @@ fn utf8_text_matches_std_on_every_short_sequence() {
 /// Every byte at every place of every length, against one byte after the other.
 #[test]
 fn an_ascii_run_ends_at_the_first_byte_a_string_cannot_hold_as_it_is() {
-    for len in 0..150 {
+    for len in thinned(0..150, 37) {
         let plain = std::vec![b'x'; len];
         assert_eq!(crate::ascii_run(&plain).len(), len);
-        for at in 0..len {
+        for at in thinned(0..len, 11) {
             for byte in [
                 0, 0x1f, b' ', b'"', b'\'', b'\\', b'\n', 0x7f, 0x80, 0xc3, 0xff,
             ] {
@@ -478,8 +503,7 @@ fn utf8_text_matches_std_around_runs_of_wide_characters() {
     }
     check_utf8(text.as_bytes());
     let mut bytes = text.into_bytes();
-    let step = if cfg!(miri) { 61 } else { 1 };
-    for at in (0..bytes.len()).step_by(step) {
+    for at in thinned(0..bytes.len(), 311) {
         let was = bytes[at];
         for byte in [
             b'x', 0x80, 0x9f, 0xa0, 0xbf, 0xc3, 0xe0, 0xe3, 0xed, 0xf0, 0xff,
@@ -509,7 +533,7 @@ fn utf8_text_matches_std_around_runs_of_wide_characters() {
 fn utf8_text_matches_std_on_every_truncation_and_offset() {
     let text =
         "a\u{7f}\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}日本語の文字列";
-    for pad in 0..70 {
+    for pad in thinned(0..70, 23) {
         let mut bytes = std::vec![b'x'; pad];
         bytes.extend_from_slice(text.as_bytes());
         for end in 0..=bytes.len() {
@@ -532,7 +556,7 @@ fn utf8_text_matches_std_on_every_truncation_and_offset() {
         &[0xE2, 0x82],
     ];
     for seq in bad {
-        for pad in 0..270 {
+        for pad in thinned(0..270, 67) {
             let mut bytes = std::vec![b'x'; pad];
             bytes.extend_from_slice(seq);
             bytes.extend_from_slice(b"yz");
@@ -638,12 +662,12 @@ fn lacks_all_matches_reference_at_every_offset() {
             crate::find(bytes, needles[1]) == bytes.len()
         );
     };
-    for len in 0..=210usize {
+    for len in thinned(0..=210usize, 53) {
         let filler = |i: usize| b"c_nstructor \\u10 c_ c0123456789r_"[i % 33];
         let plain: Vec<u8> = (0..len).map(filler).collect();
         check(&plain);
         for needle in needles {
-            for at in 0..(len + 1).saturating_sub(needle.len()) {
+            for at in thinned(0..(len + 1).saturating_sub(needle.len()), 17) {
                 let mut with = plain.clone();
                 with[at..at + needle.len()].copy_from_slice(needle);
                 check(&with);
@@ -673,7 +697,7 @@ fn label_or_backslash_matches_reference_at_every_offset() {
     ];
     for (name, kernel) in label_backends() {
         for label in labels {
-            for len in 0..=150usize {
+            for len in thinned(0..=150usize, 49) {
                 let filler = |i: usize| b"cobra tent ctx content? "[i % 24];
                 let mut plain: Vec<u8> = (0..len).map(filler).collect();
                 // The filler may itself hold the label; the reference judges whatever is there.
@@ -683,7 +707,7 @@ fn label_or_backslash_matches_reference_at_every_offset() {
                     want,
                     "{name} {label:?} plain len {len}"
                 );
-                for at in 0..len {
+                for at in thinned(0..len, 13) {
                     let mut with = plain.clone();
                     with[at] = b'\\';
                     let want = naive_label_or_backslash(&with, label);
@@ -731,7 +755,7 @@ proptest! {
 #[test]
 fn leading_digits_read_what_one_by_one_reads() {
     for count in 0..=16 {
-        for next in 0..=u8::MAX {
+        for next in thinned(0..=u8::MAX, 17) {
             let mut text = *b"9081726354098765";
             for (at, byte) in text.iter_mut().enumerate().skip(count) {
                 *byte = if at == count { next } else { b'7' };

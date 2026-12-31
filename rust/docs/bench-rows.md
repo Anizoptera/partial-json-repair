@@ -1,5 +1,7 @@
 # Choosing equivalent benchmark jobs
 
+**Editing anything under `rust/bench/src/`, a comment included, voids every stored rival count.** Land all such edits in one batch before the next full count. Never make one for a label or wording alone.
+
 ## Profile dispatch
 
 In `subject+build:case@chunk`, only the subject selects the adapter. Use `subjectOf` for that lookup and `buildVariant` for the feature. Retain the full spec for evidence because the same adapter can run different builds and inputs.
@@ -16,7 +18,7 @@ Use the same lookup for CLI selection, report labels, revision ratios and histor
 
 Source storage cannot change the promised result. For complete JSON, check our repair’s decoded value and `complete: true` whether the source is pinned or generated. A text-only peer owes the decoded value. Reject missing or contradictory completion where promised.
 
-For instruction differences, run the same loop with two exact call counts. Subtracting a timed loop charges only one side for reading the clock. Use a pilot solely to size the pair, reuse its call count across repeats of that build and case and check its answer too. Keep measurements from different counting methods separate. If the cache is corrupt, preserve it offline and measure again.
+For instruction differences, take the least of many short batches (`PJR_LEAST`, `rust/bench/lean/src/rusage.rs`): an interruption only ever adds to a count. A build without that mode runs the same loop with two exact call counts. Subtracting a timed loop charges only one side for reading the clock. Use a pilot solely to size the pair, reuse its call count across repeats of that build and case and check its answer too. Keep measurements from different counting methods separate. If the cache is corrupt, preserve it offline and measure again.
 
 If the initial local spread exceeds the limit, use one independent nine-pair sample with the same call count. Keep the initial spread with the result. Judge the full new sample even if worse. Never retry a failed delivery or reroll a completed sample.
 

@@ -248,7 +248,7 @@ impl Recovery<'_, '_> {
             .limit
             .saturating_sub(room.costs.last().copied().unwrap_or(0));
         self.room = Some(room);
-        if !over || self.log.limit.is_some() {
+        if !over || self.log.limit().is_some() {
             return;
         }
         if self.options.fail_fast {
@@ -434,7 +434,8 @@ impl Recovery<'_, '_> {
 
     /// Ends the read at the limit on `resource`, met at `at`.
     pub(in crate::yy) fn stop_at(&mut self, resource: AzaJsonResource, at: usize) {
-        self.log.limit = Some((resource, self.place(at)));
+        let place = self.place(at);
+        self.log.seldom_mut().limit = Some((resource, place));
         self.log.stopped = true;
     }
 

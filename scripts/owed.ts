@@ -8,6 +8,7 @@ import { join, relative } from "node:path";
 
 const KINDS = {
   check: "a green `bun run check`",
+  shapes: "`bun rust/bench/shapes.ts <commit before the batch>` over all shapes and calls",
   count: "a full `bun rust/bench/insn.ts` count (no row argument)",
 } as const;
 type Kind = keyof typeof KINDS;
@@ -15,8 +16,9 @@ type Kind = keyof typeof KINDS;
 const file = (kind: Kind) => `${process.env.TMPDIR ?? "/tmp"}/pjr-last-${kind}`;
 const git = (args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
 
-// A check reads the live tree. Only a green run on committed inputs identifies a revision.
-export function stamp(kind: "check"): void {
+// Both read the live tree. Only a run on committed inputs identifies a revision. The gate stamps when
+// green, the shapes whenever they were counted: what they found is for the reader of their list.
+export function stamp(kind: "check" | "shapes"): void {
   if (git(["status", "--porcelain", "--untracked-files=no"]) === "")
     writeFileSync(file(kind), git(["rev-parse", "HEAD"]) + "\n");
 }
@@ -208,13 +210,26 @@ export function countedPaths(): string[] {
   ];
 }
 
+const ADVICE: Record<Kind, string> = {
+  check: "Use focused tests until then. Run the gate separately from the count.",
+  // Rows hold the inputs somebody thought of: a loop that copied 64 KB for every few bytes of lines of
+  // mixed kinds passed all of them.
+  shapes:
+    "Run it NOW if a reader changed: no benchmark row shows what a change costs a shape of text nobody listed. Fix each line under WORSE before the next reader change.",
+  count:
+    "Pending engine, caller or answer edits? Compare with `bun scripts/rust/cpus.ts here` now. A full count blocks builds through the last rival.",
+};
+
+/** What a commit of crate code is told: no record can cover it yet. */
+export const SHAPES_DUE = `cover this commit with ${KINDS.shapes}. ${ADVICE.shapes}`;
+
 /** A completed comparison may leave a finding even when no new commit needs measuring. */
 export function owed(): string[] {
   return (Object.keys(KINDS) as Kind[]).flatMap((kind) => {
     const { at, base, status } = record(kind);
     if (!at)
       return [
-        `  No record of ${KINDS[kind]}. ${kind === "count" ? "Pass the commit before the batch as the base." : "Check the settled tree."}`,
+        `  No record of ${KINDS[kind]}. ${kind === "check" ? "Check the settled tree." : "Pass the commit before the batch as the base."}`,
       ];
     const review = kind === "count" ? comparisonNotice(at, base, status) : [];
     if (kind === "count" && !validComparison(base, status)) return review;
@@ -225,8 +240,8 @@ export function owed(): string[] {
         .split("\n")
         .filter(Boolean);
       // The gate reads guides, comments and every crate (steering, lint, the conformance runner), so
-      // every crate commit owes it; a count sees only the code the bench compiles.
-      if (kind === "count") commits = commits.filter((commit) => changesCode(commit));
+      // every crate commit owes it; the other two see only the code the bench compiles.
+      if (kind !== "check") commits = commits.filter((commit) => changesCode(commit));
     } catch {
       return [
         `  No usable record of ${KINDS[kind]} in this history. Check the original batch range.`,
@@ -234,7 +249,7 @@ export function owed(): string[] {
     }
     if (commits.length > 0)
       review.push(
-        `  After the batch settles, cover ${commits.length} crate commit(s) since ${at.slice(0, 10)} with ${KINDS[kind]}. ${kind === "count" ? "Pending engine, caller or answer edits? Compare with `bun scripts/rust/cpus.ts here` now. A full count blocks builds through the last rival." : "Use focused tests until then. Run the gate separately from the count."}`,
+        `  After the batch settles, cover ${commits.length} crate commit(s) since ${at.slice(0, 10)} with ${KINDS[kind]}. ${ADVICE[kind]}`,
       );
     return review;
   });

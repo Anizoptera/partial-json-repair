@@ -118,6 +118,17 @@ for input in [r#"{"user":{"name":"Ada"},"log":[1,2]}"#, r#"{user: {name: 'Ada'"#
 # }
 ```
 
+## Look something up in a parsed value
+
+`get` and `item` lead to a place in the value and build nothing on the way. Ask the last one for its `number`, `text` or `value`:
+
+```rust
+let order = partial_json_repair::parse(r#"{"items":[{"id":7,"name":"tea"}]}"#).expect("a value").value;
+let item = order.get("items").and_then(|items| items.item(0));
+assert_eq!(item.and_then(|item| item.get("id")?.number()), Some(7.0));
+assert_eq!(item.and_then(|item| item.get("name")?.text()), Some("tea"));
+```
+
 ## Features
 
 | Feature | Adds |

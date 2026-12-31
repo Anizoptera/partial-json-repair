@@ -9,6 +9,7 @@ use super::fit::Fitting;
 use super::walk::Walk;
 use super::{AzaJsonFit, AzaJsonSchema, AzaJsonSchemaReport, below_key};
 use crate::AzaJsonDocument;
+use crate::document::key_index::same_name;
 use crate::document::view::{Members, Place};
 use crate::options::AzaJsonParser;
 use crate::outcome::{AzaJsonOutcome, AzaJsonParseFailure};
@@ -315,7 +316,7 @@ impl<'r, 'v: 'r> AzaJsonPartialNode<'r, 'v> {
                     composed,
                     at: 0,
                     len: list.0.len(),
-                    place: list.0.first_place(),
+                    place: list.0.0.first_child(),
                     open,
                     cut: (rest, kind),
                 })
@@ -328,7 +329,7 @@ impl<'r, 'v: 'r> AzaJsonPartialNode<'r, 'v> {
                             declared: properties.iter(),
                             held,
                             open,
-                            key: object.0.first_place(),
+                            key: object.0.0.first_child(),
                         }),
                         None => LookedUp::list(schema, Applied::One(self.node), object.0),
                     },
@@ -463,7 +464,7 @@ fn in_order(
     object: Members<'_>,
     rest: &[AzaJsonPathStep<'static>],
 ) -> Option<(u64, usize)> {
-    let (mut key, mut held, mut declared) = (object.first_place(), 0, properties.iter().take(64));
+    let (mut key, mut held, mut declared) = (object.0.first_child(), 0, properties.iter().take(64));
     for at in 0..object.len() {
         if at > 0 {
             key = key.next_key();
@@ -481,20 +482,6 @@ fn in_order(
     let last = held.checked_ilog2().map(|last| last as usize).filter(is);
     let open = last.or_else(|| (0..properties.len()).find(is));
     Some((held, open.unwrap_or(usize::MAX)))
-}
-
-/// Whether two names are equal. Names of 4 to 16 bytes, nearly all, are compared as two words that
-/// may overlap, without a call.
-#[inline]
-fn same_name(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    match a.len() {
-        8..=16 => a.first_chunk::<8>() == b.first_chunk() && a.last_chunk::<8>() == b.last_chunk(),
-        4..8 => a.first_chunk::<4>() == b.first_chunk() && a.last_chunk::<4>() == b.last_chunk(),
-        _ => a == b,
-    }
 }
 
 /// Lists any other object. Declared names repeated across applying nodes and declared names among
@@ -521,7 +508,7 @@ impl<'v> LookedUp<'v> {
             applied,
             object,
             at: 0,
-            key: object.first_place(),
+            key: object.0.first_child(),
             declared: (0, 0),
             listed: false,
         }))
@@ -578,7 +565,11 @@ impl<'r, 'v: 'r> AzaJsonPartialMembers<'r, 'v> {
             {
                 // The object's own lookup: its key index past the small-object threshold, and the
                 // last of repeated keys, which is the value a finished parse keeps.
-                let value = list.object.find(name).map_or(Slot::Absent, Slot::At);
+                let value = list
+                    .object
+                    .0
+                    .named(name.bytes())
+                    .map_or(Slot::Absent, Slot::At);
                 let cut = below_key(Some(self.rest), name);
                 return Some((Cow::Borrowed(name), node(*child, value, cut)));
             }
@@ -737,7 +728,7 @@ impl AzaJsonSchema {
         let mut gates = checks().flat_map(|checks| checks.gate.iter());
         checks().any(|checks| checks.atomic)
             || matches!(value, AzaJson::Object(object) if gates.any(|name| {
-                object.0.get(name).is_none() || below_key(Some(rest), name).is_some()
+                object.0.0.named(name.bytes()).is_none() || below_key(Some(rest), name).is_some()
             }))
     }
 

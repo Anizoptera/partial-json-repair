@@ -125,6 +125,23 @@ where
         Self::from_stream(source, ValueStream::new(parser))
     }
 
+    /// Records, one to a line, of a source whose chunks are no caller's: they must not become a second
+    /// source-position history in typed readers.
+    #[cfg(all(feature = "serde", feature = "std"))]
+    pub(crate) fn records(source: S, parser: AzaJsonParser) -> Self {
+        let mut stream = ValueStream::new(parser);
+        if let Some(held) = &mut stream.held {
+            held.hold_records();
+        }
+        Self::from_stream(source, stream)
+    }
+
+    /// Where the last item of [`Self::records`] ends, when that is a record whose span is not told.
+    #[cfg(all(feature = "serde", feature = "std"))]
+    pub(crate) fn last_end(&self) -> Option<usize> {
+        self.stream.held.as_ref()?.last_end()
+    }
+
     pub(super) fn from_stream(source: S, stream: ValueStream) -> Self {
         // An initial configuration failure must enter the cursor before the source's first pull.
         let cursor = stream.invalid.is_some().then(Cursor::end);
@@ -204,7 +221,24 @@ where
     C: AzaJsonAsChunk,
 {
     type Item = AzaJsonOwnedStreamItem<E>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        // One of many values read together needs nothing of what the next chunk will.
+        if let Some(item) = self.stream.next_of_run() {
+            return Some(own(item));
+        }
+        self.advance_to_item()
+    }
+}
+
+impl<S, C, E> AzaJsonParsedStream<S, E>
+where
+    S: Iterator<Item = Result<C, E>>,
+    C: AzaJsonAsChunk,
+{
+    /// Out of line, so that a caller's loop holds only the hand-over of a value read already.
+    #[inline(never)]
+    fn advance_to_item(&mut self) -> Option<AzaJsonOwnedStreamItem<E>> {
         #[cfg(not(any(feature = "preview", feature = "async")))]
         return match self.advance() {
             Advance::Item(item) => Some(item),

@@ -215,7 +215,8 @@ impl AzaJsonSelectedParser {
             value,
             completion: Some(crate::outcome::AzaJsonCompletion {
                 unchecked_from: stopped,
-                ..Default::default()
+                cut: None,
+                limited: crate::outcome::AzaJsonLimits::default(),
             }),
             span: None,
             more: false,
@@ -273,9 +274,7 @@ impl AzaJsonSelectedParser {
     /// Whether the document walk (`Self::found`) gives this call our exact items: every option
     /// whose effect the clean loop cannot reproduce keeps the other routes. Fixed paths and
     /// descendant keys normally skip unrelated values. Occurrences need every repeat in closing
-    /// order, including ones hidden by later keys. The document parse is about 3x
-    /// cheaper than the Document query's, so it also leads on shapes `enters_every_element` sends to
-    /// the walk (`[prefix]` on a wide object: 20.4/B against 71.3/B). Root filters
+    /// order, including ones hidden by later keys. Root filters
     /// (`object_only`, `required_keys`) judge the finished root, which only recovery does. Exact numbers keep every
     /// spelling; a depth cap under 254 goes to recovery, which cuts there; a scalar or buffer cap
     /// below the input could bind; `skip`, custom dangerous keys and null-prototype objects shape
@@ -298,9 +297,7 @@ impl AzaJsonSelectedParser {
             return false;
         }
         let p = &self.parser;
-        // `query_eligible` admits these because the Document query serves them (its descent hands
-        // dangerous keys to recovery, which records and applies their policy); the document
-        // holds every repeat and no positions, so it reads Keep, and Resolve only on a tree that
+        // The document holds every repeat and no positions, so it reads Keep, and Resolve only on a tree that
         // repeats no key (checked in `queried`), and spans only for hits pointing into the input (the rest is declined under `locations`). A
         // dangerous-key policy is settled on the finished tree (`queried` falls back when a key is
         // dangerous), and a report on input the clean loop accepted is the clean constant, as on
@@ -383,8 +380,8 @@ type PortQuery<'a> = (alloc::sync::Arc<crate::yy::found::Found<'a>>, u32);
 
 /// Which reader serves a selected `parse_many`.
 ///
-/// No walk that follows the selection over the marks of the input: on logs and transcripts reading
-/// each value whole and looking the matches up in it costs about half of that.
+/// No walk that follows one path line by line: on a log of 64 MB it takes a seventh fewer cycles than to
+/// read each value whole and look the matches up in it, and more on lines of a few dozen bytes.
 enum Route<'a, 'p> {
     /// Eligible text no reader has looked at.
     Untried(&'a str),

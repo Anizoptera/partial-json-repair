@@ -475,6 +475,32 @@ export function peerRatio(
   return Number.isFinite(cost) ? row.current.insn / cost : undefined;
 }
 
+// The rows where a rival that answered costs less, the widest gap first. A peer whose answer is not
+// shown to be the same is listed with that reason: left out, a gap of seven times stood in no report.
+export function cheaperPeers(
+  rows: readonly { spec: string; current: Observation; entries: readonly FieldEntry[] }[],
+) {
+  return rows
+    .flatMap(({ spec, current, entries }) => {
+      const answered = entries.filter(
+        ({ value }) =>
+          value.ok !== false && value.sourceMatch !== false && value.insn > 0 && current.insn > 0,
+      );
+      const least = answered.toSorted((a, b) => a.value.insn - b.value.insn)[0];
+      return least === undefined || least.value.insn >= current.insn
+        ? []
+        : [
+            {
+              spec,
+              times: current.insn / least.value.insn,
+              name: least.name,
+              reason: least.reason,
+            },
+          ];
+    })
+    .toSorted((a, b) => b.times - a.times);
+}
+
 export function candidates<T extends Observation>(
   spec: string,
   subject: T,

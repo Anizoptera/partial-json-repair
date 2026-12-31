@@ -802,7 +802,7 @@ mod tests {
             }
             let completion = stopped.completion.expect("recovered root completion");
             assert!(!completion.is_complete());
-            let cut = completion.cut.expect("open string cut");
+            let cut = completion.cut.as_ref().expect("open string cut");
             assert_eq!(cut.kind, partial_json_repair::AzaJsonCutKind::String);
             assert_eq!(cut.path.len(), 1);
             assert!(stopped.recovered.is_some());

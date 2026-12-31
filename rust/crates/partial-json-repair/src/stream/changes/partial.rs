@@ -6,7 +6,7 @@ use crate::document::view;
 use crate::outcome::AzaJsonCompletion;
 use crate::schema::{AzaJsonPartialNode, AzaJsonSchemaReading, Cut, shown_cut};
 use crate::stored::Reads;
-use crate::yy::Doc;
+use crate::yy::SharedDoc;
 use crate::{AzaJsonDocument, AzaJsonPathStep, AzaJsonString};
 use core::cell::OnceCell;
 
@@ -71,7 +71,7 @@ enum ToldFrom<'v> {
     Whole(Option<&'v AzaJsonDocument<'static>>),
     /// The value grew where it stands.
     Grown {
-        doc: (&'v Doc, Reads),
+        doc: (&'v SharedDoc, Reads),
         /// The containers the text is still writing.
         open: &'v [usize],
         drawn: &'v OnceCell<Drawn>,
@@ -80,7 +80,7 @@ enum ToldFrom<'v> {
 
 impl<'v> PartialChanges<'v> {
     pub(in crate::stream) fn grown(
-        doc: (&'v Doc, Reads),
+        doc: (&'v SharedDoc, Reads),
         news: News<'v>,
         schema: &'v AzaJsonSchemaReading,
         completion: &'v AzaJsonCompletion,
@@ -136,10 +136,10 @@ impl<'v> Iterator for PartialChanges<'v> {
         // Where so many steps lead, and whether the text is still writing the value there.
         let value = |at: usize| match place.around.get(at) {
             Some(&(around, _)) => (
-                view::Place::Yy(doc, around, reads),
+                view::Place::in_yy(doc, around, reads),
                 containers.get(at) == Some(&around),
             ),
-            None => (view::Place::Yy(doc, place.value, reads), open),
+            None => (view::Place::in_yy(doc, place.value, reads), open),
         };
         let (depth, node) = match drawn.get().filter(|_| open && added.is_some()) {
             Some(drawn) if drawn.schema.is(self.schema) => {

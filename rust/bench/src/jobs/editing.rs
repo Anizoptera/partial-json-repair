@@ -36,6 +36,10 @@ pub trait Library: 'static {
     /// Length of `statuses[4].entities.media[0].source_status_id_str`, 0 when it is not found.
     fn status_id(value: &Self::Kept) -> usize;
     fn has(object: &Self::Kept, key: &str) -> bool;
+    /// The number under `id` of an item, found by its place.
+    fn id_at(list: &Self::Kept, nth: usize) -> Option<f64>;
+    /// The number under `id` of a member, found by its key.
+    fn id_of(object: &Self::Kept, key: &str) -> Option<f64>;
     fn text(value: &Self::Kept) -> String;
 }
 
@@ -75,19 +79,20 @@ impl Library for Ours {
         object.member_mut(key).expect("a member just inserted")
     }
     fn status_id(value: &Self::Kept) -> usize {
-        match value
-            .root()
-            .pointer("/statuses/4/entities/media/0/source_status_id_str")
-        {
-            Some(partial_json_repair::AzaJson::String(id)) => id.as_str().map_or(0, str::len),
-            _ => 0,
-        }
+        let media = (value.get("statuses"))
+            .and_then(|statuses| statuses.item(4)?.get("entities")?.get("media")?.item(0));
+        media
+            .and_then(|media| media.get("source_status_id_str")?.text())
+            .map_or(0, str::len)
     }
     fn has(object: &Self::Kept, key: &str) -> bool {
-        match object.root() {
-            partial_json_repair::AzaJson::Object(members) => members.get(key).is_some(),
-            _ => false,
-        }
+        object.get(key).is_some()
+    }
+    fn id_at(list: &Self::Kept, nth: usize) -> Option<f64> {
+        list.item(nth)?.get("id")?.number()
+    }
+    fn id_of(object: &Self::Kept, key: &str) -> Option<f64> {
+        object.get(key)?.get("id")?.number()
     }
     fn text(value: &Self::Kept) -> String {
         partial_json_repair::to_string(&value.root()).expect("a finite tree")
@@ -145,6 +150,12 @@ impl Library for Sonic {
             .as_object()
             .is_some_and(|object| object.get(&key).is_some())
     }
+    fn id_at(list: &Self::Kept, nth: usize) -> Option<f64> {
+        list.get(nth)?.get("id")?.as_f64()
+    }
+    fn id_of(object: &Self::Kept, key: &str) -> Option<f64> {
+        object.get(key)?.get("id")?.as_f64()
+    }
     fn text(value: &Self::Kept) -> String {
         sonic_rs::to_string(value).expect("a finite tree")
     }
@@ -195,6 +206,12 @@ impl Library for Serde {
     }
     fn has(object: &Self::Kept, key: &str) -> bool {
         object.get(key).is_some()
+    }
+    fn id_at(list: &Self::Kept, nth: usize) -> Option<f64> {
+        list.get(nth)?.get("id")?.as_f64()
+    }
+    fn id_of(object: &Self::Kept, key: &str) -> Option<f64> {
+        object.get(key)?.get("id")?.as_f64()
     }
     fn text(value: &Self::Kept) -> String {
         serde_json::to_string(value).expect("a finite tree")
@@ -253,6 +270,14 @@ impl Library for Simd {
     }
     fn has(object: &Self::Kept, key: &str) -> bool {
         matches!(object, simd_json::OwnedValue::Object(members) if members.contains_key(key))
+    }
+    fn id_at(list: &Self::Kept, nth: usize) -> Option<f64> {
+        use simd_json::prelude::*;
+        list.get_idx(nth)?.get("id")?.cast_f64()
+    }
+    fn id_of(object: &Self::Kept, key: &str) -> Option<f64> {
+        use simd_json::prelude::*;
+        object.get(key)?.get("id")?.cast_f64()
     }
     fn text(value: &Self::Kept) -> String {
         simd_json::to_string(value).expect("a finite tree")
@@ -325,8 +350,37 @@ fn built<L: Library>(outer: usize, inner: usize) -> L::Open {
     all
 }
 
+/// Records a caller reads one by one, by place or by name.
+const RECORDS: usize = 10_000;
+
+fn record(nth: usize) -> String {
+    format!(r#"{{"id":{nth},"name":"user {nth}","tags":["a","b"]}}"#)
+}
+fn list_text() -> String {
+    let records: Vec<_> = (0..RECORDS).map(record).collect();
+    format!("[{}]", records.join(","))
+}
+fn names() -> &'static [String] {
+    static NAMES: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| (0..RECORDS).map(|nth| format!("user-{nth}")).collect());
+    &NAMES
+}
+fn object_text() -> String {
+    let named = names().iter().enumerate();
+    let records: Vec<_> = named
+        .map(|(nth, name)| format!("{name:?}:{}", record(nth)))
+        .collect();
+    format!("{{{}}}", records.join(","))
+}
+/// How many of the ids that `id` finds are the ones asked for.
+fn right_ids(id: impl Fn(usize) -> Option<f64>) -> usize {
+    (0..RECORDS)
+        .filter(|&nth| id(black_box(nth)) == Some(nth as f64))
+        .count()
+}
+
 macro_rules! jobs {
-    ($library:ty, $get:ident, $push:ident, $clone:ident, $change:ident, $build:ident, $look_up:ident) => {
+    ($library:ty, $get:ident, $push:ident, $clone:ident, $change:ident, $build:ident, $look_up:ident, $items:ident, $members:ident) => {
         pub fn $get(input: &[u8]) -> usize {
             thread_local!(static KEPT: Held<<$library as Library>::Kept> = const { RefCell::new(None) });
             on_kept::<$library>(&KEPT, input, read::<$library>, <$library>::status_id)
@@ -353,6 +407,24 @@ macro_rules! jobs {
             black_box(built::<$library>(OUTER, INNER));
             OUTER * INNER
         }
+        pub fn $items(input: &[u8]) -> usize {
+            thread_local!(static KEPT: Held<<$library as Library>::Kept> = const { RefCell::new(None) });
+            on_kept::<$library>(
+                &KEPT,
+                input,
+                |_| read::<$library>(list_text().as_bytes()),
+                |list| right_ids(|nth| <$library>::id_at(list, nth)),
+            )
+        }
+        pub fn $members(input: &[u8]) -> usize {
+            thread_local!(static KEPT: Held<<$library as Library>::Kept> = const { RefCell::new(None) });
+            on_kept::<$library>(
+                &KEPT,
+                input,
+                |_| read::<$library>(object_text().as_bytes()),
+                |object| right_ids(|nth| <$library>::id_of(object, &names()[nth])),
+            )
+        }
         pub fn $look_up(input: &[u8]) -> usize {
             thread_local!(static KEPT: Held<<$library as Library>::Kept> = const { RefCell::new(None) });
             on_kept::<$library>(
@@ -372,7 +444,9 @@ macro_rules! jobs {
         }
     };
 }
-jobs!(Ours, get, push, clone, change, build, look_up);
+jobs!(
+    Ours, get, push, clone, change, build, look_up, items, members
+);
 jobs!(
     Sonic,
     get_sonic,
@@ -380,7 +454,9 @@ jobs!(
     clone_sonic,
     change_sonic,
     build_sonic,
-    look_up_sonic
+    look_up_sonic,
+    items_sonic,
+    members_sonic
 );
 jobs!(
     Serde,
@@ -389,7 +465,9 @@ jobs!(
     clone_serde,
     change_serde,
     build_serde,
-    look_up_serde
+    look_up_serde,
+    items_serde,
+    members_serde
 );
 jobs!(
     Simd,
@@ -398,7 +476,9 @@ jobs!(
     clone_simd,
     change_simd,
     build_simd,
-    look_up_simd
+    look_up_simd,
+    items_simd,
+    members_simd
 );
 
 /// The value one job leaves, as JSON, beside the value it must leave.
@@ -437,6 +517,20 @@ fn answer_of<L: Library>(job: &str, input: &[u8]) -> Option<(String, String)> {
                 text(built::<L>(OUTER, inner)),
                 named(OUTER, one).to_string(),
             )
+        }
+        // The job itself compares each id with the one it asked for.
+        "edit-items" | "edit-members" => {
+            let text = if job == "edit-items" {
+                list_text()
+            } else {
+                object_text()
+            };
+            let value = read::<L>(text.as_bytes())?;
+            let found = right_ids(|nth| match job {
+                "edit-items" => L::id_at(&value, nth),
+                _ => L::id_of(&value, &names()[nth]),
+            });
+            (found.to_string(), RECORDS.to_string())
         }
         _ => return None,
     })

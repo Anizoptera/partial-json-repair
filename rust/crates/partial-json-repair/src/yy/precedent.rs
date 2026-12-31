@@ -249,18 +249,15 @@ impl Precedents {
             }
             made.push(one);
         }
-        let left = if root.log.closers.is_empty() {
-            None
-        } else {
+        let left = if let Some(closers) = root.log.closers() {
             let left = self.left_behind(text, extent.end);
-            let holds = root
-                .log
-                .closers
-                .hold(&text[root.source.start..], extent.end - root.source.start)?;
+            let holds = closers.hold(&text[root.source.start..], extent.end - root.source.start)?;
             if left < holds.0 || left > holds.1 {
                 return None;
             }
             Some(holds)
+        } else {
+            None
         };
         self.level = false;
         let net = Closers::between(line, 0, line.len())?;
@@ -497,7 +494,7 @@ fn is_clean(line: &[u8]) -> bool {
         max_depth: line.len(),
         budget: line.len(),
     };
-    let mut values = alloc::collections::VecDeque::new();
+    let mut values = Vec::new();
     super::read_lines(line, alone, &mut values, None, None);
     !values.is_empty()
 }

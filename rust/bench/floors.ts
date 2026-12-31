@@ -400,6 +400,8 @@ export const STEPS = {
   "edit-change": [FIND_MEMBER, NODE, SHARE],
   "edit-build": [NODE],
   "edit-look-up": [FIND_MEMBER],
+  "edit-items": [FIND_MEMBER],
+  "edit-members": [FIND_MEMBER],
   "write-sorted": [...PARSE, ORDER_KEYS, FILL, WRITE_TEXT],
   write: [FILL, WRITE_TEXT],
   // The same emit with the tree parsed before the counted calls (sonic-rs `serialize_value`).
@@ -556,6 +558,8 @@ export const OUTPUT: Record<keyof typeof STEPS, Output> = {
   "edit-change": "tree",
   "edit-build": "tree",
   "edit-look-up": "matches",
+  "edit-items": "matches",
+  "edit-members": "matches",
   "write-sorted": "text",
   write: "text",
   "write-only": "text",
@@ -691,6 +695,8 @@ export const PER_CALL: Record<string, { case: string } | Omit<Counts, "feeds">> 
   "edit-change:file/twitter": touched({ keys: 10, scalars: 10 }),
   "edit-build:transcript/1024": touched({ keys: 100_500, scalars: 100_000, containers: 501 }),
   "edit-look-up:transcript/1024": touched({ keys: 10_000 }),
+  "edit-items:transcript/1024": touched({ keys: 10_000 }),
+  "edit-members:transcript/1024": touched({ keys: 20_000 }),
   // `get` reads its case to the last element's `meta.n`, counted per call like `get-stop`.
   "get:ladder/65536": { case: "ladder/65536" },
   "get-text:ladder/65536": { case: "ladder/65536" },

@@ -1,15 +1,13 @@
 //! Keep a delivered value in two words, borrowing a lone scalar or sharing a document.
 //!
-//! Only document owners hold an `Arc` count. A scalar keeps its input's lifetime and provenance.
+//! Only document owners hold a count. A scalar keeps its input's lifetime and provenance.
 
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
-use crate::document::store::Document;
 use crate::value::Store;
-use crate::yy::Doc;
+use crate::yy::{Doc, DocHandle, SharedDoc};
 
 /// The parser options that decide how a value of a yy document reads: `exact_numbers` (every number
 /// its token) and `null_prototype` (every object reports a null prototype).
@@ -32,6 +30,7 @@ impl Reads {
         }
     }
 
+    #[inline(always)]
     fn bits(self) -> usize {
         (if self.exact { EXACT } else { 0 })
             | if self.null_prototype {
@@ -41,6 +40,7 @@ impl Reads {
             }
     }
 
+    #[inline(always)]
     fn from_bits(owner: usize) -> Self {
         Self {
             exact: owner & EXACT != 0,
@@ -56,18 +56,18 @@ impl Reads {
 pub(crate) struct Packed<'a> {
     owner: NonNull<()>,
     slot: usize,
-    _owns: PhantomData<(Arc<Document<'a>>, Arc<Doc>, &'a str)>,
+    _owns: PhantomData<(DocHandle, &'a str)>,
 }
 
-/// The owner is a yy document. An `Arc`'s contents are aligned to 8 here, so the lowest three bits
-/// of either address are free.
+/// The owner is a document. What a `DocHandle` leads to is aligned to 8, so the lowest three bits of its
+/// address are free.
 const YY: usize = 1;
 const EXACT: usize = 2;
 const NULL_PROTOTYPE: usize = 4;
 const TAG: usize = YY | EXACT | NULL_PROTOTYPE;
-const _: () = assert!(align_of::<Document<'static>>() >= 8 && align_of::<Doc>() >= 8);
+const _: () = assert!(align_of::<SharedDoc>() >= 8);
 
-// Zero belongs to Document and all odd tags to yy. Nonzero even tags cannot turn a
+// All odd tags belong to documents, and no owner has none. Nonzero even tags cannot turn a
 // short or unaligned source pointer into null when its low bits move to the length.
 const STRING: usize = 2;
 const BARE: usize = 4;
@@ -80,6 +80,23 @@ pub(crate) struct SourceScalar<'a> {
 }
 
 impl<'a> SourceScalar<'a> {
+    /// The value, where it borrows all it says.
+    pub(crate) fn of(value: &crate::AzaJson<'a>) -> Option<Self> {
+        use crate::{AzaJson, AzaJsonString};
+        let (text, tag) = match value {
+            AzaJson::Null => ("null", BARE),
+            AzaJson::Bool(true) => ("true", BARE),
+            AzaJson::Bool(false) => ("false", BARE),
+            AzaJson::String(AzaJsonString::Text(alloc::borrow::Cow::Borrowed(text)))
+                if text.len() <= usize::MAX >> 3 =>
+            {
+                (*text, STRING)
+            }
+            _ => return None,
+        };
+        Some(Self { text, tag })
+    }
+
     /// Borrow an unchanged token, or decode escapes into one string slot.
     /// Longer slices than the packed length permits use the general reader.
     pub(crate) fn read(
@@ -146,31 +163,72 @@ impl<'a> SourceScalar<'a> {
     }
 }
 
+/// Where a value of a document stands, in the two words a [`Packed`] keeps it in.
+///
+/// A view of a container is made at every step down and handed on by value. With the document, the
+/// place, the count and two flags side by side it took five words, written in pieces and copied in
+/// wide loads that had to wait for them: half the cycles of a lookup.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'d> {
+    owner: NonNull<()>,
+    at: usize,
+    _lent: PhantomData<&'d SharedDoc>,
+}
+
+// SAFETY: the reference it stands for.
+unsafe impl<'d> Send for Place<'d> where &'d SharedDoc: Send {}
+// SAFETY: as above.
+unsafe impl<'d> Sync for Place<'d> where &'d SharedDoc: Sync {}
+
+impl<'d> Place<'d> {
+    #[inline(always)]
+    pub(crate) fn in_yy(doc: &'d SharedDoc, at: usize, reads: Reads) -> Self {
+        let owner = NonNull::from(doc).cast::<()>();
+        Self {
+            owner: owner.map_addr(|addr| addr | (YY | reads.bits())),
+            at,
+            _lent: PhantomData,
+        }
+    }
+
+    /// Place `at` of the same document.
+    #[inline(always)]
+    pub(crate) const fn moved(self, at: usize) -> Self {
+        Self { at, ..self }
+    }
+
+    /// The document, the place there, and how its values read.
+    #[inline(always)]
+    pub(crate) fn open(self) -> (&'d SharedDoc, usize, Reads) {
+        let owner = self.owner.as_ptr();
+        let document = owner.map_addr(|addr| addr & !TAG).cast::<SharedDoc>();
+        // SAFETY: `in_yy` made the address from a reference that lasts for `'d`.
+        let document = unsafe { &*document };
+        (document, self.at, Reads::from_bits(owner.addr()))
+    }
+}
+
 /// What a [`Packed`] holds, borrowed.
 pub(crate) enum StoreRef<'s, 'a> {
     Scalar(SourceScalar<'a>),
-    Doc {
-        document: &'s Document<'a>,
-        root: usize,
-    },
     /// A value of a yy document, by index, and how it reads.
-    Yy(&'s Doc, usize, Reads),
+    Yy(&'s SharedDoc, usize, Reads),
 }
 
-// SAFETY: a shared str is Send + Sync. The other forms own one Arc of either document type.
-// Mutating a yy document requires exclusive access and the only strong count.
-unsafe impl<'a> Send for Packed<'a> where Arc<Document<'a>>: Send {}
+// SAFETY: a shared str is Send + Sync. The other form is a holder of a document, which it changes only
+// where it is the only one.
+unsafe impl Send for Packed<'_> where DocHandle: Send {}
 // SAFETY: as above.
-unsafe impl<'a> Sync for Packed<'a> where Arc<Document<'a>>: Sync {}
+unsafe impl Sync for Packed<'_> where DocHandle: Sync {}
 
 impl<'a> Packed<'a> {
     #[cfg(feature = "serde")]
-    /// The address of the input copy a yy document's strings point into; `None` for our Document,
-    /// whose strings point into the input itself.
+    /// The address of the text a document's strings point into; `None` for a lone scalar, which points into
+    /// the input itself.
     pub(crate) fn copy_base(&self) -> Option<usize> {
         match self.store() {
             StoreRef::Yy(doc, ..) => Some(doc.text_addr()),
-            StoreRef::Doc { .. } | StoreRef::Scalar(_) => None,
+            StoreRef::Scalar(_) => None,
         }
     }
 
@@ -205,48 +263,74 @@ impl<'a> Packed<'a> {
         Some(SourceScalar { text, tag })
     }
 
+    /// The value, borrowed, where it is one of a yy document.
+    #[inline(always)]
+    pub(crate) fn yy(&self) -> Option<(&SharedDoc, usize, Reads)> {
+        self.is_yy().then(|| {
+            // SAFETY: a `YY` owner is the address of the yy document this keeps alive.
+            let doc = unsafe { &*self.untagged().cast::<SharedDoc>() };
+            (
+                doc,
+                self.slot,
+                Reads::from_bits(self.owner.as_ptr() as usize),
+            )
+        })
+    }
+
+    /// Where the value stands, unless it is a scalar with no document around it.
+    #[inline(always)]
+    pub(crate) fn place(&self) -> Option<Place<'_>> {
+        self.yy()
+            .map(|(doc, at, reads)| Place::in_yy(doc, at, reads))
+    }
+
     /// The value, borrowed.
     #[inline]
     pub(crate) fn store(&self) -> StoreRef<'_, 'a> {
-        if self.is_yy() {
-            // SAFETY: a `YY` owner is `Arc::into_raw` of the yy document this keeps alive.
-            return StoreRef::Yy(
-                unsafe { &*self.untagged().cast::<Doc>() },
-                self.slot,
-                Reads::from_bits(self.owner.as_ptr() as usize),
-            );
-        }
-        if let Some(scalar) = self.scalar() {
-            return StoreRef::Scalar(scalar);
-        }
-        // SAFETY: tag zero is Arc::into_raw of the Document this keeps alive.
-        StoreRef::Doc {
-            document: unsafe { &*self.untagged().cast::<Document<'a>>() },
-            root: self.slot,
+        match self.scalar() {
+            Some(scalar) => StoreRef::Scalar(scalar),
+            None => {
+                let (doc, at, reads) = self.yy().expect("a scalar or a document");
+                StoreRef::Yy(doc, at, reads)
+            }
         }
     }
 
-    /// The yy document, to write in; `None`: it is one of our own, or somebody else holds it too.
+    /// The document, to change; `None`: there is none, or somebody else holds it too.
     #[inline]
     pub(crate) fn yy_alone(&mut self) -> Option<&mut Doc> {
+        self.yy_handle(DocHandle::alone)
+    }
+
+    /// See [`crate::yy::DocHandle::alone_to_lengthen`].
+    #[inline]
+    pub(crate) fn yy_to_lengthen(&mut self) -> Option<&mut Doc> {
+        self.yy_handle(DocHandle::alone_to_lengthen)
+    }
+
+    #[inline(always)]
+    fn yy_handle(
+        &mut self,
+        alone: impl FnOnce(&mut DocHandle) -> Option<&mut Doc>,
+    ) -> Option<&mut Doc> {
         if !self.is_yy() {
             return None;
         }
         // SAFETY: a `YY` owner is `Arc::into_raw` of a `Doc` whose count `self` holds; this copy of it
         // is never dropped.
-        let mut doc = ManuallyDrop::new(unsafe { Arc::from_raw(self.untagged().cast::<Doc>()) });
+        let mut doc = ManuallyDrop::new(unsafe { DocHandle::from_address(self.untagged()) });
         // SAFETY: the count is `self`'s, so the document outlives this copy of the handle for as long
         // as `self` is borrowed.
-        crate::yy::alone(&mut doc).map(|doc| unsafe { &mut *core::ptr::from_mut(doc) })
+        alone(&mut doc).map(|doc| unsafe { &mut *core::ptr::from_mut(doc) })
     }
 
-    /// Has `change` work on the owner of a yy document; `false` for our own.
-    pub(crate) fn change_yy(&mut self, change: impl FnOnce(&mut Arc<Doc>) -> bool) -> bool {
+    /// Has `change` work on the owner of a document; `false` where there is none.
+    pub(crate) fn change_yy(&mut self, change: impl FnOnce(&mut DocHandle) -> bool) -> bool {
         /// Puts the owner back even when `change` panics, as it may have put another one there.
-        struct Back<'s, 'a>(&'s mut Packed<'a>, ManuallyDrop<Arc<Doc>>, usize);
+        struct Back<'s, 'a>(&'s mut Packed<'a>, ManuallyDrop<DocHandle>, usize);
         impl Drop for Back<'_, '_> {
             fn drop(&mut self) {
-                let owner = Arc::as_ptr(&self.1).cast::<()>();
+                let owner = self.1.address();
                 // SAFETY: an `Arc`'s address is never null, and setting low bits keeps it so. The
                 // count `self.1` holds goes back to the document: it is never dropped.
                 self.0.owner = unsafe {
@@ -260,7 +344,7 @@ impl<'a> Packed<'a> {
         let bits = self.owner.as_ptr() as usize & (YY | EXACT | NULL_PROTOTYPE);
         // SAFETY: a `YY` owner is `Arc::into_raw` of a `Doc` whose count `self` holds. Until `Back`
         // is dropped that count is the guard's, and `self` is borrowed, so nothing reads it.
-        let doc = ManuallyDrop::new(unsafe { Arc::from_raw(self.untagged().cast::<Doc>()) });
+        let doc = ManuallyDrop::new(unsafe { DocHandle::from_address(self.untagged()) });
         let mut back = Back(self, doc, bits);
         change(&mut back.1)
     }
@@ -268,24 +352,15 @@ impl<'a> Packed<'a> {
     /// The owned form, giving the `Arc` back without touching its count.
     pub(crate) fn into_store(self) -> Store<'a> {
         let this = ManuallyDrop::new(self);
-        if this.is_yy() {
-            // SAFETY: as in `store`; `this` is never dropped, so the count moves to the rebuilt
-            // `Arc` exactly once.
-            let doc = unsafe { Arc::from_raw(this.untagged().cast::<Doc>()) };
-            return Store::Yy {
-                doc,
-                at: this.slot,
-                reads: Reads::from_bits(this.owner.as_ptr() as usize),
-            };
-        }
         if let Some(scalar) = this.scalar() {
             return Store::Scalar(scalar);
         }
-        // SAFETY: as above, for the `Document`.
-        let document = unsafe { Arc::from_raw(this.untagged().cast::<Document<'a>>()) };
-        Store::Doc {
-            document,
-            root: this.slot,
+        Store::Yy {
+            // SAFETY: what is no scalar holds a document. `this` is never dropped, so its count moves to the
+            // handle exactly once.
+            doc: unsafe { DocHandle::from_address(this.untagged()) },
+            at: this.slot,
+            reads: Reads::from_bits(this.owner.as_ptr() as usize),
         }
     }
 }
@@ -302,13 +377,10 @@ impl<'a> From<Store<'a>> for Packed<'a> {
                     (text.len() << 3) | (raw.addr() & TAG),
                 )
             }
-            Store::Doc { document, root } => (Arc::into_raw(document).cast::<()>(), 0, root),
-            Store::Yy { doc, at, reads } => {
-                (Arc::into_raw(doc).cast::<()>(), YY | reads.bits(), at)
-            }
+            Store::Yy { doc, at, reads } => (doc.into_address(), YY | reads.bits(), at),
         };
         Self {
-            // SAFETY: an Arc pointer is non-null and a source slice has a nonzero tag.
+            // SAFETY: a document's address is never null and a source slice has a nonzero tag.
             owner: unsafe { NonNull::new_unchecked(raw.map_addr(|addr| addr | tag).cast_mut()) },
             slot,
             _owns: PhantomData,
@@ -319,13 +391,10 @@ impl<'a> From<Store<'a>> for Packed<'a> {
 impl Clone for Packed<'_> {
     #[inline]
     fn clone(&self) -> Self {
-        // SAFETY: each document tag holds one live Arc count. Source slices have none.
-        unsafe {
-            if self.is_yy() {
-                Arc::increment_strong_count(self.untagged().cast::<Doc>());
-            } else if self.tag() == 0 {
-                Arc::increment_strong_count(self.untagged().cast::<Document<'_>>());
-            }
+        if self.is_yy() {
+            // SAFETY: a document's owner holds one live count. Source slices have none.
+            let held = ManuallyDrop::new(unsafe { DocHandle::from_address(self.untagged()) });
+            core::mem::forget(DocHandle::clone(&held));
         }
         Self {
             owner: self.owner,
@@ -338,14 +407,9 @@ impl Clone for Packed<'_> {
 impl Drop for Packed<'_> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: only document tags release a count, once for each owner
-        // (the last owner of a yy document hands it back for the next parse, `yy::recycle`).
-        unsafe {
-            if self.is_yy() {
-                crate::yy::recycle(Arc::from_raw(self.untagged().cast::<Doc>()));
-            } else if self.tag() == 0 {
-                Arc::decrement_strong_count(self.untagged().cast::<Document<'_>>());
-            }
+        if self.is_yy() {
+            // SAFETY: only a document's owner releases a count, once for each.
+            drop(unsafe { DocHandle::from_address(self.untagged()) });
         }
     }
 }

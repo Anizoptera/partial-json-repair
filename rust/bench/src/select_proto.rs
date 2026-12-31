@@ -2,10 +2,10 @@
 //! descent parse followed by a query over the built Document, against the readers
 //! that answer the same selections in the crate.
 //!
-//! Why: on `ladder/65536` the plain parse reads 24/B while every selected read costs 57-139/B, and
-//! the rivals leading those rows (sonic-rs key reads, 20-22/B) parse whole and then look up. Each
-//! subject answers what its `jobs.rs` twin answers (matches plus one, 0 for a refusal) so
-//! `insn.ts` compares equal answers. What it leaves out: delivering each match as an item
+//! Why: where a selection names much of the input, to parse whole and then look up can cost less
+//! than to skip, and rivals that lead such rows do that. Each subject answers what its `jobs.rs` twin
+//! answers (matches plus one, 0 for a refusal) so `insn.ts` compares equal answers. What it leaves
+//! out: delivering each match as an item
 //! (`parse_many` yields one per match); here a match is counted where it sits in the Document,
 //! which a design handing out borrowed nodes would also do.
 

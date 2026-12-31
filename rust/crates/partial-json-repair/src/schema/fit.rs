@@ -36,7 +36,7 @@ impl AzaJsonSchema {
     ///
     /// A read-only pass finds the fits; only when one applies does a second pass emit the fitted
     /// value through a [`AzaJsonBuilder`], since most values need no fit and a copy would be waste.
-    /// Built values are never edited: the Document (D0) cannot edit a closed range. The passes
+    /// Built values are never edited: what follows a value in the document would have to move. The passes
     /// share one walk, so union verdicts (keyed by container address) stay valid: the source value
     /// does not move between them.
     pub(crate) fn fit<'a>(&self, value: &mut AzaJsonDocument<'a>, how: Fitting) -> Vec<AzaJsonFit> {
@@ -175,7 +175,7 @@ impl AzaJsonSchema {
                         kept.extend(entries.map(|(key, member)| (key, member)));
                     }
                     if let Some(out) = out.as_deref_mut() {
-                        out.open_object_like(object.null_prototype());
+                        out.open_as(true, object.null_prototype(), true);
                     }
                     pending.push(Pass::Close);
                     pending.extend(kept.into_iter().rev().map(|(key, member)| {

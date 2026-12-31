@@ -12,6 +12,8 @@ const BLOCK: usize = 64 * 1024;
 #[derive(Debug)]
 pub struct AzaJsonReadChunks<R> {
     reader: R,
+    /// Cleared room for the next read, kept where the last one left most of it unused.
+    block: Vec<u8>,
     done: bool,
 }
 
@@ -21,6 +23,7 @@ pub struct AzaJsonReadChunks<R> {
 pub fn read_chunks<R: Read>(reader: R) -> AzaJsonReadChunks<R> {
     AzaJsonReadChunks {
         reader,
+        block: Vec::new(),
         done: false,
     }
 }
@@ -30,10 +33,15 @@ impl<R: Read> Iterator for AzaJsonReadChunks<R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while !self.done {
-            let mut block = alloc::vec![0; BLOCK];
-            match self.reader.read(&mut block) {
+            if self.block.is_empty() {
+                self.block = alloc::vec![0; BLOCK];
+            }
+            match self.reader.read(&mut self.block) {
                 Ok(0) => self.done = true,
+                // To copy a little out costs less than to clear a new block for the next read.
+                Ok(read) if read <= BLOCK / 2 => return Some(Ok(self.block[..read].to_vec())),
                 Ok(read) => {
+                    let mut block = core::mem::take(&mut self.block);
                     block.truncate(read);
                     return Some(Ok(block));
                 }

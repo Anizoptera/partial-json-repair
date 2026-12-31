@@ -314,7 +314,6 @@ pub(crate) fn has_fraction(double: f64) -> bool {
 /// of writing a float-dense tree (`lines.ts ours-write-only:file/canada`: `exactness` 31.5%, core
 /// `dec2flt` about 23%). A `.` scan ahead of `exactness` instead re-read every integer
 /// (`write-only:file/citm_catalog` B/A 1.077).
-#[cfg(any(test, feature = "serde", feature = "edit"))]
 pub(crate) fn proven(text: &str) -> AzaJsonNumber<'static> {
     let bytes = text.as_bytes();
     let negative = bytes.first() == Some(&b'-');
@@ -614,6 +613,28 @@ fn denoted_integer(text: &str) -> Option<String> {
         rest => rest,
     });
     Some(out)
+}
+
+/// The whole number a JSON number token denotes: whether it is negative, and its magnitude. `None` for a
+/// fraction and past 128 bits.
+#[cfg(feature = "serde")]
+pub(crate) fn whole(text: &str) -> Option<(bool, u128)> {
+    let negative = text.starts_with('-');
+    let digits = &text[usize::from(negative)..];
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.parse().ok().map(|magnitude| (negative, magnitude));
+    }
+    // An exponent is written out only up to the zeros a double can have.
+    let double = text
+        .parse::<f64>()
+        .ok()
+        .filter(|double| double.is_finite())?;
+    if double == 0.0 {
+        return keeps(text, double).then_some((negative, 0));
+    }
+    let digits = denoted_integer(text)?;
+    let magnitude = digits.trim_start_matches('-').parse().ok()?;
+    Some((negative, magnitude))
 }
 
 pub(crate) use partial_json_repair_kernels::{digit_prefix, eight_digits};

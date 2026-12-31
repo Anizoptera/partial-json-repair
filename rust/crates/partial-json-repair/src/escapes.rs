@@ -4,8 +4,7 @@ use alloc::string::String;
 
 /// Decodes an escaped string's body in `source` from its first backslash at `at` through its
 /// closing quote, appending to `text` (which already holds the body before `at`); returns the
-/// offset past the closing quote. Free of the machine so the decoder can write into the Document's
-/// arena while the machine holds the builder.
+/// offset past the closing quote. Free of any reader's state.
 pub(crate) fn decode_rest(source: &str, text: &mut String, mut at: usize) -> Result<usize, ()> {
     let bytes = source.as_bytes();
     // Every caller already found the first escape. Skip empty runs

@@ -10,6 +10,7 @@
 // To sample one cell: `<target>/rust-shapes run <shape> <call> <times>`.
 import { mkdirSync } from "node:fs";
 import { $ } from "bun";
+import { stamp } from "../../scripts/owed";
 
 const GROUPS = [
   "clean",
@@ -43,6 +44,12 @@ const only =
 const args = process.argv.slice(2).filter((arg) => !arg.startsWith("--calls="));
 const groups = args.filter((arg) => GROUPS.includes(arg));
 const base = args.find((arg) => !GROUPS.includes(arg));
+// Git would report a flag as an unknown revision, long after the call.
+if (base?.startsWith("-") === true) {
+  console.error("usage: bun rust/bench/shapes.ts [base-ref] [group…] [--calls=selected,get]");
+  console.error(`groups: ${GROUPS.join(", ")}`);
+  process.exit(2);
+}
 const repo = (await $`git rev-parse --show-toplevel`.text()).trim();
 const home = `${process.env.TMPDIR ?? "/tmp"}/pjr-shapes`;
 
@@ -174,6 +181,7 @@ list(
     ]),
 );
 if (before !== undefined) {
+  if (groups.length === 0 && only.length === 0) stamp("shapes");
   const moved = cells.flatMap(({ shape, call, cell }) => {
     const old = before.get(shape)?.get(call);
     // The larger text: a cost that grows shows there first.

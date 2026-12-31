@@ -183,7 +183,7 @@ mod tests {
                 stream.feed(&prefix[..at]).for_each(drop);
                 stream.feed(&prefix[at..]).for_each(drop);
                 let stopped = stream.boundary_stop();
-                let cut = stopped.completion.unwrap().cut.unwrap();
+                let cut = stopped.completion.unwrap().cut.take().unwrap();
                 assert_eq!(cut.text.as_deref(), Some(token), "{prefix} at {at}");
                 assert_eq!(cut.kind, kind);
                 assert_eq!(cut.path.as_slice(), path.as_slice());

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 mod rusage;
+#[cfg(feature = "jobs")]
+mod serde_reads;
 
 /// Counts what a call asks of the allocator, for the memory columns of `balance.ts`.
 struct Counted;
@@ -52,6 +54,14 @@ fn many(input: &[u8]) -> usize {
     parser.parse_many(input).count()
 }
 
+/// Records pulled from a source that is read in blocks.
+#[cfg(feature = "jobs")]
+fn reader(input: &[u8]) -> usize {
+    let blocks = partial_json_repair::read_chunks(std::io::Cursor::new(input));
+    let records = AzaJsonParser::default().parse_stream(blocks);
+    records.filter(Result::is_ok).count()
+}
+
 // The same boundaries must drive the answer and timed calls. Only an
 // explicit argument changes them, so an exported variable cannot change balance.
 static CHUNK: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
@@ -81,6 +91,51 @@ fn view(input: &[u8]) -> usize {
     seen + stream.end().count()
 }
 
+/// The shape of each record of a log: its keys and the kinds of its values.
+#[cfg(feature = "jobs")]
+fn record_shapes(input: &[u8]) -> usize {
+    let text = std::str::from_utf8(input).expect("a log");
+    let mut shapes = partial_json_repair::AzaJsonRecordShapes::default();
+    let lines = text.lines().filter(|line| !line.is_empty());
+    let seen: std::collections::HashSet<u64> = lines
+        .map(|line| shapes.fingerprint(line, &["type"]))
+        .collect();
+    seen.len()
+}
+
+/// One field of each record of a log.
+#[cfg(feature = "jobs")]
+fn select_each(input: &[u8]) -> usize {
+    use partial_json_repair::AzaJsonPathSegment as Segment;
+    let types = AzaJsonParser::default().select(vec![vec![Segment::Key("type".into())]]);
+    let types = types.expect("a path");
+    types.parse_many(input).filter(Result::is_ok).count()
+}
+
+/// One field of each line of a log, each line looked at alone.
+#[cfg(feature = "jobs")]
+fn get_each(input: &[u8]) -> usize {
+    use partial_json_repair::{AzaJsonGot, AzaJsonPathSegment as Segment};
+    let types = AzaJsonParser::default().select(vec![vec![Segment::Key("type".into())]]);
+    let types = types.expect("a path");
+    let text = std::str::from_utf8(input).expect("a log");
+    text.lines()
+        .filter(|line| matches!(types.get(line.as_bytes()), AzaJsonGot::Lazy(_)))
+        .count()
+}
+
+/// [`get_each`] by a caller who takes the first match and leaves the rest unread.
+#[cfg(feature = "jobs")]
+fn get_first(input: &[u8]) -> usize {
+    use partial_json_repair::{AzaJsonGot, AzaJsonPathSegment as Segment};
+    let types = AzaJsonParser::default().select(vec![vec![Segment::Key("type".into())]]);
+    let types = types.expect("a path").stop_after_matches();
+    let text = std::str::from_utf8(input).expect("a log");
+    text.lines()
+        .filter(|line| matches!(types.get(line.as_bytes()), AzaJsonGot::Lazy(_)))
+        .count()
+}
+
 /// The text of every post, and one number behind all of them, which skips the rest.
 #[cfg(feature = "jobs")]
 fn search<const LAST: bool>(input: &[u8]) -> usize {
@@ -106,6 +161,88 @@ fn search<const LAST: bool>(input: &[u8]) -> usize {
             AzaJsonQueried::Recovered(_) => 0,
         }
     })
+}
+
+/// Hands over each value one path names, with no list of them: the second number of each point of a map,
+/// which leads through nearly all of its text, everything below the root, what stands under a rare name, or
+/// the types below nodes of a syntax tree nested in each other.
+#[cfg(feature = "jobs")]
+fn each<const PATH: usize>(input: &[u8]) -> usize {
+    use partial_json_repair::{AzaJsonPathSegment as Segment, AzaJsonSelectedParser};
+    thread_local! {
+        static PATHS: [AzaJsonSelectedParser; 4] = {
+            let key = |name: &'static str| Segment::Key(name.into());
+            [
+                vec![
+                    key("features"), Segment::Any, key("geometry"), key("coordinates"),
+                    Segment::Any, Segment::Any, Segment::Index(1),
+                ],
+                vec![Segment::AnyDepth, Segment::Any],
+                vec![Segment::AnyDepth, key("content")],
+                vec![
+                    Segment::AnyDepth, key("inner"), Segment::AnyDepth, key("inner"),
+                    Segment::AnyDepth, key("type"), key("qualType"),
+                ],
+            ]
+            .map(|path| AzaJsonParser::default().select(vec![path]).expect("a path"))
+        };
+    }
+    let mut found = 0;
+    let recovered = PATHS.with(|paths| {
+        let each = |value: partial_json_repair::AzaJson<'_>| {
+            black_box(value);
+            found += 1;
+        };
+        paths[PATH].for_each_match(input, each).is_some()
+    });
+    if recovered { 0 } else { found }
+}
+
+/// The values at the path a run names, `path=*.meta.n`: its steps between points. `*` is every child, no
+/// text any depth, a number an item, `a-b` a slice, `^a` the keys that start so and `=a` a text equal to it.
+/// `textpath=` writes each of them as JSON.
+#[cfg(feature = "jobs")]
+fn path<const TEXT: bool>(input: &[u8]) -> usize {
+    use partial_json_repair::{
+        AzaJsonKeyPattern, AzaJsonPathSegment as Segment, AzaJsonSelectedParser, AzaJsonValueTest,
+    };
+    static PATH: std::sync::LazyLock<AzaJsonSelectedParser> = std::sync::LazyLock::new(|| {
+        let run = std::env::args().nth(1).unwrap_or_default();
+        let (_, path) = run.split_once("path=").expect("a path");
+        let path = path.split_once(':').expect("a case").0;
+        let step = |step: &str| -> Segment<'static> {
+            let index = |text: &str| text.parse::<usize>().ok();
+            match step.as_bytes() {
+                [] => Segment::AnyDepth,
+                b"*" => Segment::Any,
+                [b'^', ..] => {
+                    Segment::KeyPattern(AzaJsonKeyPattern::Prefix(step[1..].to_owned().into()))
+                }
+                [b'=', ..] => {
+                    Segment::ValueTest(AzaJsonValueTest::Equals(step[1..].to_owned().into()))
+                }
+                _ => match step.split_once('-').map(|(a, b)| (index(a), index(b))) {
+                    Some((Some(from), to)) => Segment::Slice { from, to },
+                    _ => index(step)
+                        .map_or_else(|| Segment::Key(step.to_owned().into()), Segment::Index),
+                },
+            }
+        };
+        let steps = path.split('.').map(step).collect();
+        AzaJsonParser::default()
+            .select(vec![steps])
+            .expect("a path")
+    });
+    let mut found = 0;
+    let recovered = PATH.for_each_match(input, |value| {
+        if TEXT {
+            let _ = black_box(partial_json_repair::to_string(&value));
+        } else {
+            black_box(value);
+        }
+        found += 1;
+    });
+    if recovered.is_some() { 0 } else { found }
 }
 
 /// The text as a JavaScript host holds it. `LONE`: half a surrogate pair stands in its first string.
@@ -150,19 +287,117 @@ fn utf16_view<const LONE: bool>(input: &[u8]) -> usize {
     seen + stream.end().count()
 }
 
-/// Writes a document read once, whichever `input` came first.
+/// The document of the first `text`, read once.
 #[cfg(feature = "jobs")]
-fn write(input: &[u8]) -> usize {
-    use partial_json_repair::AzaJsonDocument;
-    static READ: std::sync::OnceLock<AzaJsonDocument<'static>> = std::sync::OnceLock::new();
-    let read = READ.get_or_init(|| {
-        let input = Vec::leak(input.to_vec());
-        match AzaJsonParser::default().parse(&*input) {
+fn kept(text: impl FnOnce() -> Vec<u8>) -> &'static partial_json_repair::AzaJsonDocument<'static> {
+    static READ: std::sync::OnceLock<partial_json_repair::AzaJsonDocument<'static>> =
+        std::sync::OnceLock::new();
+    READ.get_or_init(
+        || match AzaJsonParser::default().parse(&*Vec::leak(text())) {
             Ok(read) => read.value,
             Err(_) => panic!("a document"),
-        }
-    });
+        },
+    )
+}
+
+#[cfg(feature = "jobs")]
+fn write(input: &[u8]) -> usize {
+    let read = kept(|| input.to_vec());
     partial_json_repair::to_string(&read.root()).map_or(0, |text| text.len())
+}
+
+/// Every record of a list as a text of its own.
+#[cfg(feature = "jobs")]
+fn write_each(input: &[u8]) -> usize {
+    let records = kept(|| input.to_vec()).root().get("statuses");
+    let records = records.expect("records");
+    (0..)
+        .map_while(|nth| black_box(partial_json_repair::to_string(&records.item(nth)?).ok()))
+        .map(|text| text.len())
+        .sum()
+}
+
+/// One value six steps down, named by a pointer.
+#[cfg(feature = "jobs")]
+fn pointer(input: &[u8]) -> usize {
+    let root = kept(|| input.to_vec()).root();
+    let id = root.pointer("/statuses/4/entities/media/0/source_status_id_str");
+    id.and_then(|id| id.text()).map_or(0, |id| id.len())
+}
+
+/// A thousand records, each asked for its number, found by its place in a list or by its name.
+#[cfg(feature = "jobs")]
+fn records<const NAMED: bool>(_: &[u8]) -> usize {
+    use partial_json_repair::{AzaJson, AzaJsonNumber};
+    static NAMES: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| (0..1000).map(|nth| format!("user-{nth}")).collect());
+    let all = kept(|| {
+        let records: Vec<_> = (NAMES.iter().enumerate())
+            .map(|(nth, name)| {
+                let name = if NAMED {
+                    format!("{name:?}:")
+                } else {
+                    String::new()
+                };
+                format!(r#"{name}{{"id":{nth},"name":"user {nth}","tags":["a","b"]}}"#)
+            })
+            .collect();
+        let (open, close) = if NAMED { ('{', '}') } else { ('[', ']') };
+        format!("{open}{}{close}", records.join(",")).into_bytes()
+    });
+    let right = NAMES.iter().enumerate().filter(|&(nth, name)| {
+        let root = all.root();
+        let record = if NAMED {
+            root.get(name)
+        } else {
+            root.item(nth)
+        };
+        let id = record.and_then(|record| record.get("id"));
+        matches!(id, Some(AzaJson::Number(AzaJsonNumber::Double(id))) if id == nth as f64)
+    });
+    right.count()
+}
+
+/// Sets one member of the root ten times and keeps every version.
+#[cfg(feature = "jobs")]
+fn change(input: &[u8]) -> usize {
+    let mut value = partial_json_repair::AzaJsonEditable::from(kept(|| input.to_vec()).clone());
+    let versions: [_; 10] = std::array::from_fn(|nth| {
+        value.insert("inserted", nth as i64);
+        value.clone()
+    });
+    black_box(&versions).len()
+}
+
+/// Changes one member four steps down and writes the document.
+#[cfg(feature = "jobs")]
+fn change_and_write(input: &[u8]) -> usize {
+    let mut value = partial_json_repair::AzaJsonEditable::from(kept(|| input.to_vec()).clone());
+    let retweets = value.pointer_mut("/statuses/4/retweet_count");
+    *retweets.expect("a tweet") = 7_i64.into();
+    partial_json_repair::to_string(&value).map_or(0, |text| text.len())
+}
+
+/// An array of a hundred numbers.
+#[cfg(feature = "jobs")]
+fn push(_: &[u8]) -> usize {
+    let mut array = partial_json_repair::AzaJsonEditable::array();
+    for item in 0..100_i64 {
+        array.push(black_box(item));
+    }
+    black_box(&array);
+    100
+}
+
+/// An object of a thousand members.
+#[cfg(feature = "jobs")]
+fn build(_: &[u8]) -> usize {
+    let mut object = partial_json_repair::AzaJsonEditable::object();
+    for key in 0..1000 {
+        object.insert(key.to_string(), true);
+    }
+    black_box(&object);
+    1000
 }
 
 fn main() {
@@ -183,20 +418,51 @@ fn main() {
     let (subject, case) = spec.split_once(':').unwrap_or((spec, ""));
     // Capture the function name before coercing it to a pointer.
     macro_rules! bind {
-        ($run:ident) => {
+        ($run:path) => {
             ($run as fn(&[u8]) -> usize, stringify!($run))
         };
     }
     let (run, adapter) = match subject {
         "ours" => bind!(parse),
+        #[cfg(feature = "jobs")]
+        "ours-converted" => bind!(serde_reads::converted),
+        #[cfg(feature = "jobs")]
+        "ours-iter" => bind!(serde_reads::iter),
+        #[cfg(feature = "jobs")]
+        "ours-skip" => bind!(serde_reads::skip),
+        #[cfg(feature = "jobs")]
+        "ours-typed" => bind!(serde_reads::typed),
+        #[cfg(feature = "jobs")]
+        "ours-records" => bind!(serde_reads::records),
         "ours-repair" => bind!(repair),
         "ours-many" => bind!(many),
+        #[cfg(feature = "jobs")]
+        "ours-reader" => bind!(reader),
         "ours-stream" => bind!(stream),
         "ours-view" => bind!(view),
         #[cfg(feature = "jobs")]
         "ours-texts" => (search::<false> as fn(&[u8]) -> usize, "search"),
         #[cfg(feature = "jobs")]
         "ours-last" => (search::<true> as fn(&[u8]) -> usize, "search"),
+        #[cfg(feature = "jobs")]
+        "ours-everything" => (each::<1> as fn(&[u8]) -> usize, "each"),
+        #[cfg(feature = "jobs")]
+        "ours-contents" => (each::<2> as fn(&[u8]) -> usize, "each"),
+        #[cfg(feature = "jobs")]
+        "ours-nested" => (each::<3> as fn(&[u8]) -> usize, "each"),
+        #[cfg(feature = "jobs")]
+        "ours-points" => (each::<0> as fn(&[u8]) -> usize, "each"),
+        #[cfg(feature = "jobs")]
+        named if named.starts_with("path=") => (path::<false> as fn(&[u8]) -> usize, "path"),
+        #[cfg(feature = "jobs")]
+        named if named.starts_with("textpath=") => (path::<true> as fn(&[u8]) -> usize, "path"),
+        #[cfg(feature = "jobs")]
+        "ours-record-shape" => bind!(record_shapes),
+        #[cfg(feature = "jobs")]
+        "ours-select" => bind!(select_each),
+        #[cfg(feature = "jobs")]
+        "ours-get-each" => bind!(get_each),
+        "ours-get-first" => bind!(get_first),
         #[cfg(feature = "jobs")]
         "ours-utf16" => (utf16::<false> as fn(&[u8]) -> usize, "utf16"),
         #[cfg(feature = "jobs")]
@@ -215,6 +481,22 @@ fn main() {
         ),
         #[cfg(feature = "jobs")]
         "ours-write" => bind!(write),
+        #[cfg(feature = "jobs")]
+        "ours-write-each" => bind!(write_each),
+        #[cfg(feature = "jobs")]
+        "ours-pointer" => bind!(pointer),
+        #[cfg(feature = "jobs")]
+        "ours-change" => bind!(change),
+        #[cfg(feature = "jobs")]
+        "ours-change-write" => bind!(change_and_write),
+        #[cfg(feature = "jobs")]
+        "ours-push" => bind!(push),
+        #[cfg(feature = "jobs")]
+        "ours-build" => bind!(build),
+        #[cfg(feature = "jobs")]
+        "ours-items" => (records::<false> as fn(&[u8]) -> usize, "records"),
+        #[cfg(feature = "jobs")]
+        "ours-members" => (records::<true> as fn(&[u8]) -> usize, "records"),
         other => {
             eprintln!("unknown lean subject {other}");
             std::process::exit(2);
@@ -236,6 +518,16 @@ fn main() {
     let ok = answer != 0;
     let allocs = ALLOCS.load(Relaxed) - before.0;
     let allocated = ALLOCATED.load(Relaxed) - before.1;
+    if std::env::var_os("PJR_LEAST").is_some() {
+        let least = rusage::least(|| {
+            black_box(run(black_box(&doc)));
+        });
+        let (insn, cycles) = least.expect("counters of this system");
+        println!(
+            r#"{{"subject":"{subject}","case":"{case}","insn":{insn:.1},"cycles":{cycles:.1},"allocs":{allocs},"allocated":{allocated},"answer":{answer},"ok":{ok}}}"#
+        );
+        return;
+    }
     let first = rusage::rusage();
     let start = Instant::now();
     let deadline = start + span;
@@ -274,7 +566,7 @@ fn view_pair(
     if !value.replaced.is_empty() {
         return None;
     }
-    let Some(cut) = snapshot.completion.cut else {
+    let Some(cut) = snapshot.completion.cut.clone() else {
         return Some(format!("[{},null]", value.text));
     };
     let mut path = Vec::new();

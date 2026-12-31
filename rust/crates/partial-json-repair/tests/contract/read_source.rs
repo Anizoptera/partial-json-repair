@@ -31,6 +31,36 @@ fn a_reader_streams_values_and_a_read_error_keeps_the_open_root() {
     assert!(recovered.is_some(), "the unfinished root is kept");
 }
 
+/// Short reads are copied out of a block that serves again, long ones handed over whole: what an
+/// earlier read left in the block never shows, and each read arrives by itself.
+#[test]
+fn reads_of_any_size_arrive_as_they_were() {
+    struct Sizes<'a>(&'a [u8], std::vec::IntoIter<usize>);
+    impl Read for Sizes<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let Some(size) = self.1.next() else {
+                return Ok(0);
+            };
+            if size == 0 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let (now, rest) = self.0.split_at(size);
+            out[..size].copy_from_slice(now);
+            self.0 = rest;
+            Ok(size)
+        }
+    }
+    let sizes = vec![40_000, 5, 0, 32_768, 1, 65_536, 32_769, 0, 7];
+    let data: Vec<u8> = (0..sizes.iter().sum()).map(|at| (at % 251) as u8).collect();
+    let chunks: Vec<_> = read_chunks(Sizes(&data, sizes.clone().into_iter()))
+        .map(|chunk| chunk.expect("no read fails"))
+        .collect();
+    let arrived: Vec<_> = chunks.iter().map(Vec::len).collect();
+    let sent: Vec<_> = sizes.into_iter().filter(|&size| size > 0).collect();
+    assert_eq!(arrived, sent);
+    assert!(chunks.concat() == data, "the bytes differ");
+}
+
 #[test]
 fn any_byte_container_is_a_chunk() {
     let chunks = [b"{\"a\"".to_vec(), b":1}\n".to_vec()]
