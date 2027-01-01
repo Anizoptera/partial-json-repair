@@ -396,7 +396,23 @@ const ROWS: string[] = [
   // M3: every main route interleaved in one process; judged by cycles against its solo rows.
   ...each(["ours-mixed"], ["ladder/65536@4096", "transcript/32768@4096"]),
   // Only solo controls absent from the parse, stream and selection suites.
-  ...each(["ours-repair"], ["ladder/65536", "transcript/32768"]),
+  // `repair` of text that is JSON already passes over all of it first, in a loop of its own.
+  ...each(
+    ["ours-repair"],
+    [
+      "ladder/65536",
+      "transcript/32768",
+      "file/citm_catalog",
+      "file/github_events",
+      "file/golang_source",
+      "file/canada",
+      "file/marine_ik",
+      "file/mesh.pretty",
+      "file/fgo",
+      "file/jiter-short_numbers",
+      "file/jiter-string_array",
+    ],
+  ),
   "ours-skip-frequent:transcript/32768",
   // R3 path reads (get), stopped reads (R4), nested JSON in a string field.
   "get:ladder/65536",

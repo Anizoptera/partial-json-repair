@@ -10,8 +10,8 @@ use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use super::{
-    Kind, LONE, PAD, Reader, ShortNumber, Stop, Val, all_told, first_plain, is_ws, long_number_to,
-    past_number,
+    Kind, LONE, PAD, Reader, ShortNumber, Stop, Val, all_told, first_plain, first_plain_unlearnt,
+    foreseen, is_ws, long_number_to, past_number, string_behind,
 };
 use crate::number::Holds;
 use crate::{AzaJsonNumber, AzaJsonPassing, AzaJsonPassingValue as Passing, AzaJsonText};
@@ -240,7 +240,12 @@ impl<'i> OnDemand<'_, 'i> {
         // SAFETY: see above; the quote is before the end.
         let (start, close) = unsafe {
             let start = self.cur.add(1);
-            (start, first_plain::<true>(start))
+            // Which strings are items is not known here. Telling it costs x86 more on records than it gains on lists.
+            if cfg!(target_arch = "aarch64") {
+                (start, first_plain_unlearnt::<true>(start))
+            } else {
+                (start, first_plain::<true>(start))
+            }
         };
         self.text_scanned(start, close)
     }
@@ -392,28 +397,19 @@ impl<'i> OnDemand<'_, 'i> {
         Some(&self.input[start..self.reader.offset(self.cur) as usize - 1])
     }
 
-    /// What `each` makes of `made` with every value, in the order of the text.
-    ///
-    /// Owned, since a total lent to the loop stays in memory for all of it as soon as one call out of it takes the
-    /// loan along.
+    /// Hands every value to `each` in the order of the text.
     #[inline(always)]
-    pub(crate) fn each_value<M>(
-        &mut self,
-        made: M,
-        each: impl FnMut(&mut M, AzaJsonPassing<'_>),
-    ) -> Option<M> {
+    pub(crate) fn each_value(&mut self, each: impl FnMut(AzaJsonPassing<'_>)) -> Option<()> {
         self.pass(Handing {
             key: None,
             last: self.reader.last_length,
-            made,
             each,
         })
-        .map(|takes| takes.made)
     }
 
     /// Passes the next value, which has to be clean too: no string is unescaped and no number converted.
     pub(crate) fn skip(&mut self) -> Option<()> {
-        self.pass(Nothing).map(|Nothing| ())
+        self.pass(Nothing)
     }
 
     /// Goes over the next value and all it holds, and has `takes` do with each part what it is for.
@@ -422,7 +418,7 @@ impl<'i> OnDemand<'_, 'i> {
     /// `self` they cost x86 up to a quarter of its cycles; a type filled by a function for each part of it
     /// saves and restores its registers for every value, a third of what a list of short strings costs.
     #[inline(always)]
-    fn pass<T: Takes>(&mut self, mut takes: T) -> Option<T> {
+    fn pass<T: Takes>(&mut self, mut takes: T) -> Option<()> {
         // Whether each open container is an object, the innermost lowest; every 64 move out.
         let (mut objects, mut depth) = (0_u64, 0_usize);
         let mut outer = Vec::new();
@@ -456,7 +452,7 @@ impl<'i> OnDemand<'_, 'i> {
         // A word in a list mostly stands among others, which the way round would ask for last.
         macro_rules! more_words {
             () => {
-                if T::MOVES && *p == b',' && objects & 1 == 0 && depth != 0 {
+                if *p == b',' && objects & 1 == 0 && depth != 0 {
                     (takes, p) = words(takes, p, depth);
                 }
             };
@@ -468,6 +464,14 @@ impl<'i> OnDemand<'_, 'i> {
                     b'"' => {
                         let start = p.add(1);
                         p = takes.text(self, start, first_plain::<true>(start), depth)?;
+                        // Another one follows it in most lists. Out of the way all the same: most strings stand in
+                        // objects, whose skip took up to a twentieth more cycles with this among its code.
+                        if objects & 1 == 0 {
+                            core::hint::cold_path();
+                            if string_behind(p).is_some() {
+                                (takes, p) = self.more_strings(takes, p, depth)?;
+                            }
+                        }
                     }
                     b'-' | b'0'..=b'9' if !T::HANDS => p = takes.number(p, depth)?,
                     byte @ (b'{' | b'[') => {
@@ -605,7 +609,35 @@ impl<'i> OnDemand<'_, 'i> {
             }
         }
         self.cur = p;
-        Some(takes)
+        Some(())
+    }
+
+    /// Takes the strings of a list which follow each other from the comma at `comma` on. The place behind the last one.
+    ///
+    /// Apart from [`Self::pass`] as [`words`] is, and for its reasons. Asked for where a string was met, a list of
+    /// anything else pays nothing for it.
+    ///
+    /// # Safety
+    /// `comma` stands inside padded text.
+    #[inline(never)]
+    unsafe fn more_strings<T: Takes>(
+        &mut self,
+        mut takes: T,
+        mut comma: *mut u8,
+        depth: usize,
+    ) -> Option<(T, *mut u8)> {
+        // SAFETY: the caller's contract; no step passes a zero.
+        unsafe {
+            while depth != 0
+                && let Some(quote) = string_behind(comma)
+            {
+                // Nothing is told of the next item: behind a string no name is left that it would have to forget.
+                let start = quote.add(1);
+                let stop = first_plain_unlearnt::<true>(start);
+                comma = takes.text(self, start, stop, depth)?;
+            }
+        }
+        Some((takes, comma))
     }
 
     /// The text from `start`, plain up to `stop`, and the place behind its closing quote.
@@ -733,7 +765,8 @@ unsafe fn words<T: Takes>(mut takes: T, mut comma: *mut u8, depth: usize) -> (T,
         while *comma == b',' {
             let mut p = comma.add(1);
             if is_ws(*p) {
-                p = p.add(1);
+                // As in `string_behind`: the place computed, each word waits for the one before, twice the cycles.
+                p = foreseen(p.add(1));
             }
             let (word, len) = match p.cast::<[u8; 4]>().read_unaligned() {
                 four if four == *b"true" => (Passing::Bool(true), 4),
@@ -750,12 +783,9 @@ unsafe fn words<T: Takes>(mut takes: T, mut comma: *mut u8, depth: usize) -> (T,
 }
 
 /// What [`OnDemand::pass`] is for: what it does with each part it comes by.
-trait Takes: Sized {
+trait Takes {
     /// A caller gets each value.
     const HANDS: bool;
-
-    /// Small enough to be moved to [`words`] and back for every list of them.
-    const MOVES: bool = size_of::<Self>() <= 128;
 
     /// Takes the name of the next value, whose text starts at `start` and is plain up to `stop`. The place
     /// behind its closing quote.
@@ -844,23 +874,24 @@ impl Takes for Nothing {
 }
 
 /// Every value goes to a caller, with its name and depth.
-struct Handing<'t, M, F> {
+struct Handing<'t, F> {
     key: Option<AzaJsonText<'t>>,
     last: super::LastLength,
-    /// What the caller has made of the values so far.
-    made: M,
     each: F,
 }
 
-impl<M, F: FnMut(&mut M, AzaJsonPassing<'_>)> Handing<'_, M, F> {
+impl<F: FnMut(AzaJsonPassing<'_>)> Handing<'_, F> {
     #[inline(always)]
     fn hand(&mut self, value: Passing<'_>, depth: usize) {
-        let key = self.key;
-        (self.each)(&mut self.made, AzaJsonPassing { key, value, depth });
+        (self.each)(AzaJsonPassing {
+            key: self.key,
+            value,
+            depth,
+        });
     }
 }
 
-impl<M, F: FnMut(&mut M, AzaJsonPassing<'_>)> Takes for Handing<'_, M, F> {
+impl<F: FnMut(AzaJsonPassing<'_>)> Takes for Handing<'_, F> {
     const HANDS: bool = true;
 
     #[inline(always)]

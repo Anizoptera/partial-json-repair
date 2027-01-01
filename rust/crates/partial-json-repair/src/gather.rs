@@ -128,7 +128,11 @@ impl AzaJsonParser {
                 }),
                 // Read apart from the string above: asked within one read, which of the two it is cost lists of
                 // short numbers 6% more cycles.
-                None => read_with(text, allowed, |from| from.each_value(start(), &mut each)),
+                None => read_with(text, allowed, |from| {
+                    let mut made = start();
+                    from.each_value(|met| each(&mut made, met))?;
+                    Some(made)
+                }),
             };
             if let Some(made) = made
                 && self.leaves_json(text)

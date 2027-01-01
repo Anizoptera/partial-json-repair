@@ -134,3 +134,127 @@ fn default_depth_deserializes_recursively_on_a_small_stack() {
         });
     assert!(worker.expect("spawn").join().is_ok());
 }
+
+/// `depth` lists and objects in each other, with so many strings before and behind the one inside each, and `inner` in the
+/// innermost.
+fn nested(depth: usize, before: usize, behind: usize, objects: bool, inner: &str) -> String {
+    let object = |level: usize| objects && level % 2 == 1;
+    let mut text = String::new();
+    for level in 0..depth {
+        text.push(if object(level) { '{' } else { '[' });
+        for place in 0..before {
+            if object(level) {
+                text.push_str(&format!("\"b{place}\":"));
+            }
+            text.push_str(&format!("\"{level}\","));
+        }
+        if object(level) {
+            text.push_str("\"in\":");
+        }
+    }
+    text.push_str(inner);
+    for level in (0..depth).rev() {
+        for place in 0..behind {
+            text.push(',');
+            if object(level) {
+                text.push_str(&format!("\"c{place}\":"));
+            }
+            text.push_str(&format!("\"{level}\""));
+        }
+        text.push(if object(level) { '}' } else { ']' });
+    }
+    text
+}
+
+/// The reader keeps 64 open containers beside its loop and more behind the values, where both move as either grows. What
+/// is open also moves into the values where the clean read stops. Depths stand on both sides of each such step, with
+/// values that grow before, between and behind them.
+#[test]
+fn containers_open_while_their_places_move_close_as_what_they_are() {
+    // Miri looks for reads of places nobody wrote, and a few depths pass every step.
+    let depths: &[usize] = if cfg!(miri) {
+        &[64, 65, 130]
+    } else {
+        &[
+            1, 2, 62, 63, 64, 65, 66, 67, 127, 128, 129, 130, 131, 257, 400, 511,
+        ]
+    };
+    let written = |value: &partial_json_repair::AzaJsonDocument<'_>| {
+        partial_json_repair::to_string(value).expect("a value is written")
+    };
+    for &depth in depths {
+        for (before, behind) in [(0, 0), (1, 0), (0, 1), (3, 2), (0, 90), (40, 0)]
+            .into_iter()
+            .step_by(if cfg!(miri) { 3 } else { 1 })
+        {
+            for objects in [false, true] {
+                let what = format!("{depth} deep, {before} before, {behind} behind, {objects}");
+                let text = nested(depth, before, behind, objects, "null");
+                let parser = AzaJsonParser::default();
+                let read = parser.parse(text.as_str()).expect("clean JSON");
+                assert_eq!(written(&read.value), text, "{what}");
+
+                // Recovery goes on from the innermost, and closes what the text leaves open.
+                let damaged = nested(depth, before, behind, objects, "/* left out */ 'x'");
+                let repaired = nested(depth, before, behind, objects, "\"x\"");
+                let read = parser.parse(damaged.as_str()).expect("one repaired string");
+                assert_eq!(written(&read.value), repaired, "{what}, damaged");
+                let open = nested(depth, before, 0, objects, "null");
+                let cut = &open[..open.len() - depth];
+                let read = parser.parse(cut).expect("closers are supplied");
+                assert_eq!(written(&read.value), open, "{what}, cut");
+
+                // Records behind each other, each as deep.
+                let lines = format!("{text}\n{text}\n{text}\n");
+                let records: Vec<_> = parser
+                    .parse_many(lines.as_str())
+                    .map(|record| written(&record.expect("a record").value))
+                    .collect();
+                assert_eq!(records, [text.as_str(); 3], "{what}, records");
+
+                // Exactly the depth a caller allows is read whole, one less is not.
+                for (allowed, whole) in [(depth, true), (depth - 1, false)] {
+                    let Some(max_depth) = core::num::NonZeroUsize::new(allowed) else {
+                        continue;
+                    };
+                    let parser = AzaJsonParser {
+                        max_depth,
+                        ..AzaJsonParser::default()
+                    };
+                    let read = parser.parse(text.as_str());
+                    let same = read.is_ok_and(|read| written(&read.value) == text);
+                    assert_eq!(same, whole, "{what}, {allowed} allowed");
+                }
+            }
+        }
+    }
+}
+
+/// A growing document resumes inside the innermost open container after each piece.
+#[test]
+fn a_deep_value_arrives_the_same_in_pieces() {
+    for depth in [63, 64, 65, 66, 129, 200] {
+        let text = nested(depth, 1, 1, true, "[1,2]");
+        let whole = partial_json_repair::parse(text.as_str())
+            .expect("clean JSON")
+            .value;
+        for piece in [1, 2, 7, 64, 333] {
+            let mut stream = partial_json_repair::AzaJsonStreamParser::default();
+            let mut roots = Vec::new();
+            for bytes in text.as_bytes().chunks(piece) {
+                roots.extend(
+                    stream
+                        .feed(bytes)
+                        .map(|root| root.expect("clean JSON").value.into_owned()),
+                );
+            }
+            roots.extend(
+                stream
+                    .end()
+                    .map(|root| root.expect("clean JSON").value.into_owned()),
+            );
+            assert_eq!(roots.len(), 1, "{depth} deep in pieces of {piece}");
+            assert_eq!(roots[0], whole, "{depth} deep in pieces of {piece}");
+        }
+    }
+}

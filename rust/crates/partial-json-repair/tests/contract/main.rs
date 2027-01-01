@@ -56,6 +56,7 @@ mod stream_closed;
 mod stream_input;
 mod strict_values;
 mod string_access;
+mod string_lists;
 mod stringify;
 mod summary;
 mod surrogate_replacement;

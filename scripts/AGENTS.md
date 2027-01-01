@@ -67,5 +67,5 @@ Full `bash scripts/clean-generated.sh` removes rebuildable outputs; each command
 Run cleanup after build or benchmark work closes, never while artifact readers are active.
 Close each completed implementation or verification phase with `bash scripts/clean-generated.sh` after its readers stop; an unfinished overall goal is not permission to retain obsolete outputs between phases. Keep necessary deployment artifacts only in their minimal compressed form, outside disposable build-cache paths; never delete valuable user data or shared machine caches from this repo.
 Before handoff, enumerate task scratch and verify its removal. A tree copy
-holds tracked files only (`git archive <ref> | tar -x -C <dir>`) with `node_modules` symlinked;
-a full copy drags every build output along. Never follow those links during cleanup.
+holds tracked files only (`git archive <ref> | tar -xm -C <dir>`; no `m`: stale builds) with `node_modules` symlinked;
+a full copy drags build output. Never follow those links during cleanup.

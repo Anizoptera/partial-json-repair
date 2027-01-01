@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 use partial_json_repair_kernels::{push_quoted, push_requoted};
 use sonic_simd::{BitMask as _, Mask as _, Simd as _, u8x16};
 
+use crate::yy::{behind, foreseen, load8, past_zeros};
+
 // The untouched suffix stays in the source until another edit or the final closer.
 #[derive(Default)]
 struct Edits<'a> {
@@ -369,11 +371,15 @@ impl<'t> Closed<'t> {
                         $key
                         let first = self.byte(at);
                         let end = if first == b'"' {
-                            self.string(at + 1)
+                            self.string::<false>(at + 1)
                         } else if first == b'\'' && let Some(sink) = edits.as_deref_mut() {
                             sink.requote(self.json, at)
                         } else if first <= b'9' {
-                            self.number(at)
+                            if $closer == b']' {
+                                self.number::<true>(at)
+                            } else {
+                                self.number::<false>(at)
+                            }
                         } else if first == b'{' || first == b'[' {
                             // Arrays right inside arrays differ by their depth alone.
                             while !object
@@ -424,7 +430,7 @@ impl<'t> Closed<'t> {
                         return true;
                     }
                     let Some(end) = (if self.byte(at) == b'"' {
-                        self.string(at + 1)
+                        self.string::<true>(at + 1)
                     } else {
                         edits
                             .as_deref_mut()
@@ -460,6 +466,18 @@ impl<'t> Closed<'t> {
         unsafe { *self.json.get_unchecked(at) }
     }
 
+    /// The byte at `at`, for a scan of the reader to start from. It is read there and never written.
+    #[inline(always)]
+    const fn to(self, at: usize) -> *mut u8 {
+        self.json.as_ptr().wrapping_add(at).cast_mut()
+    }
+
+    /// Where `p` stands, which came from [`Self::to`].
+    #[inline(always)]
+    fn place(self, p: *mut u8) -> usize {
+        p.addr() - self.json.as_ptr().addr()
+    }
+
     /// The sixteen bytes at `at`, which is `last_block` at most.
     #[inline(always)]
     fn block(self, at: usize) -> u8x16 {
@@ -475,7 +493,9 @@ impl<'t> Closed<'t> {
             return at;
         }
         // One space, as most writers put behind a colon or comma.
-        at += usize::from(self.byte(at) == b' ');
+        if self.byte(at) == b' ' {
+            at = self.place(foreseen(self.to(at + 1)));
+        }
         if self.byte(at) > b' ' {
             return at;
         }
@@ -496,22 +516,27 @@ impl<'t> Closed<'t> {
             at += 1;
             // Two spaces start an indentation.
             while at <= self.last_block && self.byte(at) == b' ' {
-                let block = self.block(at);
-                let other = block.gt(&u8x16::splat(b' ')) | block.le(&u8x16::splat(b' ' - 1));
-                let other = other.bitmask();
-                if !other.all_zero() {
-                    at += other.first_offset();
+                // SAFETY: sixteen bytes lie behind `at`.
+                let word = unsafe { load8(self.to(at)) } ^ 0x2020_2020_2020_2020;
+                if word != 0 {
+                    // SAFETY: as above.
+                    at = self.place(unsafe { past_zeros(self.to(at), word) });
                     break;
                 }
-                at += 16;
+                at += 8;
             }
         }
         at
     }
 
     /// Past the closing quote of the string whose body starts at `at`.
+    ///
+    /// Keys repeat from record to record, so a processor foresees where a short one (`KEY`) ends and reads on from
+    /// there. The lengths of values follow no order, nor do the places of escapes, and there a wrong guess costs more
+    /// than waiting for the count.
     #[inline(always)]
-    fn string(self, mut at: usize) -> Option<usize> {
+    fn string<const KEY: bool>(self, mut at: usize) -> Option<usize> {
+        let mut foresee = KEY;
         while at <= self.last_block {
             let block = self.block(at);
             let stops = block.eq(&u8x16::splat(b'"'))
@@ -519,13 +544,20 @@ impl<'t> Closed<'t> {
                 | block.le(&u8x16::splat(0x1f));
             let stops = stops.bitmask();
             if stops.all_zero() {
+                foresee = false;
                 at += 16;
                 continue;
             }
-            at += stops.first_offset();
-            if self.byte(at) == b'"' {
-                return Some(at + 1);
+            let plain = stops.first_offset();
+            if self.byte(at + plain) == b'"' {
+                if foresee {
+                    // SAFETY: the quote is one of the sixteen bytes at `at`.
+                    return Some(self.place(unsafe { behind(self.to(at), plain) }) + 1);
+                }
+                return Some(at + plain + 1);
             }
+            foresee = false;
+            at += plain;
             // Else a control byte, which JSON escapes.
             if self.byte(at) != b'\\' {
                 return None;
@@ -551,16 +583,28 @@ impl<'t> Closed<'t> {
     }
 
     /// Past the run of digits at `at`.
+    ///
+    /// The place is foreseen as in [`Self::string`], but for a run of `COUNTED_FROM` to seven digits, which is counted.
+    /// The integers of a list (0) are of any length. Those of records (3) repeat where they are short, and longer ones
+    /// are ids, whose guessed ends cost a Zen 2 more than the count. Digits behind a point or an exponent (8) are
+    /// mostly of one length.
     #[inline(always)]
-    fn digits(self, mut at: usize) -> usize {
+    fn digits<const COUNTED_FROM: u32>(self, mut at: usize) -> usize {
+        const EACH: u64 = 0x0101_0101_0101_0101;
+        let from = at;
         while at <= self.last_block {
-            let block = self.block(at);
-            let other = block.gt(&u8x16::splat(b'9')) | block.le(&u8x16::splat(b'0' - 1));
-            let other = other.bitmask();
-            if !other.all_zero() {
-                return at + other.first_offset();
+            // SAFETY: sixteen bytes lie behind `at`.
+            let word = unsafe { load8(self.to(at)) } ^ (u64::from(b'0') * EACH);
+            // A digit is less than ten now, and anything else comes to have its highest bit or had it.
+            let ends = (word.wrapping_add(0x76 * EACH) | word) & (0x80 * EACH);
+            if ends != 0 {
+                if at == from && ends.trailing_zeros() / 8 >= COUNTED_FROM {
+                    return at + (ends.trailing_zeros() / 8) as usize;
+                }
+                // SAFETY: as above.
+                return self.place(unsafe { past_zeros(self.to(at), ends) });
             }
-            at += 16;
+            at += 8;
         }
         while self.byte(at).is_ascii_digit() {
             at += 1;
@@ -568,11 +612,15 @@ impl<'t> Closed<'t> {
         at
     }
 
-    /// [`number_end`] in text that goes on behind the number.
+    /// [`number_end`] in text that goes on behind the number, an `ITEM` of a list or the value of a member.
     #[inline(always)]
-    fn number(self, at: usize) -> Option<usize> {
+    fn number<const ITEM: bool>(self, at: usize) -> Option<usize> {
         let int = at + usize::from(self.byte(at) == b'-');
-        let mut end = self.digits(int);
+        let mut end = if ITEM {
+            self.digits::<0>(int)
+        } else {
+            self.digits::<3>(int)
+        };
         if end == int || self.byte(int) == b'0' && end > int + 1 {
             return None;
         }
@@ -587,14 +635,14 @@ impl<'t> Closed<'t> {
         }
         if self.byte(end) == b'.' {
             let from = end + 1;
-            end = self.digits(from);
+            end = self.digits::<8>(from);
             if end == from {
                 return None;
             }
         }
         if self.byte(end) | 0x20 == b'e' {
             let from = end + 1 + usize::from(matches!(self.byte(end + 1), b'+' | b'-'));
-            end = self.digits(from);
+            end = self.digits::<8>(from);
             if end == from {
                 return None;
             }
@@ -791,6 +839,64 @@ mod tests {
             valid > 100_000 && other > 50_000,
             "{valid} JSON, {other} not"
         );
+    }
+
+    /// Strings, digits and indentation of each length, with a wrong byte at every place: how far a scan looks at
+    /// once must show nowhere.
+    #[test]
+    fn tokens_of_every_length_are_what_serde_json_reads() {
+        use alloc::format;
+        for len in 0..36 {
+            let (digits, word, gap) = ("7".repeat(len), "w".repeat(len), " ".repeat(len));
+            for token in [
+                digits.clone(),
+                format!("-{digits}"),
+                format!("7.{digits}"),
+                format!("7.5e-{digits}"),
+                format!("\"{word}\""),
+                format!("\n{gap}7"),
+            ] {
+                // Room behind the token, or the end of the text at once.
+                for behind in ["", ", \"a plain text, longer than a block\""] {
+                    let list = format!("[{token}{behind}]");
+                    let member = if behind.is_empty() {
+                        ""
+                    } else {
+                        ",\"b\":1}            "
+                    };
+                    let object = format!(
+                        "{{\"{word}\":{token}{}",
+                        if member.is_empty() {
+                            "}"
+                        } else {
+                            member.trim_end()
+                        }
+                    );
+                    for text in [list, object] {
+                        for at in 1..text.len() {
+                            for byte in ["", "/", ":", "0", "\"", "\\", "\u{1f}", " ", "!", "é"] {
+                                let mut text = text.clone();
+                                if !byte.is_empty() {
+                                    text.replace_range(at..=at, byte);
+                                }
+                                let read = serde_json::from_str::<serde::de::IgnoredAny>(&text);
+                                let framed = text.ends_with(['}', ']']);
+                                // A number out of range is JSON all the same.
+                                let read = read.map_or_else(
+                                    |error| format!("{error}").contains("out of range"),
+                                    |_| true,
+                                );
+                                assert_eq!(
+                                    is_json(text.as_bytes(), 128),
+                                    read && framed,
+                                    "{text:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// More than 64 containers deep, and each level closed by its own bracket.

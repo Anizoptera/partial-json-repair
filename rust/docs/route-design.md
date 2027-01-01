@@ -20,7 +20,7 @@ Keep the parser shareable (`Send + Sync`), streams and operations movable (`Send
 
 ## The foundation
 
-**`yy.rs`, our rebuild of yyjson, is the foundation, recovery included (maintainer ruling).** Build each whole-input job there first: parse, `repair` text, typed filling, selection on a read document. It writes each value once, in input order, into one array, and an open container holds its parent's index, so there is no stack and no second copy. It is the cheapest reader on most clean input, and the same order lets recovery cut back to any earlier point.
+**`yy.rs`, our rebuild of yyjson, is the foundation, recovery included (maintainer ruling).** Build each whole-input job there first: parse, `repair` text, typed filling, selection on a read document. It writes each value once into one array in input order, a container's when it closes, so there is no second copy. What is open stands on one stack beside the loop, the first 64 levels in its own frame and deeper ones at the far end of the array's room. Where a read stops, the stack is written into the values as links from each open container to its parent, and recovery, streams and views work from those alone. It is the cheapest reader on most clean input, and the same order lets recovery cut back to any earlier point.
 
 - **Recovery is a separate cold loop entered with the clean loop's own state at the byte it refused**, returning to the clean loop after the repair. Never a branch in the clean loop, never a restart, never another reader. Judge each repair on the original input, because the working copy is unescaped in place.
 - A refusal based on missing lookahead is provisional even when it spends the last allowed error. Keep it with the recovery checkpoint until the deciding byte arrives or input ends. Otherwise a chunk boundary can turn a recoverable value into a permanent stop.
@@ -76,7 +76,7 @@ Quoted keys need continuation state only while open. A closed value still needs 
 
 When a view waits on a token, `Growing` owns the reason and the checked end. Inspect only new bytes and a possible split delimiter. Mark whether all input is in the document or more arrived in the stream buffer. Share the document while waiting. Read pending text from the buffer only when asked. Resume from the last copied byte when the boundary arrives.
 
-An open container is the last child of its parent. All visible open containers therefore end at the same document boundary. Store a size only when a container closes. Derive the open end at lookup, keeping an explicit earlier boundary when settings hide a member. The bulk reader resumes inside the innermost open container. It must leave the stack above it untouched until a closer reaches it.
+An open container is the last child of its parent. All visible open containers therefore end at the same document boundary. Store a size only when a container closes. Derive the open end at lookup, keeping an explicit earlier boundary when settings hide a member. The bulk reader resumes inside the innermost open container. It must leave the links above it untouched until a closer reaches it.
 
 For growing text, double the payload budget. Keep one short token of spare room and any mandatory reader padding separate. Doubling spare room magnifies the accident of the first feed size. Reserve once at the write, since a second capacity check charges even the smallest tokens. The original spelling must survive a failed read and later calls must get their correct positions.
 

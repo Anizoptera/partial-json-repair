@@ -9,8 +9,9 @@
 //!   value per six input bytes, grown by half when short). sonic-rs instead pushes nodes on
 //!   a stack and copies each container's children into a fresh arena block on close; switching
 //!   that copy off priced it at about half of yyjson's lead.
-//! - No container stack: an open container's payload holds its parent's index, and on close it
-//!   becomes the container's subtree size, so skipping a value is one add.
+//! - A container's value is written once too, when it closes, with its size in values, so skipping one is one
+//!   add. What is open stands on a stack beside the loop ([`Open`]). yyjson keeps it in the values and has no
+//!   stack: each closer then waits for the one before it, 1.3 times the cycles on deep lists on Arm.
 //! - A state per position (array value, array separator, object key, colon, object value, object
 //!   separator), so no step asks which container it is in; whitespace is tested only after the
 //!   expected token misses, which suits minified input.
@@ -167,7 +168,7 @@ pub enum Kind {
 /// One 16-byte value. `tag`: kind in the low byte, above it the byte length of a string or
 /// number, or a container's child count (members, for an object). `payload`: the offset of a
 /// string's or number's bytes in the document text, or a container's subtree size in values
-/// (itself included). During a read an open container links to its parent. In a
+/// (itself included). Where a read stops an open container links to its parent. In a
 /// growing document the stack owns those links and `NONE` means the current end.
 ///
 /// A [`Kind::Double`] or [`Kind::Kept`] holds what it was read as in `payload`. Its text is told by the tag alone:
@@ -1645,16 +1646,19 @@ struct Slots {
 }
 
 impl Slots {
+    /// For a key and its value, or for two values.
+    const ROOM: usize = 2;
+
     /// Room for two more values behind those of `vals`.
     #[inline(always)]
     fn after(vals: &mut Vec<Val>) -> Self {
-        vals.reserve(2);
+        vals.reserve(Self::ROOM);
         let (first, len, room) = (vals.as_mut_ptr(), vals.len(), vals.capacity());
         // SAFETY: both lie inside the vector's allocation, which has room for two.
         unsafe {
             Self {
                 next: first.add(len),
-                last: first.add(room - 2),
+                last: first.add(room - Self::ROOM),
             }
         }
     }
@@ -1697,16 +1701,49 @@ impl Slots {
             self.next = self.next.add(1);
         }
     }
+}
 
-    /// Makes room for two more values; where `open`, one of the values, stands now.
-    #[cold]
-    #[inline(never)]
-    fn grown(self, vals: &mut Vec<Val>, open: *mut Val) -> (Self, *mut Val) {
-        self.store(vals);
-        let open = Self::index(vals, open);
-        let slots = Self::after(vals);
-        (slots, Self::at(vals, open))
-    }
+/// A container being read: where its value will stand, and how many values it holds, above its kind as a tag has them.
+/// The count is that up to the container open inside it; the innermost one's is not written here.
+///
+/// The loop that reads containers stacks these, and writes a container's own value when it closes, once. Kept in the
+/// values instead, each opener wrote two of them and each closer read both back, the place of one out of the other, so
+/// that it waited for the closer before it.
+///
+/// Recovery goes on from the values alone, so where a read stops all that is open is written there ([`Reader::link`]).
+#[derive(Clone, Copy)]
+struct Open {
+    value: *mut Val,
+    tag: u64,
+}
+
+impl Open {
+    /// Stands below the outermost: what closes there closes the whole read. No container around another counts none.
+    const NONE: Self = Self {
+        value: core::ptr::null_mut(),
+        tag: 0,
+    };
+}
+
+const _: () =
+    assert!(size_of::<Open>() == size_of::<Val>() && align_of::<Open>() == align_of::<Val>());
+
+/// Where the open containers of a read have their places. Only an opener asks, so the loop leaves this in memory and its
+/// registers to the values.
+struct Nest {
+    /// The place of [`Open::NONE`].
+    below: *mut Open,
+    /// The last place that may be taken: the last there is, or the last a caller's depth allows. It may stand too
+    /// early, never too late: who meets it asks again.
+    full: *mut Open,
+    /// How many containers have places.
+    places: usize,
+}
+
+impl Nest {
+    /// So many are held in the loop's own frame, which few texts exceed. More have places at the end of the room for
+    /// values: a list of their own costs fresh memory, more than reading the text does.
+    const HELD: usize = 64;
 }
 
 /// Recovery can rewind a scalar, colon, key and comma before committing
@@ -2646,13 +2683,13 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
             // instruction for each sign.
             if CONVERT {
                 match *p {
-                    b'"' => return self.string(p, slots),
+                    b'"' => return self.string::<false>(p, slots),
                     b'-'..=b'9' => return self.number(p, slots),
                     _ => {}
                 }
             }
             match *p {
-                b'"' => self.string(p, slots),
+                b'"' => self.string::<false>(p, slots),
                 b'-' | b'0'..=b'9' => self.number(p, slots),
                 b't' if load4(p) == u32::from_le_bytes(*b"true") => {
                     slots.put(Val {
@@ -2734,14 +2771,19 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
     }
 
     /// The string whose quote is at `q` (`read_str_opt`), unescaped in place; the position past it.
+    /// `UNLEARNT`: it stands among others of a list, see [`first_plain_unlearnt`].
     #[inline(always)]
-    fn string(&mut self, q: *mut u8, slots: &mut Slots) -> Option<*mut u8> {
+    fn string<const UNLEARNT: bool>(&mut self, q: *mut u8, slots: &mut Slots) -> Option<*mut u8> {
         // SAFETY: see `parse`.
         unsafe {
             let start = q.add(1);
             // Short ASCII strings (keys, most values) end inside the first block;
             // anything longer, or holding non-ASCII, goes to the block scan.
-            let mut src = first_plain::<TAG>(start);
+            let mut src = if UNLEARNT {
+                first_plain_unlearnt::<TAG>(start)
+            } else {
+                first_plain::<TAG>(start)
+            };
             // One constant for every plain exit stays in a register across the loop: a second one
             // costs each string an instruction. `TAG` is a constant too.
             let mut flag = QUOTELESS;
@@ -2779,6 +2821,33 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
             });
             Some(src.add(1))
         }
+    }
+
+    /// Reads the strings of a list that follow each other from the comma at `comma` on. The place behind the last one,
+    /// the slot behind its value and whether all could be read: if not, the place is where the one stands that could not.
+    ///
+    /// Apart from [`Self::containers`], whose records cost up to a tenth more with this loop inside.
+    ///
+    /// # Safety
+    /// `comma` stands inside padded text.
+    #[inline(never)]
+    unsafe fn more_strings(
+        &mut self,
+        mut comma: *mut u8,
+        mut slots: Slots,
+    ) -> (*mut u8, *mut Val, bool) {
+        // SAFETY: the caller's contract; each slot is asked for before it is filled.
+        unsafe {
+            while slots.next <= slots.last
+                && let Some(quote) = string_behind(comma)
+            {
+                let Some(next) = self.string::<true>(quote, &mut slots) else {
+                    return (quote, slots.next, false);
+                };
+                comma = next;
+            }
+        }
+        (comma, slots.next, true)
     }
 
     /// Refuses a string that goes on where the text ends. All of it was read, and stands as it came.
@@ -3063,6 +3132,92 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
         }
     }
 
+    /// Writes the `open` containers above the place `below`, the innermost of `kind`, as open ones stand in the values: what each holds so far, and
+    /// in place of its size the index of the one around it. The outermost has that already.
+    ///
+    /// # Safety
+    /// All of them have places in the values, and the first one's is written.
+    #[cold]
+    #[inline(never)]
+    unsafe fn link(&mut self, below: *mut Open, open: usize, kind: Kind) {
+        let mut parent = NONE as u64;
+        // SAFETY: the caller's contract.
+        unsafe {
+            for depth in 1..=open {
+                let place = below.add(depth);
+                let value = (*place).value;
+                // How many the innermost holds stands with the loop alone: the tag of its place is not written.
+                let tag = if depth == open {
+                    kind as u64
+                } else {
+                    (*place).tag
+                };
+                if depth == 1 {
+                    (*value).tag = tag;
+                } else {
+                    value.write(Val {
+                        tag,
+                        payload: parent,
+                    });
+                }
+                parent = Slots::index(self.vals, value) as u64;
+            }
+        }
+    }
+
+    /// More room for values, and for open containers if all places of `nest` are taken: in `held`, or behind the values
+    /// when it has too few. The `open` ones are put there again from what [`Self::link`] wrote of them. Returns where
+    /// values go on and the place of the innermost.
+    ///
+    /// Behind the values both get room for as much as they hold, so that where each value opens another list both run
+    /// out at once: in steps of their own all that is open moved twice as often.
+    ///
+    /// # Safety
+    /// They are linked, and all before `slots.next` is written.
+    #[cold]
+    #[inline(never)]
+    unsafe fn grown(
+        &mut self,
+        slots: Slots,
+        nest: &mut Nest,
+        held: *mut Open,
+        innermost: *mut Open,
+    ) -> (Slots, *mut Open) {
+        slots.store(self.vals);
+        // SAFETY: the room is there, and each link is the index of a value.
+        unsafe {
+            let open = innermost.offset_from(nest.below) as usize;
+            let mut at = Slots::index(self.vals, (*innermost).value);
+            if open == nest.places {
+                nest.places = (open * 2).max((self.vals.capacity() - self.vals.len()) / 2);
+            }
+            let (behind, more) = if nest.places > Nest::HELD {
+                (nest.places + 1, open)
+            } else {
+                (0, 0)
+            };
+            self.vals.reserve(Slots::ROOM + behind + more);
+            let mut slots = Slots::after(self.vals);
+            slots.last = slots.last.sub(behind);
+            nest.below = if behind == 0 {
+                held
+            } else {
+                slots.last.add(Slots::ROOM).cast()
+            };
+            nest.below.write(Open::NONE);
+            for depth in (1..=open).rev() {
+                nest.below.add(depth).write(Open {
+                    value: Slots::at(self.vals, at),
+                    tag: self.vals[at].tag,
+                });
+                at = self.vals[at].payload as usize;
+            }
+            // They moved, so the next opener asks how far it may go.
+            nest.full = nest.below.add(open);
+            (slots, nest.full)
+        }
+    }
+
     /// Keeps where the container loop stopped, for recovery to go on from. Out of line: clean input
     /// never comes here.
     #[cold]
@@ -3302,7 +3457,8 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
         let read = unsafe {
             loop {
                 if slots.next > slots.last {
-                    (slots, _) = slots.grown(self.vals, core::ptr::null_mut());
+                    slots.store(self.vals);
+                    slots = Slots::after(self.vals);
                 }
                 let quoted = *p == b'"';
                 let Some(end) = self.scalar(p, &mut slots) else {
@@ -3353,60 +3509,149 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
         mut lines: Option<&mut OnLines<'_>>,
     ) -> Option<*mut u8> {
         let mut slots = Slots::after(self.vals);
-        // The open container; null for none.
-        let mut ctn = Slots::at(self.vals, from.open);
         let mut ctn_len = from.len;
-        let mut at;
-        // SAFETY: see `parse`; `ctn` is a value stored before `slots.next`, and `room!` runs before
-        // each key and item, so that the two values a member may take have their slots.
+        let mut at = At::ArrVal;
+        // `depth_left` learns of what was opened here only where the read stops: what closes again changes nothing.
+        let mut held = [const { core::mem::MaybeUninit::<Open>::uninit() }; Nest::HELD + 1];
+        let held = held.as_mut_ptr().cast::<Open>();
+        let mut nest = Nest {
+            below: held,
+            full: held.wrapping_add(
+                self.depth_left
+                    .saturating_add(usize::from(RESUME))
+                    .min(Nest::HELD),
+            ),
+            places: Nest::HELD,
+        };
+        // The innermost open container.
+        let mut top = held;
+        // SAFETY: see `parse`; what is open has a slot before `slots.next`, and `room!` runs before each key and item, so
+        // that the two values a member may take have their slots. `top` stays among the places: `open_in!` asks for `full`
+        // and `close!` for the place below the outermost before they move it.
         unsafe {
+            top.write(Open::NONE);
+            if RESUME {
+                top = top.add(1);
+                (*top).value = Slots::at(self.vals, from.open);
+            }
+            // How many are open, the one a resumed read began in among them.
+            macro_rules! open {
+                () => {
+                    top.offset_from(nest.below) as usize
+                };
+            }
+            // Writes what is open into the values, which then may move or be left.
+            macro_rules! link {
+                () => {{
+                    let kind = match at {
+                        At::ArrVal | At::ArrSep => Kind::Array,
+                        At::ObjKey | At::ObjSep => Kind::Object,
+                    };
+                    self.link(nest.below, open!(), kind);
+                }};
+            }
+            // Room for values, and places for what is open if all are taken.
+            macro_rules! grow {
+                () => {{
+                    link!();
+                    // By value: a loan of them would keep them in memory through the whole loop.
+                    (slots, top) = self.grown(slots, &mut nest, held, top);
+                }};
+            }
             macro_rules! room {
                 () => {
                     if slots.next > slots.last {
-                        (slots, ctn) = slots.grown(self.vals, ctn);
+                        core::hint::cold_path();
+                        grow!();
                     }
                 };
             }
             macro_rules! stop {
                 ($want:expr) => {{
+                    link!();
+                    self.depth_left -= open!() - usize::from(RESUME);
                     slots.store(self.vals);
-                    let open = Slots::index(self.vals, ctn);
+                    let open = Slots::index(self.vals, (*top).value);
                     return self.stopped(cur, open, ctn_len, $want);
                 }};
             }
-            // Opens the container at `cur` (its byte decides the kind) inside `ctn`.
-            macro_rules! open {
+            // The list or object at `cur` is the one being read from now on.
+            macro_rules! enter {
                 () => {{
-                    let object = *cur == b'{';
+                    at = if *cur == b'{' { At::ObjKey } else { At::ArrVal };
+                    top = top.add(1);
+                    (*top).value = slots.next;
+                    ctn_len = 0;
+                    cur = cur.add(1);
+                }};
+            }
+            // Opens the root at `cur`.
+            macro_rules! open_root {
+                () => {{
                     if self.depth_left == 0 {
                         stop!(Want::Value);
                     }
-                    self.depth_left -= 1;
-                    if !ctn.is_null() {
-                        let t = &mut (*ctn).tag;
-                        *t = ((ctn_len + 1) << 8) | (*t & 0xff);
-                    }
-                    let kind = if object { Kind::Object } else { Kind::Array };
-                    let parent = Slots::index(self.vals, ctn) as u64;
-                    ctn = slots.next;
+                    let kind = if *cur == b'{' {
+                        Kind::Object
+                    } else {
+                        Kind::Array
+                    };
+                    enter!();
                     slots.put(Val {
                         tag: kind as u64,
-                        payload: parent,
+                        payload: NONE as u64,
                     });
-                    ctn_len = 0;
-                    cur = cur.add(1);
-                    at = if object { At::ObjKey } else { At::ArrVal };
                 }};
             }
-            // Closes `ctn` at its closer; returns from the whole read at the root's close.
+            // Opens the container at `cur` inside the innermost one, which is of `$kind`.
+            macro_rules! open_in {
+                ($kind:expr) => {{
+                    if top == nest.full {
+                        core::hint::cold_path();
+                        let may = self.depth_left.saturating_add(usize::from(RESUME));
+                        if open!() == may {
+                            stop!(Want::Value);
+                        }
+                        if open!() == nest.places {
+                            grow!();
+                        }
+                        nest.full = nest.below.add(may.min(nest.places));
+                    }
+                    debug_assert!(open!() < nest.places, "no place left");
+                    (*top).tag = ((ctn_len + 1) << 8) | $kind as u64;
+                    enter!();
+                    // Written when it closes, or by `link!`.
+                    slots.next = slots.next.add(1);
+                }};
+            }
+            // Closes the innermost container at its closer; returns from the whole read at the root's close.
             macro_rules! close {
-                () => {
+                ($kind:expr) => {
                     'closed: {
                         cur = cur.add(1);
-                        self.depth_left += 1;
+                        let ctn = (*top).value;
+                        let around = (*top.sub(1)).tag;
+                        if around != Open::NONE.tag {
+                            ctn.write(Val {
+                                tag: (ctn_len << 8) | $kind as u64,
+                                payload: slots.next.offset_from(ctn) as u64,
+                            });
+                            top = top.sub(1);
+                            ctn_len = around >> 8;
+                            at = if around as u8 == Kind::Object as u8 {
+                                At::ObjSep
+                            } else {
+                                At::ArrSep
+                            };
+                            break 'closed;
+                        }
+                        // A root, or one that was open before this read.
                         let v = &mut *ctn;
-                        let mut parent = v.payload as usize;
-                        v.tag = (ctn_len << 8) | (v.tag & 0xff);
+                        let mut parent = if RESUME { v.payload as usize } else { NONE };
+                        if RESUME {
+                            self.depth_left += 1;
+                        }
+                        v.tag = (ctn_len << 8) | $kind as u64;
                         v.payload = slots.next.offset_from(ctn) as u64;
                         if parent == NONE {
                             if GROWING && let Some((&outer, rest)) = parents.split_last() {
@@ -3424,19 +3669,19 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                     )
                                 {
                                     cur = on.start;
-                                    ctn = core::ptr::null_mut();
+                                    top = top.sub(1);
                                     ctn_len = 0;
                                     room!();
                                     on.value = Slots::index(self.vals, slots.next);
-                                    open!();
+                                    open_root!();
                                     break 'closed;
                                 }
                                 slots.store(self.vals);
                                 return Some(cur);
                             }
                         }
-                        ctn = self.vals.as_mut_ptr().add(parent);
-                        let t = (*ctn).tag;
+                        (*top).value = self.vals.as_mut_ptr().add(parent);
+                        let t = (*(*top).value).tag;
                         ctn_len = t >> 8;
                         at = if t as u8 == Kind::Object as u8 {
                             At::ObjSep
@@ -3446,27 +3691,32 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                     }
                 };
             }
-            // Reads the scalar at `cur` and counts it in `ctn`.
+            // What stands at `cur` is no clean scalar: a loose value is counted in `ctn`.
             // `$again`: what to do where a comment stood instead, with `cur` past it.
+            macro_rules! unread {
+                ($again:expr) => {{
+                    core::hint::cold_path();
+                    if RESUME && let Some(next) = self.loose_value(cur, from.loose, &mut slots) {
+                        cur = next;
+                        ctn_len += 1;
+                    } else {
+                        core::hint::cold_path();
+                        if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
+                            cur = next;
+                            $again
+                        }
+                        stop!(Want::Value);
+                    }
+                }};
+            }
+            // Reads the scalar at `cur` and counts it in `ctn`; `$again` as above.
             macro_rules! scalar {
                 ($again:expr) => {{
                     if let Some(next) = self.scalar(cur, &mut slots) {
                         cur = next;
                         ctn_len += 1;
                     } else {
-                        core::hint::cold_path();
-                        if RESUME && let Some(next) = self.loose_value(cur, from.loose, &mut slots)
-                        {
-                            cur = next;
-                            ctn_len += 1;
-                        } else {
-                            core::hint::cold_path();
-                            if RESUME && let Some(next) = self.pass_comments(cur, from.loose) {
-                                cur = next;
-                                $again
-                            }
-                            stop!(Want::Value);
-                        }
+                        unread!($again);
                     }
                 }};
             }
@@ -3477,7 +3727,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
             // member runs on into the next one. As the first question of the loop it was jumped to from
             // every value: 2% to 5% more instructions, up to 10% more cycles.
             macro_rules! separator {
-                ($closer:literal, $again:pat, $leave:lifetime) => {
+                ($closer:literal, $kind:expr, $again:pat, $leave:lifetime) => {
                     if *cur == b',' {
                         cur = cur.add(1);
                     } else {
@@ -3489,7 +3739,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                             }
                             match *cur {
                                 $closer => {
-                                    close!();
+                                    close!($kind);
                                     if !matches!(at, $again) {
                                         break $leave;
                                     }
@@ -3515,13 +3765,15 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
             }
             room!();
             if RESUME {
-                let object = (*ctn).tag as u8 == Kind::Object as u8;
+                let object = (*(*top).value).tag as u8 == Kind::Object as u8;
+                // Before the next opener: what it is opened in has a kind.
+                at = if object { At::ObjKey } else { At::ArrVal };
                 at = match (from.want, object) {
                     (Want::Comma, true) => At::ObjSep,
                     (Want::Comma, false) => At::ArrSep,
                     // The value of a key recovery read.
                     (Want::Value, true) if matches!(*cur, b'{' | b'[') => {
-                        open!();
+                        open_in!(Kind::Object);
                         at
                     }
                     (Want::Value, true) => {
@@ -3533,7 +3785,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                     (_, false) => At::ArrVal,
                 };
             } else {
-                open!();
+                open_root!();
             }
             // Each container kind runs as one straight loop (yyjson's goto chain): after a value
             // the separator is tested inline and the next key or value read at once, so the state
@@ -3550,7 +3802,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                         // closes here. Leaves for the state dispatch where an array goes on.
                         macro_rules! next_key {
                             () => {
-                                separator!(b'}', At::ObjSep, 'object)
+                                separator!(b'}', Kind::Object, At::ObjSep, 'object)
                             };
                         }
                         if matches!(at, At::ObjSep) {
@@ -3566,7 +3818,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                     if RESUME && ctn_len > 0 && self.changes.is_wanted() {
                                         self.note_comma(cur);
                                     }
-                                    close!();
+                                    close!(Kind::Object);
                                     if !matches!(at, At::ObjSep) {
                                         break 'object;
                                     }
@@ -3589,7 +3841,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                 };
                                 cur = next;
                             } else {
-                                let Some(next) = self.string(cur, &mut slots) else {
+                                let Some(next) = self.string::<false>(cur, &mut slots) else {
                                     stop!(Want::Key);
                                 };
                                 cur = next;
@@ -3609,7 +3861,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                             (cur, c) = self.token(cur);
                             if c == b'{' || c == b'[' {
                                 core::hint::cold_path();
-                                open!();
+                                open_in!(Kind::Object);
                                 if matches!(at, At::ObjKey) {
                                     continue 'member;
                                 }
@@ -3617,7 +3869,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                             }
                             scalar!({
                                 if matches!(*cur, b'{' | b'[') {
-                                    open!();
+                                    open_in!(Kind::Object);
                                     break 'object;
                                 }
                                 if let Some(next) = self.scalar(cur, &mut slots) {
@@ -3634,7 +3886,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                         // After an item: as `next_key` for lists.
                         macro_rules! next_item {
                             () => {
-                                separator!(b']', At::ArrSep, 'array)
+                                separator!(b']', Kind::Array, At::ArrSep, 'array)
                             };
                         }
                         if matches!(at, At::ArrSep) {
@@ -3646,7 +3898,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                             (cur, c) = self.token(cur);
                             if c == b'{' || c == b'[' {
                                 core::hint::cold_path();
-                                open!();
+                                open_in!(Kind::Array);
                                 if matches!(at, At::ArrVal) {
                                     continue;
                                 }
@@ -3657,7 +3909,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                 if RESUME && ctn_len > 0 && self.changes.is_wanted() {
                                     self.note_comma(cur);
                                 }
-                                close!();
+                                close!(Kind::Array);
                                 if !matches!(at, At::ArrSep) {
                                     break 'array;
                                 }
@@ -3693,7 +3945,19 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                 // SAFETY: `c` is this byte, and with one of these the loop above goes on to the next item.
                                 core::hint::assert_unchecked(!matches!(*cur, b'-'..=b'9'));
                             }
+                            let quoted = c == b'"';
                             scalar!(continue);
+                            // A long list of strings goes on with strings. Lists of two or three, as the tags of a record, would
+                            // pay for the call and the step back out of it and gain nothing.
+                            if ctn_len >= 4 && quoted && string_behind(cur).is_some() {
+                                let filled = slots.next;
+                                let all;
+                                (cur, slots.next, all) = self.more_strings(cur, slots);
+                                ctn_len += slots.next.offset_from(filled) as u64;
+                                if !all {
+                                    unread!(continue);
+                                }
+                            }
                             next_item!();
                         }
                     }
@@ -4738,6 +5002,77 @@ fn escaped_runs_preserve_the_next_escape_and_the_rest_of_the_object() {
             let got = parser.parse(text.as_str()).unwrap();
             assert_eq!(crate::to_string(&got.value.root()).unwrap(), text);
         }
+    }
+}
+
+/// The quote of the string behind the comma at `comma`, with a space between them or none.
+///
+/// # Safety
+/// `comma` stands inside the padded buffer.
+#[inline(always)]
+unsafe fn string_behind(comma: *mut u8) -> Option<*mut u8> {
+    // SAFETY: the caller's contract; the padding's zeros are neither of the first two.
+    unsafe {
+        if *comma != b',' {
+            return None;
+        }
+        let mut quote = comma.add(1);
+        if *quote == b' ' {
+            // Or the place of every string would wait for this byte to be read.
+            quote = foreseen(quote.add(1));
+        }
+        (*quote == b'"').then_some(quote)
+    }
+}
+
+/// Marks those of the eight bytes at `p` that end a run of plain string bytes, as [`first_plain`] has them, each at its
+/// highest bit. Right up to the first mark: a byte behind it may be marked wrongly.
+///
+/// # Safety
+/// The eight bytes at `p` are inside the padded buffer.
+#[inline(always)]
+unsafe fn ends_in_word<const CONTROLS: bool>(p: *const u8) -> u64 {
+    const EACH: u64 = 0x0101_0101_0101_0101;
+    // SAFETY: the caller's contract.
+    let text = unsafe { load8(p) };
+    // Less than what is taken away leaves the highest bit set, and only then a byte borrows from the next.
+    let quotes = if CONTROLS {
+        // With this bit turned a quote is right above the control bytes.
+        (text ^ (2 * EACH)).wrapping_sub(0x21 * EACH)
+    } else {
+        (text ^ (u64::from(b'"') * EACH)).wrapping_sub(EACH)
+    };
+    let backslashes = (text ^ (u64::from(b'\\') * EACH)).wrapping_sub(EACH);
+    // A byte beyond ASCII keeps its highest bit in one of the two at least: 0xDC alone loses it beside a backslash.
+    (quotes | backslashes) & (0x80 * EACH)
+}
+
+/// [`first_plain`] for strings whose lengths follow no order a processor could learn, as the items of a list.
+///
+/// There every string costs a wrong guess, and what it costs is how late it is found. From a word in an ordinary
+/// register the answer comes sooner than from a vector, and asked place by place only the last
+/// question is guessed wrong, where the halves of [`past_clear`] miss about two. Lists of random words take half to
+/// two thirds of the cycles so. Keys and the values of records repeat, and are foreseen there: on x86 this costs them
+/// up to a tenth. On Arm it costs a typed read none of them, and saves it up to a twentieth.
+///
+/// # Safety
+/// As [`first_plain`].
+#[inline(always)]
+unsafe fn first_plain_unlearnt<const CONTROLS: bool>(p: *mut u8) -> *mut u8 {
+    macro_rules! first_of {
+        ($ends:ident, $from:literal: $($at:literal)*) => {$(
+            if $ends & (0x80 << (8 * $at)) != 0 {
+                return foreseen(p.add($from + $at));
+            }
+        )*};
+    }
+    // SAFETY: the caller's contract.
+    unsafe {
+        let near = ends_in_word::<CONTROLS>(p);
+        first_of!(near, 0: 0 1 2 3 4 5 6 7);
+        let far = ends_in_word::<CONTROLS>(p.add(8));
+        first_of!(far, 8: 0 1 2 3 4 5 6 7);
+        foreseen(p.add(16))
     }
 }
 

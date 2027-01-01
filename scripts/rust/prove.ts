@@ -99,6 +99,13 @@ if (existsSync(KERNELS)) {
     ),
     { MIRIFLAGS: "-Zmiri-disable-isolation", RUSTFLAGS: "-Ctarget-feature=+popcnt" },
   );
+  step(
+    "miri: open containers, beside the loop and behind the values",
+    "cargo +nightly miri test --target x86_64-apple-darwin -p partial-json-repair --all-features --test contract -- containers_open_while".split(
+      " ",
+    ),
+    { MIRIFLAGS: "-Zmiri-disable-isolation", RUSTFLAGS: "-Ctarget-feature=+popcnt" },
+  );
   freshTarget("rust/target/asan", nightly);
   // `deep_values` and `schema` read deep values on small stacks on purpose, and the sanitizer makes
   // each frame several times as large.

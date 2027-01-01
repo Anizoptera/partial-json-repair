@@ -258,24 +258,3 @@ fn numbers_of_every_shape_are_those_of_the_document() {
         }
     }
 }
-
-/// The loop for lists of words takes a small total along and leaves a large one where it is.
-#[test]
-fn a_total_of_any_size_meets_the_same_values() {
-    let text =
-        r#"{"a":[true,false,null,1,null,"b",false],"c":[[null, true],true,{"d":null}],"e":false}"#;
-    let small = gather(text, Vec::new, |all: &mut Vec<String>, met| {
-        all.push(told(met));
-    });
-    let large = gather(
-        text,
-        || ([0_usize; 64], Vec::new()),
-        |(depths, all): &mut ([usize; 64], Vec<String>), met| {
-            depths[met.depth] += 1;
-            all.push(told(met));
-        },
-    );
-    let (small, (depths, large)) = (small.expect("clean").value, large.expect("clean").value);
-    assert_eq!(small, large);
-    assert_eq!(depths[..5], [1, 3, 10, 3, 0]);
-}
