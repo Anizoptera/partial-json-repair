@@ -70,14 +70,14 @@ pub(crate) struct Found<'a> {
 impl<'a> Found<'a> {
     pub(crate) fn new(
         input: &'a [u8],
-        docs: Vec<Doc>,
+        docs: Vec<DocHandle>,
         hits: Vec<Hit>,
         place: Place,
         reads: Reads,
     ) -> Self {
         Self {
             input,
-            docs: docs.into_iter().map(DocHandle::new).collect(),
+            docs,
             hits,
             place,
             reads,

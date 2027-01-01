@@ -46,6 +46,19 @@ fn token_spacing_repairs_preserve_content_and_refuse_independently() {
 }
 
 #[test]
+fn a_typed_read_takes_only_json_whitespace_behind_a_lone_string() {
+    for (text, clean) in [
+        ("\"abc\" \r\n\t", true),
+        ("\"abc\"\u{c}", false),
+        ("\"a\\nb\"\u{c}", false),
+        ("[\"abc\"]\u{c}", false),
+    ] {
+        let read = partial_json_repair::from_slice::<serde_json::Value>(text.as_bytes());
+        assert_eq!(read.is_ok(), clean, "{text:?}");
+    }
+}
+
+#[test]
 fn leading_whitespace_refusal_keeps_the_root_at_the_error_bound() {
     let reference = AzaJsonParser::default();
     let parser = AzaJsonParser {

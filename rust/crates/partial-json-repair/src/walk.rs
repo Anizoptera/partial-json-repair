@@ -1,6 +1,7 @@
 //! Every value of a document in one pass, with no recursion on the caller's side.
 
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use crate::document::view::Place;
 use crate::{AzaJson, AzaJsonDocument, AzaJsonNumber, AzaJsonText};
@@ -115,25 +116,32 @@ struct Around {
     keyed: bool,
 }
 
-/// How many lists and objects around a value a fold keeps beside its loop. Most documents nest no deeper, and
-/// a small one then costs no memory from the heap, which took longer than its whole walk.
-const NEAR: usize = 8;
+/// How many lists and objects around a value a fold keeps beside its loop. Few documents nest deeper, and a small
+/// one then costs no memory from the heap, which took longer than its whole walk. The room is not cleared, so what
+/// stays empty costs nothing.
+const NEAR: usize = 32;
 
 /// The lists and objects a fold has open around the innermost one.
 struct Open {
     /// Those opened first in the fold.
-    near: [Around; NEAR],
-    /// How many were opened in the fold.
+    near: [MaybeUninit<Around>; NEAR],
+    /// How many were opened in the fold. As many places of `near` are written, or all.
     count: usize,
     /// Those which were open before it, and above them the ones `near` has no room for.
     far: Vec<Around>,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "clearing the places would cost a small document as much as its walk"
+)]
 impl Open {
     #[inline(always)]
     fn enter(&mut self, outer: Around) {
         match self.near.get_mut(self.count) {
-            Some(place) => *place = outer,
+            Some(place) => {
+                place.write(outer);
+            }
             None => enter(&mut self.far, outer),
         }
         self.count += 1;
@@ -145,7 +153,11 @@ impl Open {
             return self.far.pop();
         };
         self.count = count;
-        self.near.get(count).copied().or_else(|| self.far.pop())
+        match self.near.get(count) {
+            // SAFETY: each place below the count is written, when the count came by it.
+            Some(place) => Some(unsafe { place.assume_init() }),
+            None => self.far.pop(),
+        }
     }
 }
 
@@ -222,7 +234,7 @@ impl<'v> Iterator for AzaJsonWalk<'v> {
         let doc = within.open().0;
         let mut depth = around.len();
         let mut open = Open {
-            near: [inside; NEAR],
+            near: [MaybeUninit::uninit(); NEAR],
             count: 0,
             far: around,
         };
@@ -306,6 +318,19 @@ mod tests {
             let mut seen: Seen = walk.by_ref().take(steps).map(told).collect();
             walk.for_each(|met| seen.push(told(met)));
             assert_eq!(seen, expected, "{text} behind {steps}");
+        }
+    }
+
+    /// Small, since the proof run has it judged by an interpreter that sees reads of what nobody wrote.
+    #[test]
+    fn levels_around_the_last_place_beside_the_loop_are_left_as_entered() {
+        for levels in [super::NEAR - 1, super::NEAR, super::NEAR + 2] {
+            let text = "[".repeat(levels) + "{\"a\":1}" + &",2]".repeat(levels);
+            let value = crate::parse(&*text).expect("clean").value;
+            let mut depths = Vec::new();
+            value.walk().for_each(|met| depths.push(met.depth));
+            let expected: Vec<usize> = (0..=levels + 1).chain((1..=levels).rev()).collect();
+            assert_eq!(depths, expected);
         }
     }
 

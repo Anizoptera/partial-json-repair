@@ -91,12 +91,11 @@ impl crate::AzaJsonSelectedParser {
         let reads = crate::stored::Reads::of(&self.parser);
         // The callback gets the value alone. [`Self::query`] also keeps the path, the document and a
         // list for its caller, which cost several times what finding one value does.
-        if let Some(doc) = self.value_named(input).map(crate::yy::SharedDoc::from) {
-            each(crate::document::view::yy_each(
-                &doc,
-                crate::yy::Doc::ROOT,
-                reads,
-            ));
+        if let Some(text) = self.text_named(input)
+            && let Some(value) =
+                crate::AzaJsonDocument::picked(text, self.parser.max_depth.get(), reads)
+        {
+            each(value.root());
             return None;
         }
         if let Some(labels) = self.searchable(input)
@@ -133,7 +132,7 @@ impl crate::AzaJsonSelectedParser {
             && path
                 .iter()
                 .any(|s| matches!(s, crate::AzaJsonPathSegment::AnyDepth))
-            && let Some(doc) = self.yy_doc(input).map(crate::yy::SharedDoc::from)
+            && let Some(doc) = self.yy_doc(input)
             && crate::yy_fan::frontier(&doc, crate::yy::Doc::ROOT, path, &mut |at| {
                 each(crate::document::view::yy_each(&doc, at, reads));
             })
@@ -153,9 +152,7 @@ impl crate::AzaJsonSelectedParser {
             }
             return None;
         }
-        let read = self.yy_root(input);
-        if let Some((doc, path, guard)) =
-            read.map(|(doc, path, guard)| (crate::yy::SharedDoc::from(doc), path, guard))
+        if let Some((doc, path, guard)) = self.yy_root(input)
             && crate::yy_fan::each_hit(
                 &doc,
                 path,
@@ -178,7 +175,7 @@ impl crate::AzaJsonSelectedParser {
             && self.selection.any_depth().is_none()
             && !self.selection.stop_when_matched
             && let Some(bits) = self.selection.bits()
-            && let Some(doc) = self.yy_doc(input).map(crate::yy::SharedDoc::from)
+            && let Some(doc) = self.yy_doc(input)
         {
             let hits = crate::yy_fan::each_query(
                 &doc,
@@ -203,18 +200,15 @@ impl crate::AzaJsonSelectedParser {
         }
     }
 
-    /// The value at one fixed key/index path, read by the lazy `get` under options it answers (the
-    /// gate of [`crate::AzaJsonSelectedParser::get`]): it skips every value off the path, and only
-    /// the match is parsed.
-    fn value_named(&self, input: &[u8]) -> Option<crate::yy::Doc> {
-        let path = self.selection.single_plain_path()?;
-        let raw = crate::get::lookup(self, input, path)?;
-        crate::yy::parse_text(raw, self.parser.max_depth.get())
+    /// The text of the value at one fixed key/index path, found by the lazy `get` under options it answers (the
+    /// gate of [`crate::AzaJsonSelectedParser::get`]): it skips every value off the path.
+    fn text_named<'a>(&self, input: &'a [u8]) -> Option<&'a str> {
+        crate::get::lookup(self, input, self.selection.single_plain_path()?)
     }
 
-    /// [`Self::value_named`] with the path it stands at.
+    /// The value of [`Self::text_named`] with the path it stands at.
     fn named<'a>(&self, input: &'a [u8]) -> Option<Found<'a>> {
-        let doc = self.value_named(input)?;
+        let doc = crate::yy::parse_text(self.text_named(input)?, self.parser.max_depth.get())?;
         // The selector already owns the decoded key and index steps.
         let path = self.selection.concrete_path(&[0])?;
         let hit = Hit {
@@ -378,6 +372,7 @@ impl crate::AzaJsonSelectedParser {
         crate::parse::PATHED.with(|count| count.set(count.get() + 1));
         let docs = core::iter::once(shared)
             .chain(apart.into_iter().map(Into::into))
+            .map(crate::yy::DocHandle::new)
             .collect();
         let reads = crate::stored::Reads::of(&self.parser);
         Some(Found::new(input, docs, hits, Place::Values(alone), reads))
@@ -433,7 +428,7 @@ impl crate::AzaJsonSelectedParser {
         }
         Some(Found::new(
             input,
-            Vec::from([read.doc.into()]),
+            Vec::from([crate::yy::DocHandle::new(read.doc.into())]),
             hits,
             Place::Values(alone),
             reads,
@@ -507,7 +502,7 @@ impl crate::AzaJsonSelectedParser {
         &self,
         input: &[u8],
     ) -> Option<(
-        crate::yy::Doc,
+        crate::yy::DocHandle,
         &[crate::AzaJsonPathSegment<'_>],
         crate::yy_fan::Guard,
     )> {
@@ -527,7 +522,7 @@ impl crate::AzaJsonSelectedParser {
 
     /// The yy document of `input` under options the yy walks answer as the recovering read: the
     /// gate both `yy_fan` walks share.
-    fn yy_doc(&self, input: &[u8]) -> Option<crate::yy::Doc> {
+    fn yy_doc(&self, input: &[u8]) -> Option<crate::yy::DocHandle> {
         if !self.yy_serves(input) {
             return None;
         }

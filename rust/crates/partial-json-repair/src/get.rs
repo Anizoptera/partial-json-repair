@@ -60,14 +60,12 @@ impl<'a> AzaJsonUnread<'a> {
         self.0
     }
 
-    /// The value, read.
+    /// The value, read. A string without escapes and a number are lent from the input.
     #[must_use]
-    pub fn read(&self) -> AzaJsonDocument<'static> {
+    pub fn read(&self) -> AzaJsonDocument<'a> {
         // The text is JSON: `value_at_path` returns no other.
-        crate::yy::parse_text(self.0, usize::MAX).map_or_else(
-            || crate::AzaJson::Undefined.into(),
-            |doc| AzaJsonDocument::yy(doc, self.1),
-        )
+        AzaJsonDocument::picked(self.0, usize::MAX, self.1)
+            .unwrap_or_else(|| crate::AzaJson::Undefined.into())
     }
 }
 

@@ -147,9 +147,31 @@ fn it_meets_what_a_walk_of_the_document_meets() {
         "{\"\\ud800\":[\"\\u00e9\"]}",
         "\"a\nb\"",
         "{\"__proto__\":1,\"a\":1,\"a\":2}",
+        "[true,false, null,true  ,true,1,null,\"a\",false,[null],true,{\"a\":true,\"b\":null}]",
+        "[true,tru]",
+        "[null,fals]",
+        "[false,nul",
+        "[true,true,]",
+        "{\"a\":true,false}",
+        "[true,True,true]",
         "[1e400,1e-400,-0,0.1e1,9007199254740993,-9007199254740993,1.0]",
     ];
-    let texts = odd.iter().map(|&text| text.to_owned());
+    // One string is all of these texts, or all but what follows it.
+    let plain = "a plain text of more than sixteen bytes";
+    let lone = [
+        format!("\"{plain}\""),
+        format!("\"{plain}\" \n"),
+        format!(" \"{plain}\""),
+        format!("\"{plain}\" x"),
+        format!("\"{plain}\",1"),
+        format!("\"{plain}"),
+        format!("\"{plain}\\u0061\\\"{plain}\""),
+        format!("\"{plain}é{plain}\""),
+        format!("\"{plain}\u{7f}\u{200b}\""),
+        format!("\"{plain}\n{plain}\""),
+        "\"\"".to_owned(),
+    ];
+    let texts = odd.iter().map(|&text| text.to_owned()).chain(lone);
     let nested = [1, 63, 64, 65, 129, 1023, 1024, 1025, 2000].map(deep);
     for text in texts.chain(nested) {
         for parser in &parsers() {
@@ -188,6 +210,51 @@ fn bytes_that_are_no_text_come_as_the_document_has_them() {
                 walked(parser, input()),
                 "{bytes:?}"
             );
+        }
+    }
+}
+
+/// At each length where a number goes from one of its readers to the next, whole or malformed.
+#[test]
+fn numbers_of_every_shape_are_those_of_the_document() {
+    let mut numbers = vec!["/".to_owned(), "-/".to_owned(), "--1".to_owned()];
+    for sign in ["", "-"] {
+        for whole in [
+            "",
+            "0",
+            "7",
+            "01",
+            "1234567",
+            "12345678",
+            "12345678901",
+            "123456789012",
+        ] {
+            for rest in [
+                "",
+                ".",
+                ".0",
+                ".5",
+                ".1234567",
+                ".12345678",
+                "e2",
+                "E",
+                ".5e1",
+                "./",
+            ] {
+                numbers.push(format!("{sign}{whole}{rest}"));
+            }
+        }
+    }
+    for number in numbers {
+        for text in [
+            format!("[{number}]"),
+            format!("[3,{number},\"a\",{number} , {number},[4]]"),
+            format!("{{\"a\":{number},\"b\":{number} }}"),
+            number,
+        ] {
+            for parser in &parsers() {
+                agrees(parser, &text);
+            }
         }
     }
 }

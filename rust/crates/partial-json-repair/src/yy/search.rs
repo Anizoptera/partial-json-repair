@@ -13,7 +13,7 @@
 use alloc::{borrow::Cow, vec::Vec};
 
 use super::{
-    Doc, Kind, SharedDoc,
+    Doc, DocHandle, Kind, SharedDoc,
     at_path::{Every, NONE_LISTED, Placed, value_at_path, value_from},
     excerpts::{Excerpt, Excerpts, closing_quote},
     found::{Alone, Found, Hit, Place},
@@ -113,9 +113,10 @@ pub(crate) fn search<'a>(
             selectors: labels.labels[label].1.clone(),
         }));
     })?;
-    let mut docs = Vec::with_capacity(1 + recovered.len());
-    docs.push(excerpts.finish());
-    docs.extend(recovered);
+    let docs = core::iter::once(excerpts.finish())
+        .chain(recovered)
+        .map(DocHandle::new)
+        .collect();
     Some(Found::new(
         input,
         docs,

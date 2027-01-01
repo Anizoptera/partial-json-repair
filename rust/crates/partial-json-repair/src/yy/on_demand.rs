@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use super::{
-    Kind, LONE, PAD, Reader, Stop, Val, all_told, fast_number_to, first_plain, is_ws, past_number,
+    Kind, LONE, PAD, Reader, ShortNumber, Stop, Val, all_told, first_plain, is_ws, long_number_to,
+    past_number,
 };
 use crate::number::Holds;
 use crate::{AzaJsonNumber, AzaJsonPassing, AzaJsonPassingValue as Passing, AzaJsonText};
@@ -202,21 +203,35 @@ impl<'i> OnDemand<'_, 'i> {
         met && self.word(b"alse")
     }
 
-    /// The number here: its kind, its bits as [`super::Doc::number_bits`] has them, and where it
-    /// starts in the input.
+    /// Where the next byte stands in the input.
     #[inline(always)]
-    pub(crate) fn number(&mut self) -> Option<(Kind, u64, usize)> {
-        let at = self.reader.offset(self.cur) as usize;
+    pub(crate) fn at(&self) -> usize {
+        self.reader.offset(self.cur) as usize
+    }
+
+    /// The number here, if it is a short one.
+    #[inline(always)]
+    pub(crate) fn short_number(&mut self) -> Option<ShortNumber> {
+        // SAFETY: see above; digit reads stop at the zeros.
+        let short = unsafe { ShortNumber::at(self.cur)? };
+        let (ShortNumber::Whole { end, .. } | ShortNumber::Fraction(_, end)) = short;
+        self.cur = end;
+        Some(short)
+    }
+
+    /// The number here, short or not: its kind, and its bits as [`super::Doc::number_bits`] has them.
+    #[inline(always)]
+    pub(crate) fn number(&mut self) -> Option<(Kind, u64)> {
         // SAFETY: see above; digit reads stop at the zeros.
         let (read, end) = unsafe {
             let (start, last) = (self.cur, &mut self.reader.last_length);
-            fast_number_to(start, |len| last.behind(start, len))
+            long_number_to(start, |len| last.behind(start, len))
         };
         if read.tag == 0 {
             return None;
         }
         self.cur = end;
-        Some((super::kind_of(read.tag), read.payload, at))
+        Some((super::kind_of(read.tag), read.payload))
     }
 
     /// The string whose opening quote [`Self::peek`] answered.
@@ -230,20 +245,20 @@ impl<'i> OnDemand<'_, 'i> {
         self.text_scanned(start, close)
     }
 
-    /// The string the input starts with, plain ASCII up to `stop`.
+    /// The string the input starts with, without an escape up to `stop`.
     #[inline(always)]
     pub(crate) fn text_at_start(&mut self, stop: usize) -> Option<Text<'_, 'i>> {
-        debug_assert!(self.input[0] == b'"' && self.input[1..stop].is_ascii());
+        debug_assert!(self.input[0] == b'"' && !self.input[1..stop].contains(&b'\\'));
         // SAFETY: both stand inside the text.
         let (start, stop) = unsafe { (self.reader.base.add(1), self.reader.base.add(stop)) };
-        // SAFETY: it stands in the text, or on the zeros behind it.
-        if unsafe { *stop } != b'\\' {
-            return self.text_scanned(start, stop);
-        }
-        // As `long` does for what it met.
+        // What the scans below met no letter of may hold some beyond ASCII.
         self.reader.high = true;
         self.checked().then_some(())?;
-        self.unescaped(start, stop)
+        // SAFETY: it stands in the text, or on the zeros behind it.
+        if unsafe { *stop } == b'\\' {
+            return self.unescaped(start, stop);
+        }
+        self.text_scanned(start, stop)
     }
 
     /// The string whose text starts at `start` and is plain ASCII up to `close`.
@@ -269,6 +284,9 @@ impl<'i> OnDemand<'_, 'i> {
     }
 
     /// The closing quote or first escape of a string read as far as `from`.
+    // Said and not left to the compiler, which changed its mind with every caller added elsewhere: as a call it
+    // took 2% to 4% more instructions of text with letters beyond ASCII.
+    #[inline(always)]
     fn long(&mut self, from: *mut u8) -> Option<*mut u8> {
         // Only a strict read asks after control bytes, so no other compares for them.
         let stop = if self.strict {
@@ -426,6 +444,14 @@ impl<'i> OnDemand<'_, 'i> {
                 space!();
             }};
         }
+        // A word in a list mostly stands among others, which the way round would ask for last.
+        macro_rules! more_words {
+            () => {
+                if *p == b',' && objects & 1 == 0 && depth != 0 {
+                    (takes, p) = words(takes, p, depth);
+                }
+            };
+        }
         // SAFETY: `p` stands inside the copied text or at its end, `PAD` zeros follow, and no step passes a zero.
         unsafe {
             'value: loop {
@@ -434,7 +460,7 @@ impl<'i> OnDemand<'_, 'i> {
                         let start = p.add(1);
                         p = takes.text(self, start, first_plain::<true>(start), depth)?;
                     }
-                    b'-' | b'0'..=b'9' => p = takes.number(p, depth)?,
+                    b'-' | b'0'..=b'9' if !T::HANDS => p = takes.number(p, depth)?,
                     byte @ (b'{' | b'[') => {
                         let object = byte == b'{';
                         if depth >= most {
@@ -456,27 +482,59 @@ impl<'i> OnDemand<'_, 'i> {
                             }
                             depth += 1;
                             objects = objects << 1 | u64::from(object);
-                            if !object {
-                                takes.item();
-                            } else if *p == b'"' {
+                            if object {
+                                if *p != b'"' {
+                                    return None;
+                                }
                                 key!();
-                            } else {
-                                return None;
+                                continue;
+                            }
+                            takes.item();
+                            // Lists that open inside each other, straight on: the way round jumps five times for
+                            // each, and a processor follows one jump a cycle.
+                            while *p == b'['
+                                && *p.add(1) > b' '
+                                && *p.add(1) != b']'
+                                && depth % 64 != 0
+                                && depth < most
+                            {
+                                takes.other(Passing::ArrayBegins, depth);
+                                takes.item();
+                                p = p.add(1);
+                                depth += 1;
+                                objects <<= 1;
                             }
                             continue;
                         }
                     }
+                    // As in `Reader::scalar`.
+                    byte if T::HANDS && matches!(byte, b'-'..=b'9') => loop {
+                        p = takes.number(p, depth)?;
+                        // Another one follows it in most lists, which the way round would ask for last.
+                        if *p != b',' || objects & 1 != 0 || depth == 0 {
+                            break;
+                        }
+                        p = p.add(1);
+                        space!();
+                        takes.item();
+                        if !matches!(*p, b'-'..=b'9') {
+                            continue 'value;
+                        }
+                    },
                     b't' if p.cast::<[u8; 4]>().read_unaligned() == *b"true" => {
                         p = p.add(4);
                         takes.other(Passing::Bool(true), depth);
+                        more_words!();
                     }
                     b'n' if p.cast::<[u8; 4]>().read_unaligned() == *b"null" => {
                         p = p.add(4);
                         takes.other(Passing::Null, depth);
+                        more_words!();
                     }
                     b'f' if p.add(1).cast::<[u8; 4]>().read_unaligned() == *b"alse" => {
                         p = p.add(5);
                         takes.other(Passing::Bool(false), depth);
+                        more_words!();
                     }
                     // Behind a comma: the list ends below.
                     b']' if trailing && depth != 0 && objects & 1 == 0 => {}
@@ -641,7 +699,7 @@ impl<'i> OnDemand<'_, 'i> {
 /// recovery tells what it is.
 ///
 /// # Safety
-/// `read` is what [`fast_number_to`] answered at `start`, in text that nothing changes for `'t`.
+/// `read` is what [`long_number_to`] answered at `start`, in text that nothing changes for `'t`.
 #[inline(never)]
 unsafe fn told_number<'t>(start: *const u8, read: Val) -> Option<AzaJsonNumber<'t>> {
     // SAFETY: the caller's contract; a number token is ASCII.
@@ -652,8 +710,41 @@ unsafe fn told_number<'t>(start: *const u8, read: Val) -> Option<AzaJsonNumber<'
     (told.holds != Holds::Unknown).then(|| told.number(|| text))
 }
 
+/// Takes the words of a list which follow each other from the comma at `comma` on. The place behind the last one.
+///
+/// Apart from [`OnDemand::pass`], whose other values cost up to a tenth more with this loop inside. `takes` comes and
+/// goes by value: lent, it would stay in memory for the whole of that function.
+///
+/// # Safety
+/// `comma` stands inside padded text.
+#[inline(never)]
+unsafe fn words<T: Takes>(mut takes: T, mut comma: *mut u8, depth: usize) -> (T, *mut u8) {
+    // SAFETY: the caller's contract; no step passes a zero.
+    unsafe {
+        while *comma == b',' {
+            let mut p = comma.add(1);
+            if is_ws(*p) {
+                p = p.add(1);
+            }
+            let (word, len) = match p.cast::<[u8; 4]>().read_unaligned() {
+                four if four == *b"true" => (Passing::Bool(true), 4),
+                four if four == *b"null" => (Passing::Null, 4),
+                four if four == *b"fals" && *p.add(4) == b'e' => (Passing::Bool(false), 5),
+                _ => break,
+            };
+            takes.item();
+            takes.other(word, depth);
+            comma = p.add(len);
+        }
+        (takes, comma)
+    }
+}
+
 /// What [`OnDemand::pass`] is for: what it does with each part it comes by.
 trait Takes {
+    /// A caller gets each value.
+    const HANDS: bool;
+
     /// Takes the name of the next value, whose text starts at `start` and is plain up to `stop`. The place
     /// behind its closing quote.
     ///
@@ -681,7 +772,7 @@ trait Takes {
     /// Takes the number at `start`. The place behind it.
     ///
     /// # Safety
-    /// As [`fast_number_to`].
+    /// As [`long_number_to`].
     unsafe fn number(&mut self, start: *mut u8, depth: usize) -> Option<*mut u8>;
 
     /// Takes a word, or the begin of a list or an object.
@@ -695,6 +786,8 @@ trait Takes {
 struct Nothing;
 
 impl Takes for Nothing {
+    const HANDS: bool = false;
+
     #[inline(always)]
     unsafe fn key(
         &mut self,
@@ -757,6 +850,8 @@ impl<F: FnMut(AzaJsonPassing<'_>)> Handing<'_, F> {
 }
 
 impl<F: FnMut(AzaJsonPassing<'_>)> Takes for Handing<'_, F> {
+    const HANDS: bool = true;
+
     #[inline(always)]
     unsafe fn key(
         &mut self,
@@ -788,7 +883,12 @@ impl<F: FnMut(AzaJsonPassing<'_>)> Takes for Handing<'_, F> {
     unsafe fn number(&mut self, start: *mut u8, depth: usize) -> Option<*mut u8> {
         // SAFETY: the caller's contract.
         unsafe {
-            let (read, end) = fast_number_to(start, |len| self.last.behind(start, len));
+            if let Some(short) = ShortNumber::at(start) {
+                let (double, end) = short.double();
+                self.hand(Passing::Number(AzaJsonNumber::Double(double)), depth);
+                return Some(end);
+            }
+            let (read, end) = long_number_to(start, |len| self.last.behind(start, len));
             // Apart, so that the usual one is not put together in memory with the other.
             if let Some(double) = read.exact_double() {
                 self.hand(Passing::Number(AzaJsonNumber::Double(double)), depth);

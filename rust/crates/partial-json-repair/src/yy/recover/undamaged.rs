@@ -683,12 +683,19 @@ impl UndamagedParts {
         if let Some(paths) = &self.skip
             && !paths.dead(skip)
         {
-            doc.drop_skipped(paths, skip, None);
+            doc.for_change().drop_skipped(paths, skip, None);
         }
-        let doc = doc.with_policies(options);
+        if doc.meets_key_policy(options) {
+            let own = doc.for_change();
+            *own = core::mem::take(own).with_policies(options);
+        }
         self.values += 1;
         self.matches.push_back(crate::AzaJsonMatch {
-            value: crate::AzaJsonDocument::yy(doc, crate::stored::Reads::of(options)),
+            value: crate::AzaJsonDocument::yy_shared(
+                doc,
+                crate::yy::Doc::ROOT,
+                crate::stored::Reads::of(options),
+            ),
             path: match self.what.built_path(&hits) {
                 Some(path) => path,
                 None => self.path(json, options).into(),

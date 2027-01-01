@@ -25,7 +25,7 @@ use super::{Doc, Val, places::Places};
 /// Aligned to 8 on every target: `stored.rs` `Packed` keeps a tag in the low bits of its address.
 #[derive(Debug, Default)]
 #[repr(align(8))]
-pub(crate) struct SharedDoc {
+pub struct SharedDoc {
     pub(super) doc: Doc,
     pub(super) places: Places,
 }
@@ -66,7 +66,7 @@ struct Held {
 }
 
 /// One of the holders of a [`SharedDoc`]. The last to go keeps the box, buffers and all, for the next.
-pub(crate) struct DocHandle(NonNull<Held>);
+pub struct DocHandle(NonNull<Held>);
 
 // SAFETY: as for an `Arc`: a document may be read and dropped on any thread, and it is changed only by its
 // only holder.
@@ -476,7 +476,9 @@ mod tests {
     use super::DocHandle;
 
     fn doc(text: &str) -> Doc {
-        super::super::parse(text.as_bytes(), 8).expect("a document")
+        super::super::parse(text.as_bytes(), 8)
+            .expect("a document")
+            .into_doc()
     }
 
     #[test]

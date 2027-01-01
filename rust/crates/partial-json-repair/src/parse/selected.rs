@@ -172,8 +172,7 @@ impl AzaJsonSelectedParser {
             let value = if self.parser.exact_numbers {
                 self.parser.parse(text).ok()?.value
             } else {
-                let doc = crate::yy::parse_text(text, self.parser.max_depth.get())?;
-                crate::AzaJsonDocument::yy(doc, reads)
+                crate::AzaJsonDocument::picked(text, self.parser.max_depth.get(), reads)?
             };
             let span = (self.parser.locations).then(|| span_of(start, text.len()));
             alloc::vec![of(value, path, span, ids)]

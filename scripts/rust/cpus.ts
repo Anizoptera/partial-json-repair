@@ -123,6 +123,12 @@ const CALLS = [
   "ours-walked:canada",
   "ours-walked:numbers",
   "ours-walked:twitter",
+  // Every value used once with no document made. What each call prepares shows on the short text alone.
+  "ours-gather:twitter",
+  "ours-gather:canada",
+  "ours-gather:gsoc-2018",
+  "ours-gather:twitterescaped",
+  "ours-gather:jiter-x100",
   // Into a value read before: one path, then a thousand records by place and by name.
   "ours-pointer:twitter",
   "ours-items:twitter",

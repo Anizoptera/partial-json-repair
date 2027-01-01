@@ -12,7 +12,7 @@ use serde::de::{
 use super::error::Refused;
 use super::number::{Asked, DIGITS, give_what_is_asked, visit_digits, visit_double, visit_exact};
 use crate::yy::{
-    Kind,
+    Kind, ShortNumber,
     on_demand::{Allowed, OnDemand, Text, read_with, starts_clean},
 };
 
@@ -42,9 +42,12 @@ fn fill_lone<'de, T: serde::Deserialize<'de>>(
     allowed: Allowed,
     stop: usize,
 ) -> Option<T> {
-    read_with(input, allowed, |from| {
-        T::deserialize(LoneText(from.text_at_start(stop)?)).ok()
-    })
+    match crate::converted::lone_text_from(input, stop, allowed.utf8) {
+        Ok(text) => T::deserialize(LoneText(Text::Lent(text))).ok(),
+        Err(stop) => read_with(input, allowed, |from| {
+            T::deserialize(LoneText(from.text_at_start(stop)?)).ok()
+        }),
+    }
 }
 
 macro_rules! refuse_numbers {
@@ -147,16 +150,32 @@ impl<'t, 'de> Filling<'_, 't, 'de> {
     )]
     fn number<V: Visitor<'de>>(self, asked: Asked, visitor: V) -> Result<V::Value, Refused> {
         const EXACT: f64 = 9_007_199_254_740_992.0;
-        let (kind, bits, at) = self.from.number().ok_or(Refused)?;
-        if asked == Asked::Text {
-            return spelled(&self.input[at..], asked, visitor);
-        }
-        match kind {
-            Kind::Uint => return visitor.visit_u64(bits),
-            Kind::Int => return visitor.visit_i64(bits.cast_signed()),
-            _ => {}
-        }
-        let double = f64::from_bits(bits);
+        let at = self.from.at();
+        let double = 'double: {
+            if asked != Asked::Text {
+                match self.from.short_number() {
+                    Some(ShortNumber::Whole {
+                        size,
+                        negative: false,
+                        ..
+                    }) => return visitor.visit_u64(size),
+                    Some(ShortNumber::Whole { size, .. }) => {
+                        return visitor.visit_i64(-size.cast_signed());
+                    }
+                    Some(ShortNumber::Fraction(double, _)) => break 'double double,
+                    None => {}
+                }
+            }
+            let (kind, bits) = self.from.number().ok_or(Refused)?;
+            if asked == Asked::Text {
+                return spelled(&self.input[at..], asked, visitor);
+            }
+            match kind {
+                Kind::Uint => return visitor.visit_u64(bits),
+                Kind::Int => return visitor.visit_i64(bits.cast_signed()),
+                _ => f64::from_bits(bits),
+            }
+        };
         if asked.outgrows(double) {
             return Err(Refused);
         }
@@ -585,6 +604,13 @@ mod tests {
             "\"a\\n\"",
             "\"a\tb\"",
             "\"é\"",
+            "\"é\"\n",
+            "\"é\" x",
+            "\"é\"\"",
+            "\"é",
+            "\"aé it's 語\"",
+            "\"é\\n\"",
+            "\"é\tb\"",
             "\"17\"",
             "\"1.5\"",
             "\"\\u0050lain\"",
@@ -608,6 +634,14 @@ mod tests {
                 .map(drop)
                 .unwrap_or_default();
         }
+        // Cut inside a letter, and a byte no letter has.
+        let unknown = Allowed {
+            utf8: false,
+            ..STRICT
+        };
+        for bytes in [&b"\"a\xC3\""[..], b"\"\xC3\xA9\xFF b\""] {
+            assert!(fill::<String>(bytes, unknown).is_none(), "{bytes:?}");
+        }
         assert_eq!(
             same("\"Plain\"\n", " \"Plain\""),
             Some(Wrapped(Named::Plain))
@@ -630,7 +664,7 @@ mod tests {
 
     /// Digits a double loses, and those it keeps, arrive as the recovering route hands them over.
     #[test]
-    fn numbers_past_every_double_are_those_of_the_recovering_route() {
+    fn numbers_of_every_length_are_those_of_the_recovering_route() {
         fn same<T: serde::de::DeserializeOwned + PartialEq + core::fmt::Debug>(text: &str) {
             let parsed = crate::parse(text).expect("clean").value;
             assert_eq!(
@@ -658,6 +692,28 @@ mod tests {
                 same::<Vec<String>>(&text);
                 same::<Vec<i128>>(&text);
                 same::<Vec<u64>>(&text);
+            }
+        }
+        // At each length where a number goes from one of its readers to the next.
+        for sign in ["", "-"] {
+            for whole in [
+                "0",
+                "7",
+                "1234567",
+                "12345678",
+                "12345678901",
+                "123456789012",
+            ] {
+                for rest in ["", ".0", ".5", ".1234567", ".12345678", "e2", ".5e1"] {
+                    let text = format!("[{sign}{whole}{rest},{sign}{whole}{rest}]");
+                    same::<Value>(&text);
+                    same::<Vec<String>>(&text);
+                    same::<Vec<i64>>(&text);
+                    same::<Vec<u64>>(&text);
+                    same::<Vec<i128>>(&text);
+                    same::<Vec<f32>>(&text);
+                    same::<Vec<f64>>(&text);
+                }
             }
         }
     }

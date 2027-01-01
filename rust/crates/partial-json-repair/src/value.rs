@@ -1362,6 +1362,23 @@ impl<'a> AzaJsonDocument<'a> {
         })
     }
 
+    /// The value a search found spelled as `text`. A lone string, number or word is lent from there: most
+    /// picked values are one, and a document to hold it costs several times what finding it does.
+    pub(crate) fn picked(
+        text: &'a str,
+        max_depth: usize,
+        reads: crate::stored::Reads,
+    ) -> Option<Self> {
+        if !text.starts_with(['{', '['])
+            && let Some(value) =
+                crate::stored::SourceScalar::read(text.as_bytes(), Some(text), reads, true)
+        {
+            return Some(value);
+        }
+        let doc = crate::yy::parse_text(text, max_depth)?;
+        Some(Self::yy_shared(doc, crate::yy::Doc::ROOT, reads))
+    }
+
     /// The yy document this value stands in, its index there, and how it reads; the value itself when it
     /// stands in none.
     #[cfg(any(feature = "select", feature = "edit"))]

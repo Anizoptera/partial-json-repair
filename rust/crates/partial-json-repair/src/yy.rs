@@ -54,7 +54,7 @@ mod shared;
 pub(crate) use batch::{Batch, Line};
 pub(crate) use places::Name;
 use shared::spare_buffers;
-pub(crate) use shared::{DocHandle, SharedDoc};
+pub use shared::{DocHandle, SharedDoc};
 pub(crate) mod precedent;
 /// Damaged and cut input, read into the same document.
 pub(crate) mod recover;
@@ -1762,14 +1762,14 @@ impl Unfinished {
 /// Parses one whole JSON document; `None` at the first byte it cannot place, or when a string's
 /// bytes are not UTF-8 (the recovering route then reads the input).
 #[must_use]
-pub fn parse(input: &[u8], max_depth: usize) -> Option<Doc> {
+pub fn parse(input: &[u8], max_depth: usize) -> Option<DocHandle> {
     parse_known(input, max_depth, false, true, false, false, &mut None)
 }
 
 /// [`parse`] over text the caller already holds as `&str`: its UTF-8 is known, so the read skips
 /// the UTF-8 pass (`ours-str:cjk/32768` read B/A 2.90 with it at 636ef20e).
 #[must_use]
-pub fn parse_text(input: &str, max_depth: usize) -> Option<Doc> {
+pub(crate) fn parse_text(input: &str, max_depth: usize) -> Option<DocHandle> {
     parse_known(
         input.as_bytes(),
         max_depth,
@@ -1787,25 +1787,11 @@ pub fn parse_text(input: &str, max_depth: usize) -> Option<Doc> {
 /// before a closer (`[1,]`) as the recovering route repairs it, for a caller that allows repairs
 /// and asks for no report (the outcome is then the clean one); strict callers pass `false`.
 /// `left`: where a refused container root was given up, for recovery to go on from.
-pub(crate) fn parse_known(
-    input: &[u8],
-    max_depth: usize,
-    utf8: bool,
-    lossy: bool,
-    trailing: bool,
-    noesc: bool,
-    left: &mut Option<Unfinished>,
-) -> Option<Doc> {
-    let mut doc = spare_buffers();
-    read_known(
-        &mut doc, input, max_depth, utf8, lossy, trailing, noesc, left,
-    )
-    .then_some(doc)
-}
-
-/// [`parse_known`] for a document that is to be shared, read where it will stand.
+///
+/// Read where it will stand: one string of 370 bytes that was boxed afterwards took a fifth more cycles, for the
+/// three looks at what the thread keeps.
 #[inline(always)]
-pub(crate) fn parse_shared(
+pub(crate) fn parse_known(
     input: &[u8],
     max_depth: usize,
     utf8: bool,
@@ -1852,7 +1838,7 @@ fn noesc_read(
     read::<false, true>(doc, input, max_depth, utf8, lossy, trailing, &mut None)
 }
 
-/// [`parse_shared`] for a caller who will read the numbers: each whose double is exact is converted where
+/// [`parse_known`] for a caller who will read the numbers: each whose double is exact is converted where
 /// the reader meets it ([`Kind::Double`]), so no digit is read twice.
 ///
 /// Out of line and by itself: inside another reader it would take that one's registers.
@@ -2213,25 +2199,32 @@ fn give_back_open(open: Vec<(usize, bool)>) {
 
 /// Resume a lone string at its first escape. Its length says nothing about the
 /// number of values to reserve, even for a multi-megabyte string.
-pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<Doc> {
+///
+/// Read where the document will stand, as [`parse_known`] does.
+// Apart: inside its caller it cost a string without escapes, which needs no document, a tenth more.
+#[inline(never)]
+pub(crate) fn escaped_root(token: &str, slash: usize) -> Option<DocHandle> {
     let bytes = token.as_bytes();
     // Both ASCII delimiters establish UTF-8 boundaries for the prefix we keep.
     if bytes.first() != Some(&b'"') || bytes.get(slash) != Some(&b'\\') {
         return None;
     }
-    let (mut text, mut vals) = reserve_document(bytes.len(), 1);
-    text.extend_from_slice(bytes);
-    text.extend_from_slice(&[0; PAD]);
-    let base = text.as_mut_ptr();
-    let end = base.wrapping_add(bytes.len());
-    let mut reader = Reader::<false, false, false>::whole(base, end, &mut vals, 0, false);
-    let escape = base.wrapping_add(slash);
-    let (value, after) = reader.escaped(base.wrapping_add(1), escape, escape)?;
-    if after != end {
-        return None;
-    }
-    vals.push(value);
-    Some(Doc::of(text, vals))
+    DocHandle::read(|doc| {
+        doc.make_room(bytes.len() + PAD, 1);
+        let Doc { text, vals } = doc;
+        text.extend_from_slice(bytes);
+        text.extend_from_slice(&[0; PAD]);
+        let base = text.as_mut_ptr();
+        let end = base.wrapping_add(bytes.len());
+        let mut reader = Reader::<false, false, false>::whole(base, end, vals, 0, false);
+        let escape = base.wrapping_add(slash);
+        let read = reader.escaped(base.wrapping_add(1), escape, escape);
+        let Some((value, _)) = read.filter(|&(_, after)| after == end) else {
+            return false;
+        };
+        vals.push(value);
+        true
+    })
 }
 
 #[cfg(feature = "std")]
@@ -2647,6 +2640,17 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
     fn scalar(&mut self, p: *mut u8, slots: &mut Slots) -> Option<*mut u8> {
         // SAFETY: see `parse`.
         unsafe {
+            // One look for a sign and a digit alike: two would tell them apart, and where signs come at random one
+            // guess in two is wrong. The point and the stroke between them start no number, which its reader finds.
+            // Without a conversion the sign has its branch anyway, and as an arm below this question cost that parse an
+            // instruction for each sign.
+            if CONVERT {
+                match *p {
+                    b'"' => return self.string(p, slots),
+                    b'-'..=b'9' => return self.number(p, slots),
+                    _ => {}
+                }
+            }
             match *p {
                 b'"' => self.string(p, slots),
                 b'-' | b'0'..=b'9' => self.number(p, slots),
@@ -2687,8 +2691,22 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
             // then as a number is read later took a fifth more cycles on coordinates. One that is malformed or
             // beyond all doubles is kept as text below, which decides.
             // SAFETY: see `parse`; digit reads stop at the padding's zeros.
+            if let Some(short) = unsafe { ShortNumber::at(start) } {
+                let (double, end) = short.double();
+                // SAFETY: as above, and see `scalar`.
+                unsafe {
+                    slots.put(Val {
+                        tag: self.offset(start) << 16
+                            | (end.offset_from(start) as u64) << 8
+                            | Kind::Double as u64,
+                        payload: double.to_bits(),
+                    });
+                }
+                return Some(end);
+            }
+            // SAFETY: as above.
             let behind = |len| self.last_length.behind(start, len);
-            let (number, end) = unsafe { fast_number_to(start, behind) };
+            let (number, end) = unsafe { long_number_to(start, behind) };
             if let Some(double) = number.exact_double()
                 && let Some(value) = Val::converted(double, number.tag >> 8, self.offset(start))
             {
@@ -3622,7 +3640,7 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                         if matches!(at, At::ArrSep) {
                             next_item!();
                         }
-                        loop {
+                        'item: loop {
                             room!();
                             let c;
                             (cur, c) = self.token(cur);
@@ -3645,6 +3663,35 @@ impl<'v, const CONVERT: bool, const TAG: bool, const GIVEN: bool> Reader<'v, CON
                                 }
                                 next_item!();
                                 continue;
+                            }
+                            // What follows a number in a list mostly is another one.
+                            if CONVERT && matches!(c, b'-'..=b'9') {
+                                loop {
+                                    let Some(next) = self.number(cur, &mut slots) else {
+                                        // None, or a comment.
+                                        core::hint::cold_path();
+                                        scalar!(continue 'item);
+                                        next_item!();
+                                        continue 'item;
+                                    };
+                                    cur = next;
+                                    ctn_len += 1;
+                                    if *cur != b',' {
+                                        next_item!();
+                                        continue 'item;
+                                    }
+                                    cur = cur.add(1);
+                                    room!();
+                                    let c;
+                                    (cur, c) = self.token(cur);
+                                    if !matches!(c, b'-'..=b'9') {
+                                        continue 'item;
+                                    }
+                                }
+                            }
+                            if CONVERT {
+                                // SAFETY: `c` is this byte, and with one of these the loop above goes on to the next item.
+                                core::hint::assert_unchecked(!matches!(*cur, b'-'..=b'9'));
                             }
                             scalar!(continue);
                             next_item!();
@@ -3735,6 +3782,122 @@ unsafe fn fast_number(start: *mut u8) -> Val {
     unsafe { fast_number_to(start, |_| start).0 }
 }
 
+/// A number of at most seven digits in front of a point and seven behind it, or an integer of at most eleven, as
+/// most are that people and programs write, and where it ends. A double holds each of them exactly.
+pub(crate) enum ShortNumber {
+    /// An integer other than `-0`.
+    Whole {
+        size: u64,
+        negative: bool,
+        end: *mut u8,
+    },
+    Fraction(f64, *mut u8),
+}
+
+impl ShortNumber {
+    /// The number at `start`. `None`: another token, which [`fast_number_to`] reads from its start.
+    ///
+    /// Nothing here branches on the sign. Signs of coordinates and differences come at random, so a processor
+    /// guesses half of them wrong, and one wrong guess costs as much as reading the number: lists of them took
+    /// twice the cycles. Each digit does have its branch, as in yyjson: how many there are tells where the next
+    /// value starts before they are put together.
+    ///
+    /// Longer numbers are turned away by a look that does not wait for the sign: past the fifth byte they have
+    /// eight digits in a row whether one or three stand in front of the point, which no short one has. In those the sign has its branch:
+    /// the place of every digit would wait for it, a wrong guess of their length be noticed later, and lists of
+    /// long floats took a tenth to a quarter more cycles.
+    ///
+    /// # Safety
+    /// As [`fast_number`].
+    #[inline(always)]
+    unsafe fn at(start: *mut u8) -> Option<Self> {
+        // SAFETY: the caller's contract; thirteen bytes from a byte of the text on are inside the padded text, and each
+        // digit read stands behind another or behind the point.
+        unsafe {
+            if eight_digits(start.add(5)) {
+                return None;
+            }
+            let negative = *start == b'-';
+            let int = start.add(usize::from(negative));
+            let mut sig = digit_value(int);
+            if sig > 9 {
+                return None;
+            }
+            macro_rules! digits {
+                ($end:lifetime $at:ident $($i:literal)*; $most:literal) => {
+                    $(
+                        let digit = digit_value($at.add($i));
+                        if digit > 9 {
+                            break $end $i;
+                        }
+                        sig = sig * 10 + digit;
+                    )*
+                    if digit_value($at.add($most)) > 9 {
+                        break $end $most;
+                    }
+                };
+            }
+            let count = 'int: {
+                digits!('int int 1 2 3 4 5 6 7 8 9 10; 11);
+                return None;
+            };
+            let end = int.add(count);
+            // A zero stands alone or in front of a point, and `-0` is a float.
+            let zero_fits = count == 1 && (*end == b'.' || !negative);
+            if *end | 0x20 == b'e' || (*int == b'0' && !zero_fits) {
+                return None;
+            }
+            if *end != b'.' {
+                return Some(Self::Whole {
+                    size: sig,
+                    negative,
+                    end,
+                });
+            }
+            if count > 7 {
+                return None;
+            }
+            let fraction = end.add(1);
+            let places = 'fraction: {
+                digits!('fraction fraction 0 1 2 3 4 5 6; 7);
+                return None;
+            };
+            let end = fraction.add(places);
+            if places == 0 || *end | 0x20 == b'e' {
+                return None;
+            }
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "fourteen digits at most, so exact"
+            )]
+            let size = sig as f64 / POW10[places];
+            Some(Self::Fraction(signed(size, negative), end))
+        }
+    }
+
+    #[inline(always)]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "eleven digits at most, so exact"
+    )]
+    fn double(self) -> (f64, *mut u8) {
+        match self {
+            Self::Whole {
+                size,
+                negative,
+                end,
+            } => (signed(size as f64, negative), end),
+            Self::Fraction(double, end) => (double, end),
+        }
+    }
+}
+
+/// `size` with its sign, without a branch on it.
+#[inline(always)]
+fn signed(size: f64, negative: bool) -> f64 {
+    f64::from_bits(size.to_bits() | u64::from(negative) << 63)
+}
+
 /// [`fast_number`], and where the token ends.
 ///
 /// For an integer that is the place its digits led to. Taken from the length in the tag, the place of
@@ -3745,6 +3908,32 @@ unsafe fn fast_number(start: *mut u8) -> Val {
 /// As [`fast_number`].
 #[inline(always)]
 unsafe fn fast_number_to(start: *mut u8, behind: impl FnOnce(usize) -> *mut u8) -> (Val, *mut u8) {
+    // SAFETY: the caller's contract.
+    match unsafe { ShortNumber::at(start) } {
+        Some(ShortNumber::Whole {
+            size,
+            negative,
+            end,
+        }) => {
+            let number = if negative {
+                Val::number(Kind::Int, size.wrapping_neg(), start, end)
+            } else {
+                Val::number(Kind::Uint, size, start, end)
+            };
+            (number, end)
+        }
+        Some(ShortNumber::Fraction(double, end)) => (Val::float(double, HELD, start, end), end),
+        // SAFETY: the caller's contract.
+        None => unsafe { long_number_to(start, behind) },
+    }
+}
+
+/// [`fast_number_to`] of what is no [`ShortNumber`]. It reads any number.
+///
+/// # Safety
+/// As [`fast_number`].
+#[inline(always)]
+unsafe fn long_number_to(start: *mut u8, behind: impl FnOnce(usize) -> *mut u8) -> (Val, *mut u8) {
     // SAFETY: the caller's contract.
     unsafe {
         let told = |number: Val| (number, behind((number.tag >> 8) as usize));
@@ -3973,31 +4162,6 @@ unsafe fn decimal(start: *mut u8, mut sig: u64, fraction: *mut u8) -> Val {
             let f = if *start == b'-' { -f } else { f };
             Val::float(f, held, start, end)
         };
-        if !four_digits(p.add(1)) && sig >> 39 == 0 {
-            // Four digits at most, since past them stands none: always an exact division.
-            let places = 'few: {
-                macro_rules! digits {
-                    ($($i:literal)*) => {$(
-                        let digit = digit_value(p.add($i));
-                        if digit > 9 {
-                            break 'few $i;
-                        }
-                        sig = sig * 10 + digit;
-                    )*};
-                }
-                digits!(0 1 2 3);
-                4
-            };
-            p = p.add(places as usize);
-            if places == 0 {
-                return NO_NUMBER;
-            }
-            if *p | 0x20 == b'e' {
-                return scaled(start, sig, -places, false, p);
-            }
-            #[expect(clippy::cast_precision_loss, reason = "below 2^53, so exact")]
-            return float(sig as f64 / POW10[places as usize], HELD, p);
-        }
         // Significant digits so far. Zeros before the first one are not.
         let int = past_minus(start);
         let mut read = fraction.offset_from(int) as usize - 1;
@@ -4264,6 +4428,16 @@ unsafe fn four_digits(at: *const u8) -> bool {
     unsafe { load4(at) & 0xf0f0_f0f0 == 0x3030_3030 }
 }
 
+/// [`four_digits`] of eight.
+///
+/// # Safety
+/// `at + 7` is inside the padded text.
+#[inline(always)]
+unsafe fn eight_digits(at: *const u8) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { load8(at) & 0xf0f0_f0f0_f0f0_f0f0 == 0x3030_3030_3030_3030 }
+}
+
 /// Up to sixteen digits at `at` in one step, put behind those of `sig`; how many.
 ///
 /// # Safety
@@ -4279,9 +4453,9 @@ unsafe fn more_digits(at: *const u8, sig: &mut u64) -> usize {
 
 /// Behind the minus sign at `p`, or `p` itself.
 ///
-/// The hint keeps it a branch. As an addition the place of every number hung on a byte loaded from
-/// the place of the one before it, so none could be read ahead: `jiter-short_numbers` took 1.75x
-/// the cycles in 0.9x the instructions.
+/// The hint keeps it a branch. As an addition the place of every number hangs on a byte loaded from the place of
+/// the one before it, so none can be read ahead: unsigned integers whose lengths vary take up to a quarter more
+/// cycles to pass. Signed ones would take less, but most numbers have no sign. [`ShortNumber`] does without.
 ///
 /// # Safety
 /// `p` is inside the input.

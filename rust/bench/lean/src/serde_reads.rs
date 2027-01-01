@@ -2,9 +2,20 @@
 //! strings and numbers with the same steps as `parse` in a loop of their own: a change to such a step is
 //! counted in all of them.
 
-use partial_json_repair::{AzaJson, AzaJsonNumber, from_slice, parse};
+use partial_json_repair::{
+    AzaJson, AzaJsonNumber, AzaJsonNumbers, AzaJsonParser, from_slice, parse,
+};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::hint::black_box;
+
+/// A parse that converts the numbers.
+pub fn converted(input: &[u8]) -> usize {
+    let parser = AzaJsonParser {
+        numbers: AzaJsonNumbers::WHILE_PARSING,
+        ..AzaJsonParser::default()
+    };
+    usize::from(parser.parse(input).map(black_box).is_ok())
+}
 
 /// A parse and a walk that uses every value: how many there are, plus one.
 pub fn walked(input: &[u8]) -> usize {
@@ -145,4 +156,28 @@ pub fn typed(_: &[u8]) -> usize {
 pub fn records(input: &[u8]) -> usize {
     let records = partial_json_repair::AzaJsonParser::default().records::<Values, _>(input);
     records.filter(Result::is_ok).count()
+}
+
+/// Every value used once, with no document made: their number, the bytes of text and the sum of the numbers.
+pub fn gathered(input: &[u8]) -> usize {
+    use partial_json_repair::{AzaJsonPassingValue as Passing, AzaJsonText};
+    let len = |text: AzaJsonText<'_>| match text {
+        AzaJsonText::Text(text) => text.len(),
+        AzaJsonText::Wtf8(bytes) => bytes.len(),
+    };
+    let read = partial_json_repair::gather(
+        input,
+        || (0_usize, 0.0_f64),
+        |(texts, sum), met| {
+            *texts += 1 + met.key.map_or(0, len);
+            match met.value {
+                Passing::String(text) => *texts += len(text),
+                Passing::Number(number) => *sum += number.nearest(),
+                _ => {}
+            }
+        },
+    );
+    read.map_or(0, |read| {
+        read.value.0 ^ (read.value.1.to_bits() >> 12) as usize
+    })
 }

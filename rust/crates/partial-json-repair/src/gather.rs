@@ -3,7 +3,8 @@
 use crate::{
     AzaJson, AzaJsonDocument, AzaJsonInput, AzaJsonMet, AzaJsonNumber, AzaJsonOutcome,
     AzaJsonParseFailure, AzaJsonParser, AzaJsonText,
-    yy::on_demand::{Allowed, read_with, starts_clean},
+    converted::{lone_text, lone_text_from},
+    yy::on_demand::{Allowed, Text, read_with, starts_clean},
 };
 
 /// A value [`gather`] met.
@@ -36,6 +37,18 @@ pub enum AzaJsonPassingValue<'t> {
     ArrayBegins,
     /// An object begins: its members come next, one level deeper.
     ObjectBegins,
+}
+
+impl<'t> AzaJsonPassing<'t> {
+    /// The string that is all of a text.
+    #[inline(always)]
+    const fn root(text: &'t str) -> Self {
+        Self {
+            key: None,
+            value: AzaJsonPassingValue::String(AzaJsonText::Text(text)),
+            depth: 0,
+        }
+    }
 }
 
 impl<'t> From<AzaJsonMet<'t>> for AzaJsonPassing<'t> {
@@ -96,11 +109,31 @@ impl AzaJsonParser {
         let input = input.into();
         if let Some((text, utf8)) = self.clean_to_gather(input) {
             let allowed = Allowed::untold(self, utf8);
-            let made = read_with(text, allowed, |from| {
-                let mut made = start();
-                from.each_value(|met| each(&mut made, met))?;
-                Some(made)
+            let lone = lone_text(text).map(|told| match told {
+                Ok(text) => Ok(text),
+                Err(stop) => lone_text_from(text, stop, utf8),
             });
+            let made = match lone {
+                // Lent as it stands: a copy to read it in costs more than all else of a short one.
+                Some(Ok(text)) => {
+                    let mut made = start();
+                    each(&mut made, AzaJsonPassing::root(text));
+                    Some(made)
+                }
+                Some(Err(stop)) => read_with(text, allowed, |from| {
+                    let (Text::Lent(text) | Text::Unescaped(text)) = from.text_at_start(stop)?;
+                    let mut made = start();
+                    each(&mut made, AzaJsonPassing::root(text));
+                    Some(made)
+                }),
+                // Read apart from the string above: asked within one read, which of the two it is cost lists of
+                // short numbers 6% more cycles.
+                None => read_with(text, allowed, |from| {
+                    let mut made = start();
+                    from.each_value(|met| each(&mut made, met))?;
+                    Some(made)
+                }),
+            };
             if let Some(made) = made
                 && self.leaves_json(text)
             {

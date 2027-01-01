@@ -228,7 +228,7 @@ impl AzaJsonParser {
         let doc = match self.converting() {
             Some(converting) => (converting.whole)(text, depth, utf8, lossy, trailing, left),
             None => {
-                crate::yy::parse_shared(text, depth, utf8, lossy, trailing, self.for_writing, left)
+                crate::yy::parse_known(text, depth, utf8, lossy, trailing, self.for_writing, left)
             }
         }?;
         self.delivered(text, doc)
@@ -290,7 +290,12 @@ impl AzaJsonParser {
             && !self.changes_documents()
             && self.scalar_fits(text)
             && !super::yy_off_for_test()
-            && let Some(value) = crate::stored::SourceScalar::read(text, utf8, self)
+            && let Some(value) = crate::stored::SourceScalar::read(
+                text,
+                utf8,
+                crate::stored::Reads::of(self),
+                self.repair_broken,
+            )
         {
             attempt!("yy");
             return Some(self.clean_value(text, value));

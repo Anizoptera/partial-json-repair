@@ -115,7 +115,7 @@ fn select_each(input: &[u8]) -> usize {
     types.parse_many(input).filter(Result::is_ok).count()
 }
 
-/// One field of each line of a log, each line looked at alone.
+/// One field of each line of a log, each line looked at alone and the field read.
 #[cfg(feature = "jobs")]
 fn get_each(input: &[u8]) -> usize {
     use partial_json_repair::{AzaJsonGot, AzaJsonPathSegment as Segment};
@@ -123,11 +123,14 @@ fn get_each(input: &[u8]) -> usize {
     let types = types.expect("a path");
     let text = std::str::from_utf8(input).expect("a log");
     text.lines()
-        .filter(|line| matches!(types.get(line.as_bytes()), AzaJsonGot::Lazy(_)))
+        .filter(|line| match types.get(line.as_bytes()) {
+            AzaJsonGot::Lazy(found) => found.read().root().text().is_some(),
+            AzaJsonGot::Recovered(_) => false,
+        })
         .count()
 }
 
-/// [`get_each`] by a caller who takes the first match and leaves the rest unread.
+/// [`get_each`] by a caller who takes the first match, and reads neither it nor the rest.
 #[cfg(feature = "jobs")]
 fn get_first(input: &[u8]) -> usize {
     use partial_json_repair::{AzaJsonGot, AzaJsonPathSegment as Segment};
@@ -428,7 +431,11 @@ fn main() {
     let (run, adapter) = match subject {
         "ours" => bind!(parse),
         #[cfg(feature = "jobs")]
+        "ours-converted" => bind!(serde_reads::converted),
+        #[cfg(feature = "jobs")]
         "ours-walked" => bind!(serde_reads::walked),
+        #[cfg(feature = "jobs")]
+        "ours-gather" => bind!(serde_reads::gathered),
         #[cfg(feature = "jobs")]
         "ours-iter" => bind!(serde_reads::iter),
         #[cfg(feature = "jobs")]

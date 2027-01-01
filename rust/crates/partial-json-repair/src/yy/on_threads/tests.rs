@@ -196,7 +196,7 @@ fn time_by_number_of_threads() {
         (0..15).map(round).min().unwrap()
     };
     let one = least(alloc::boxed::Box::new(|| {
-        super::super::parse_text(&text, 512)
+        super::super::parse_text(&text, 512).map(super::super::DocHandle::into_doc)
     }));
     std::println!("one reader: {one:?}");
     for threads in [2, 4, 8, 12, 16] {

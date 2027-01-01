@@ -97,11 +97,20 @@ impl<'a> SourceScalar<'a> {
 
     /// Borrow an unchanged token, or decode escapes into one string slot.
     /// Longer slices than the packed length permits use the general reader.
+    /// `raw_controls`: a control character may stand in a string as it is.
+    #[inline(always)]
     pub(crate) fn read(
         input: &'a [u8],
         known: Option<&'a str>,
-        options: &crate::AzaJsonParser,
+        reads: Reads,
+        raw_controls: bool,
     ) -> Option<crate::AzaJsonDocument<'a>> {
+        let lone = crate::converted::lone_text(input);
+        if let Some(Ok(text)) = lone
+            && text.len() <= usize::MAX >> 3
+        {
+            return Some(crate::AzaJsonDocument::scalar(Self { text, tag: STRING }));
+        }
         let mut token = input;
         // Form feed is ASCII whitespace but recovery decides what it means here.
         while let [first, rest @ ..] = token
@@ -121,20 +130,25 @@ impl<'a> SourceScalar<'a> {
         let (text, tag) = match token {
             [b'"', ..] => {
                 let known = known.and_then(|s| s.get(start..start + token.len()));
-                match crate::converted::string_root(token, known)? {
+                let plain = lone.and_then(Result::err);
+                match crate::converted::string_root(token, known, plain)? {
                     crate::Converted::Text(body) => (body, STRING),
                     crate::Converted::Document(doc) => {
-                        if !options.repair_broken && doc.holds_raw_control(token) {
+                        if !raw_controls && doc.holds_raw_control(token) {
                             return None;
                         }
-                        return Some(crate::AzaJsonDocument::yy(doc, Reads::of(options)));
+                        return Some(crate::AzaJsonDocument::yy_shared(
+                            doc,
+                            crate::yy::Doc::ROOT,
+                            reads,
+                        ));
                     }
                 }
             }
             b"true" | b"false" | b"null" => (partial_json_repair_kernels::utf8_text(token)?, BARE),
             [b'-' | b'0'..=b'9', ..] if crate::number::rfc_number(token)? == token.len() => (
                 partial_json_repair_kernels::utf8_text(token)?,
-                if options.exact_numbers { DIGITS } else { BARE },
+                if reads.exact { DIGITS } else { BARE },
             ),
             _ => return None,
         };

@@ -10,7 +10,7 @@ use alloc::{string::String, vec::Vec};
 /// Each reader of clean text, as it converts numbers. What each is told is what the one that keeps their
 /// text is told.
 pub(crate) struct Converting {
-    /// [`crate::yy::parse_shared`]
+    /// [`crate::yy::parse_known`]
     pub(crate) whole: ReadWhole,
     /// [`crate::yy::parse_given`]
     pub(crate) given: fn(String, usize, bool) -> Result<Doc, String>,
