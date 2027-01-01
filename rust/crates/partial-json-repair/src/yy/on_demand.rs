@@ -392,19 +392,28 @@ impl<'i> OnDemand<'_, 'i> {
         Some(&self.input[start..self.reader.offset(self.cur) as usize - 1])
     }
 
-    /// Hands every value to `each` in the order of the text.
+    /// What `each` makes of `made` with every value, in the order of the text.
+    ///
+    /// Owned, since a total lent to the loop stays in memory for all of it as soon as one call out of it takes the
+    /// loan along.
     #[inline(always)]
-    pub(crate) fn each_value(&mut self, each: impl FnMut(AzaJsonPassing<'_>)) -> Option<()> {
+    pub(crate) fn each_value<M>(
+        &mut self,
+        made: M,
+        each: impl FnMut(&mut M, AzaJsonPassing<'_>),
+    ) -> Option<M> {
         self.pass(Handing {
             key: None,
             last: self.reader.last_length,
+            made,
             each,
         })
+        .map(|takes| takes.made)
     }
 
     /// Passes the next value, which has to be clean too: no string is unescaped and no number converted.
     pub(crate) fn skip(&mut self) -> Option<()> {
-        self.pass(Nothing)
+        self.pass(Nothing).map(|Nothing| ())
     }
 
     /// Goes over the next value and all it holds, and has `takes` do with each part what it is for.
@@ -413,7 +422,7 @@ impl<'i> OnDemand<'_, 'i> {
     /// `self` they cost x86 up to a quarter of its cycles; a type filled by a function for each part of it
     /// saves and restores its registers for every value, a third of what a list of short strings costs.
     #[inline(always)]
-    fn pass<T: Takes>(&mut self, mut takes: T) -> Option<()> {
+    fn pass<T: Takes>(&mut self, mut takes: T) -> Option<T> {
         // Whether each open container is an object, the innermost lowest; every 64 move out.
         let (mut objects, mut depth) = (0_u64, 0_usize);
         let mut outer = Vec::new();
@@ -447,7 +456,7 @@ impl<'i> OnDemand<'_, 'i> {
         // A word in a list mostly stands among others, which the way round would ask for last.
         macro_rules! more_words {
             () => {
-                if *p == b',' && objects & 1 == 0 && depth != 0 {
+                if T::MOVES && *p == b',' && objects & 1 == 0 && depth != 0 {
                     (takes, p) = words(takes, p, depth);
                 }
             };
@@ -596,7 +605,7 @@ impl<'i> OnDemand<'_, 'i> {
             }
         }
         self.cur = p;
-        Some(())
+        Some(takes)
     }
 
     /// The text from `start`, plain up to `stop`, and the place behind its closing quote.
@@ -741,9 +750,12 @@ unsafe fn words<T: Takes>(mut takes: T, mut comma: *mut u8, depth: usize) -> (T,
 }
 
 /// What [`OnDemand::pass`] is for: what it does with each part it comes by.
-trait Takes {
+trait Takes: Sized {
     /// A caller gets each value.
     const HANDS: bool;
+
+    /// Small enough to be moved to [`words`] and back for every list of them.
+    const MOVES: bool = size_of::<Self>() <= 128;
 
     /// Takes the name of the next value, whose text starts at `start` and is plain up to `stop`. The place
     /// behind its closing quote.
@@ -832,24 +844,23 @@ impl Takes for Nothing {
 }
 
 /// Every value goes to a caller, with its name and depth.
-struct Handing<'t, F> {
+struct Handing<'t, M, F> {
     key: Option<AzaJsonText<'t>>,
     last: super::LastLength,
+    /// What the caller has made of the values so far.
+    made: M,
     each: F,
 }
 
-impl<F: FnMut(AzaJsonPassing<'_>)> Handing<'_, F> {
+impl<M, F: FnMut(&mut M, AzaJsonPassing<'_>)> Handing<'_, M, F> {
     #[inline(always)]
     fn hand(&mut self, value: Passing<'_>, depth: usize) {
-        (self.each)(AzaJsonPassing {
-            key: self.key,
-            value,
-            depth,
-        });
+        let key = self.key;
+        (self.each)(&mut self.made, AzaJsonPassing { key, value, depth });
     }
 }
 
-impl<F: FnMut(AzaJsonPassing<'_>)> Takes for Handing<'_, F> {
+impl<M, F: FnMut(&mut M, AzaJsonPassing<'_>)> Takes for Handing<'_, M, F> {
     const HANDS: bool = true;
 
     #[inline(always)]
